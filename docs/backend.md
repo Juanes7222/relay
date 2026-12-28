@@ -1,0 +1,80 @@
+# Control backend
+
+The control server manages users, sessions, communities, memberships, invitations, and text and voice channel metadata. PostgreSQL preserves this state across control server restarts. The [identity and access ADR](adr/0003-control-identity-and-access.md) explains the decisions behind the implementation.
+
+## Run and register
+
+Start PostgreSQL and configure `RELAY_DATABASE_URL` as shown in the [root README](../README.md). Run the control server with `cargo run --locked -p relay-server`. The HTTP listener is restricted to loopback. For remote clients, terminate HTTPS at a reverse proxy and forward the public API to the loopback listener. Configure proxy timeouts, request rate limits, and connection limits. Keep authorization headers, request bodies, and credential responses out of proxy logs.
+
+In another terminal set the same database environment, then issue a server invitation. The command returns JSON with the invitation ID and its plaintext token. Pass the token privately and use the ID to revoke it.
+
+```powershell
+$invite = cargo run --quiet --locked -p relay-server -- invite | ConvertFrom-Json
+$base = 'http://127.0.0.1:8080/api/v1'
+$credentials = @{
+    username = 'alice'
+    password = (Read-Host 'Account password' -MaskInput)
+    invitation = $invite.token
+}
+$account = Invoke-RestMethod "$base/auth/register" -Method Post -ContentType application/json -Body ($credentials | ConvertTo-Json)
+Remove-Variable credentials, invite
+$headers = @{ Authorization = "Bearer $($account.token)" }
+$community = Invoke-RestMethod "$base/communities" -Method Post -Headers $headers -ContentType application/json -Body '{"name":"Friends"}'
+Invoke-RestMethod "$base/communities/$($community.id)/channels" -Method Post -Headers $headers -ContentType application/json -Body '{"name":"Lounge","kind":"voice","minimum_role":"member"}'
+```
+
+Use `cargo run --locked -p relay-server -- invite revoke <invitation-id>` to revoke unused server invitations. These grant account registration without joining a community. Community invitations grant member access to a single community and work for both new and existing accounts. Both invitation types expire after 24 hours and can be used once. An existing member cannot consume another invitation for that community. Community managers can review status without retrieving the token.
+
+Usernames are 3–32 ASCII letters, digits, or underscores and are stored in lowercase. Passwords require at least 15 characters and allow up to 1024 UTF-8 bytes. The server stores salted Argon2id PHC strings. The operator and clients should keep bearer credentials in a trusted secret store or the platform credential store. Session and grant expiry values are Unix seconds. Sessions last up to 30 days, with up to 20 active sessions per user. A password change requires the current password and revokes every session. Use login to obtain a fresh one.
+
+## REST contracts
+
+The routes below are relative to `/api/v1`. JSON bodies require `Content-Type: application/json`. All routes except register and login require `Authorization: Bearer <session-token>`. Responses containing credentials are marked `Cache-Control: no-store`, as are other API responses.
+
+| Method and path | Body or result |
+|---|---|
+| `POST /auth/register` | Send `username`, `password`, `invitation`. Returns 201 with `user`, `session`, and `token`. |
+| `POST /auth/login` | Send `username` and `password`. Returns the same structure with 200. |
+| `PUT /auth/password` | Send `current_password` and `new_password`. Returns 204. |
+| `GET /me` | Returns `id` and `username`. |
+| `GET /sessions` | Returns the `current` session ID and active `sessions` with IDs and expiry times. |
+| `DELETE /sessions/current`, `DELETE /sessions/{session}` | Log out or revoke another session belonging to this account. |
+| `GET /communities`, `POST /communities` | Lists the caller's communities or creates a private community with `name`. The creator becomes its owner. |
+| `GET /communities/{community}`, `PUT /communities/{community}` | Reads community details or replaces its `name`. |
+| `GET /communities/{community}/members` | Lists members with `user_id`, `username`, and `role`. |
+| `PUT /communities/{community}/members/{user}`, `DELETE /communities/{community}/members/{user}` | Sets `role` or removes the membership. Non-owners can leave by deleting their own membership. |
+| `GET /communities/{community}/invitations`, `POST /communities/{community}/invitations` | Lists invitations or creates a member invitation without a request body. Creation returns `id`, `expires_at`, `status`, and `token`. |
+| `DELETE /communities/{community}/invitations/{invitation}` | Revokes an active invitation scoped to that community. |
+| `POST /invitations/redeem` | Send `token` to join a community with an existing account. Returns the community ID and role. |
+| `GET /communities/{community}/channels`, `POST /communities/{community}/channels` | Lists visible channels or creates one with `name`, `kind` (`text` or `voice`), and `minimum_role`. |
+| `GET /communities/{community}/channels/{channel}`, `PUT /communities/{community}/channels/{channel}`, `DELETE /communities/{community}/channels/{channel}` | Reads, replaces `name` and `minimum_role`, or deletes a channel. Channel kind remains fixed. |
+| `POST /communities/{community}/channels/{channel}/voice-grants` | Issues a 60-second grant for an accessible voice channel when the private media listener is enabled. |
+
+Community, channel, membership, and invitation collections return up to 50 entries in `items` and an optional `next` ID. Pass it as `?after=<UUID>` to continue. Roles are `member`, `admin`, and `owner`. An owner can change member and admin roles. Administrators and owners manage invitations, the community name, and channels within their own role. Administrators can remove members. Owners can remove members and administrators. Owners retain their role and membership.
+
+Errors use `{"error":"code"}`. Responses use 401 for missing or invalid authentication, 403 when a visible operation requires more privilege, 404 for inaccessible or missing resources, 409 for conflicts, 429 for rate limits, and 503 when work or dependencies are unavailable. Client inputs are bounded to 8 KiB of JSON per public request. Password work has four worker permits, at most 60 attempts per minute across the process, and at most ten attempts per minute per normalized login name, password-change account, or registration path. The API admits at most 64 concurrent public and internal handlers. The service logs route patterns, results, and timings without raw paths, credentials, or payloads.
+
+## Media authorization contract
+
+To enable the private authorizer, set `RELAY_MEDIA_AUTH_PORT` (for example, 8082) and `RELAY_MEDIA_NODE_TOKEN` (32 random bytes encoded as unpadded base64url) in the control server environment. Both variables must be set together. To generate a development secret in PowerShell 7:
+
+```powershell
+$env:RELAY_MEDIA_AUTH_PORT = '8082'
+$nodeKey = [System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)
+$env:RELAY_MEDIA_NODE_TOKEN = [Convert]::ToBase64String($nodeKey).TrimEnd('=').Replace('+','-').Replace('/','_')
+Remove-Variable nodeKey
+```
+
+A successful grant response contains `room_id`, `token`, and `expires_at`. The room ID is the voice channel ID. Grant lifetime is capped by the underlying session. A node checks the grant via `POST /internal/v1/voice/authorize` on the private port with the node secret as its bearer credential. The JSON body contains `room_id` and the client's grant `token`. The response returns `user_id`, `session_id`, `room_id`, and `expires_at`. Validation checks the room, grant expiry, session, membership, and channel visibility. The public API port does not serve this route. Leave the private port unproxied.
+
+The existing headless SFU still runs with its standalone development credential. The grant and validation endpoint form the Phase 1 integration boundary. Wiring these grants into SFU admission, enforcing revocation for an already connected peer, and issuing temporary TURN credentials belong to the voice phase. Messaging, presence, and real-time event delivery belong to the text phase.
+
+## Verify
+
+Run the workspace checks in the [root README](../README.md). Against disposable PostgreSQL with `RELAY_DATABASE_URL` and any needed `PGPASSWORD` set, run:
+
+```powershell
+cargo test --locked -p relay-server -- --include-ignored
+```
+
+The database tests create persistent sample accounts and communities. Point them at an empty test database, such as a separate database created with `docker compose exec -T postgres createdb -U relay relay_backend_test`. Update the database name in `RELAY_DATABASE_URL` before running the tests. They cover migrations, readiness, single-use and concurrent registration, revoked and expired credentials, password change, membership permissions, cross-community isolation, and authorization of scoped voice grants. CI runs the same suite against its own PostgreSQL service.

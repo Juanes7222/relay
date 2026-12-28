@@ -1,6 +1,6 @@
 # Relay
 
-Relay is a self-hosted desktop communication project. The workspace includes a loopback control server, a desktop window backed by local SQLite preferences, shared Protobuf contracts, and a headless group voice engine. The [product specification](Proyecto_Relay.md) defines the full application. The [foundation ADR](docs/adr/0001-development-foundation.md) records the initial boundaries.
+Relay is a self-hosted desktop communication project. The workspace includes an invitation-based control server, a desktop window backed by local SQLite preferences, shared Protobuf contracts, and a headless group voice engine. The [product specification](Proyecto_Relay.md) defines the full application. The [foundation ADR](docs/adr/0001-development-foundation.md) records the initial boundaries.
 
 ## Prerequisites
 
@@ -48,7 +48,7 @@ curl.exe -i http://127.0.0.1:8080/health/live
 curl.exe -i http://127.0.0.1:8080/health/ready
 ```
 
-The server applies embedded migrations before serving requests. Readiness returns HTTP 503 if PostgreSQL becomes unavailable. Set `RELAY_SERVER_PORT` if port 8080 is in use, and `RUST_LOG` to change tracing filters. Connections to PostgreSQL outside loopback require full certificate verification. The HTTP service binds to loopback and exposes development health probes only.
+The server applies embedded migrations before serving requests. Readiness returns HTTP 503 if PostgreSQL becomes unavailable. Set `RELAY_SERVER_PORT` if port 8080 is in use, and `RUST_LOG` to change tracing filters. Connections to PostgreSQL outside loopback require full certificate verification. The HTTP service binds to loopback. See the [control backend guide](docs/backend.md) to issue an invitation, create an account and community, and configure HTTPS and media authorization.
 
 Stop the server with Ctrl+C and the database with `docker compose down`. The named PostgreSQL volume persists across restarts. PostgreSQL reads its password file when it initializes the volume. If the password file is lost, restore the matching password or recreate the disposable database after backing up any data you need. Clear `PGPASSWORD` from the shell with `Remove-Item Env:PGPASSWORD` when finished.
 
@@ -75,10 +75,10 @@ buf lint
 cargo deny --locked check
 ```
 
-With PostgreSQL running and the server environment variables set in your shell, run the integration test against the local development database.
+With PostgreSQL running, set `RELAY_DATABASE_URL` to a disposable database as described in the [control backend guide](docs/backend.md). Run the database-backed suite:
 
 ```powershell
-cargo test --locked -p relay-server migrated_postgres_is_ready -- --ignored
+cargo test --locked -p relay-server -- --include-ignored
 ```
 
 After the initial schema is committed to `main`, check changes against that revision. See the [protocol notes](crates/protocol/README.md) for compatibility rules.

@@ -32,8 +32,25 @@ fn connection_options(url: &str) -> Result<PgConnectOptions> {
     }
     // Keep SQLx's migration history in public when the role's matching schema appears.
     Ok(options
-        .options([("search_path", "public")])
+        .options([("search_path", "public"), ("statement_timeout", "5000")])
         .disable_statement_logging())
+}
+
+pub async fn maintenance(pool: PgPool) {
+    let mut timer = tokio::time::interval(Duration::from_secs(60));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        for query in [
+            "DELETE FROM relay.voice_grants WHERE expires_at <= now()",
+            "DELETE FROM relay.sessions WHERE expires_at <= now()",
+            "DELETE FROM relay.invitations WHERE expires_at < now() - interval '30 days'",
+        ] {
+            if sqlx::query(query).execute(&pool).await.is_err() {
+                tracing::warn!("could not prune expired control credentials");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

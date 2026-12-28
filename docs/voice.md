@@ -4,7 +4,7 @@ The media service forwards Opus between members of the same room. The voice CLI 
 
 ## Run a room
 
-Set the same `RELAY_MEDIA_TOKEN` in the server and client terminals. Use a generated secret of at least 24 visible ASCII characters and keep it out of Git. The token grants access to the rooms on this development server.
+Set the same `RELAY_MEDIA_TOKEN` in the server and client terminals. Use a generated secret of at least 24 visible ASCII characters and keep it out of Git. The token grants access to the rooms on this development server. The [control backend's voice grant contract](backend.md#media-authorization-contract) is available for future SFU admission integration.
 
 ```powershell
 cargo run --locked -p relay-media-server

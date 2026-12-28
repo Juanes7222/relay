@@ -43,7 +43,7 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      - name: Test PostgreSQL migrations and readiness
+      - name: Test PostgreSQL migrations and control API
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -55,7 +55,7 @@ jobs:
           export RELAY_POSTGRES_PORT=55432
           export RELAY_DATABASE_URL="postgres://relay@127.0.0.1:$RELAY_POSTGRES_PORT/relay?sslmode=disable"
           docker compose up -d --wait postgres
-          cargo test --locked -p relay-server migrated_postgres_is_ready -- --ignored
+          cargo test --locked -p relay-server -- --ignored
 
       - name: Stop PostgreSQL
         if: always() && runner.os == 'Linux'

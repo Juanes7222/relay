@@ -1,0 +1,126 @@
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode},
+    middleware,
+    routing::post,
+};
+use relay_protocol::control::{VoiceAuthorization, VoiceGrant, VoiceGrantCheck};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+use crate::{
+    api::{App, Body, Ids, bearer, observe_and_limit},
+    communities::lock_role,
+    credentials::{new_token, token_hash},
+    domain::ChannelKind,
+    error::{ApiError, Result},
+    identity::Actor,
+};
+
+pub(crate) fn routes() -> Router<App> {
+    Router::new().route(
+        "/communities/{community}/channels/{channel}/voice-grants",
+        post(issue),
+    )
+}
+
+pub(crate) fn internal(app: App) -> Router {
+    Router::new()
+        .route("/internal/v1/voice/authorize", post(authorize))
+        .layer(DefaultBodyLimit::max(1024))
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            observe_and_limit,
+        ))
+        .with_state(app)
+}
+
+async fn issue(
+    State(app): State<App>,
+    actor: Actor,
+    Ids((community, channel)): Ids<(Uuid, Uuid)>,
+) -> Result<(StatusCode, Json<VoiceGrant>)> {
+    if app.media_key.is_none() {
+        return Err(ApiError::Busy);
+    }
+
+    let mut tx = app.pool.begin().await?;
+    let role = lock_role(&mut tx, community, actor.user_id).await?;
+    let allowed = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM relay.channels WHERE community_id = $1 AND id = $2
+             AND minimum_role <= $3 AND kind = $4)",
+    )
+    .bind(community)
+    .bind(channel)
+    .bind(role)
+    .bind(ChannelKind::Voice)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !allowed {
+        return Err(ApiError::NotFound);
+    }
+    let session = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM relay.sessions WHERE id = $1 AND expires_at > clock_timestamp() FOR UPDATE",
+    )
+    .bind(actor.session_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::Unauthorized)?;
+
+    let (token, hash) = new_token()?;
+    let expires_at = sqlx::query_scalar(
+        "INSERT INTO relay.voice_grants (token_hash, session_id, user_id, community_id, channel_id, expires_at)
+         SELECT $1, s.id, s.user_id, $2, $3, least(s.expires_at, clock_timestamp() + interval '60 seconds')
+         FROM relay.sessions s WHERE s.id = $4 AND s.expires_at > clock_timestamp()
+           AND (SELECT count(*) FROM relay.voice_grants WHERE session_id = $4 AND expires_at > clock_timestamp()) < 8
+         RETURNING floor(extract(epoch FROM expires_at))::bigint",
+    ).bind(hash.as_slice()).bind(community).bind(channel).bind(session).fetch_optional(&mut *tx).await?
+        .ok_or(ApiError::RateLimited)?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(VoiceGrant {
+            room_id: channel,
+            token,
+            expires_at,
+        }),
+    ))
+}
+
+async fn authorize(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Body(request): Body<VoiceGrantCheck>,
+) -> Result<Json<VoiceAuthorization>> {
+    let node = token_hash(bearer(&headers)?).ok_or(ApiError::Unauthorized)?;
+    if !app
+        .media_key
+        .is_some_and(|key| bool::from(key.ct_eq(&node)))
+    {
+        return Err(ApiError::Unauthorized);
+    }
+    let digest = token_hash(&request.token).ok_or(ApiError::Unauthorized)?;
+    let (user_id, session_id, room_id, expires_at) = sqlx::query_as(
+        "SELECT g.user_id, g.session_id, g.channel_id,
+            floor(extract(epoch FROM least(g.expires_at, s.expires_at)))::bigint
+         FROM relay.voice_grants g
+         JOIN relay.sessions s ON s.id = g.session_id AND s.user_id = g.user_id
+         JOIN relay.memberships m ON m.community_id = g.community_id AND m.user_id = s.user_id
+         JOIN relay.channels c ON c.community_id = g.community_id AND c.id = g.channel_id
+         WHERE g.token_hash = $1 AND g.channel_id = $2 AND c.kind = $3 AND c.minimum_role <= m.role
+           AND g.expires_at > now() AND s.expires_at > now()",
+    )
+    .bind(digest.as_slice())
+    .bind(request.room_id)
+    .bind(ChannelKind::Voice)
+    .fetch_optional(&app.pool)
+    .await?
+    .ok_or(ApiError::Unauthorized)?;
+    Ok(Json(VoiceAuthorization {
+        user_id,
+        session_id,
+        room_id,
+        expires_at,
+    }))
+}

@@ -1,11 +1,24 @@
+mod api;
+mod communities;
+mod config;
+mod credentials;
 mod database;
+mod domain;
+mod error;
 mod health;
+mod identity;
+mod invitations;
+mod voice;
 
-use std::{env, net::Ipv4Addr};
+#[cfg(test)]
+mod backend_tests;
 
-use anyhow::{Context, Result};
+use std::env;
+
+use anyhow::{Context, Result, anyhow, bail};
 use relay_protocol::v1::PROTOCOL_MAJOR;
-use tokio::net::TcpListener;
+use sqlx::PgPool;
+use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -17,28 +30,78 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let port = match env::var("RELAY_SERVER_PORT") {
-        Ok(value) => value
-            .parse::<u16>()
-            .context("RELAY_SERVER_PORT must be a valid TCP port")?,
-        Err(env::VarError::NotPresent) => 8080,
-        Err(error) => return Err(error).context("could not read RELAY_SERVER_PORT"),
+    let arguments = env::args().skip(1).collect::<Vec<_>>();
+    let pool = database::connect(&config::database_url()?).await?;
+    let result = match arguments.as_slice() {
+        [] => serve(pool.clone()).await,
+        [invite] if invite == "invite" => issue_site_invitation(&pool).await,
+        [invite, revoke, id] if invite == "invite" && revoke == "revoke" => {
+            revoke_site_invitation(&pool, id).await
+        }
+        _ => bail!("usage: relay-server [invite | invite revoke ID]"),
     };
-    let database_url =
-        env::var("RELAY_DATABASE_URL").context("set RELAY_DATABASE_URL to a PostgreSQL URL")?;
-
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-        .await
-        .context("could not bind the Relay server to loopback")?;
-    let pool = database::connect(&database_url).await?;
-
-    info!(address = %listener.local_addr()?, protocol_major = PROTOCOL_MAJOR, "Relay server listening");
-    axum::serve(listener, health::router(pool.clone()))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("Relay server stopped unexpectedly")?;
     pool.close().await;
+    result
+}
+
+async fn issue_site_invitation(pool: &PgPool) -> Result<()> {
+    let mut connection = pool.acquire().await?;
+    let invitation = invitations::issue(&mut connection, None, None)
+        .await
+        .map_err(|_| anyhow!("could not issue a server invitation"))?;
+    println!("{}", serde_json::to_string(&invitation)?);
     Ok(())
+}
+
+async fn revoke_site_invitation(pool: &PgPool, id: &str) -> Result<()> {
+    let id: uuid::Uuid = id.parse().context("expected a server invitation UUID")?;
+    let result = sqlx::query(
+        "UPDATE relay.invitations SET revoked_at = clock_timestamp()
+         WHERE id = $1 AND community_id IS NULL AND redeemed_at IS NULL AND revoked_at IS NULL
+           AND expires_at > clock_timestamp()",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        bail!("no active server invitation with that ID");
+    }
+    Ok(())
+}
+
+async fn serve(pool: PgPool) -> Result<()> {
+    let config::Listeners { public, media } = config::Listeners::from_env().await?;
+    let app = api::App::new(pool.clone(), media.as_ref().map(|(_, key)| *key))
+        .await
+        .map_err(|_| anyhow!("could not initialize password hashing"))?;
+    let (stop, wait) = watch::channel(false);
+    let signal = tokio::spawn(async move {
+        shutdown_signal().await;
+        stop.send_replace(true);
+    });
+    let maintenance = tokio::spawn(database::maintenance(pool.clone()));
+
+    info!(address = %public.local_addr()?, protocol_major = PROTOCOL_MAJOR, "Relay server listening");
+    let public = axum::serve(public, health::router(pool).merge(api::public(app.clone())))
+        .with_graceful_shutdown(wait_for_stop(wait.clone()));
+    let internal = async {
+        if let Some((listener, _)) = media {
+            info!(address = %listener.local_addr()?, "media authorization listening");
+            axum::serve(listener, voice::internal(app))
+                .with_graceful_shutdown(wait_for_stop(wait))
+                .await?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    let result = tokio::try_join!(public, internal);
+    signal.abort();
+    maintenance.abort();
+    result.context("Relay server stopped unexpectedly")?;
+    Ok(())
+}
+
+async fn wait_for_stop(mut signal: watch::Receiver<bool>) {
+    let _ = signal.wait_for(|stopped| *stopped).await;
 }
 
 async fn shutdown_signal() {
