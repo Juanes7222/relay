@@ -1,48 +1,244 @@
 use std::{
-    net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
-use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
-use webrtc::peer_connection::{
-    MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+use anyhow::{Context, Result};
+use rtc::{
+    interceptor::{BandwidthEstimator, Gcc, PacketReport},
+    media_stream::MediaStreamTrack,
+    rtp_transceiver::rtp_sender::{
+        RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+    },
+};
+use tokio::sync::{mpsc, watch};
+use webrtc::{
+    media_stream::track_remote::TrackRemote,
+    peer_connection::{
+        CongestionFeedback, MediaEngine, PeerConnection, PeerConnectionBuilder,
+        PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer,
+        RTCIceTransportPolicy, RTCPeerConnectionState, RTCSessionDescription, Registry,
+        SettingEngineBuilder, configure_congestion_control, register_default_interceptors,
+        turn_tls::{TurnTlsConfig, TurnTlsTrust, rustls},
+    },
 };
 
-struct StartupCheckHandler;
+pub const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
+pub const OPUS_PAYLOAD: u8 = 111;
 
-impl PeerConnectionEventHandler for StartupCheckHandler {}
+#[derive(Clone)]
+pub struct MediaNetwork {
+    pub bind_ip: IpAddr,
+    pub ice_servers: Vec<RTCIceServer>,
+    pub relay_only: bool,
+}
 
-pub async fn check() -> Result<()> {
-    let mut media_engine = MediaEngine::default();
-    media_engine
-        .register_default_codecs()
-        .context("could not register WebRTC codecs")?;
-    let peer = PeerConnectionBuilder::new()
-        .with_media_engine(media_engine)
-        .with_handler(Arc::new(StartupCheckHandler))
-        .with_udp_addrs(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))])
-        .build()
-        .await
-        .context("could not initialize a loopback WebRTC peer")?;
-
-    let offer = async {
-        peer.add_transceiver_from_kind(RtpCodecKind::Audio, None)
-            .await?;
-        peer.create_offer(None).await
+impl Default for MediaNetwork {
+    fn default() -> Self {
+        Self {
+            bind_ip: Ipv4Addr::LOCALHOST.into(),
+            ice_servers: Vec::new(),
+            relay_only: false,
+        }
     }
-    .await;
-    let closed = peer.close().await;
+}
 
-    let offer = offer.context("could not create the WebRTC audio offer")?;
-    closed.context("could not close the loopback WebRTC peer")?;
-    ensure!(
-        offer.sdp.lines().any(|line| {
-            line.strip_prefix("a=rtpmap:")
-                .and_then(|mapping| mapping.split_once(' '))
-                .is_some_and(|(_, codec)| codec.eq_ignore_ascii_case("opus/48000/2"))
-        }),
-        "the WebRTC audio offer does not advertise Opus"
-    );
-    Ok(())
+impl MediaNetwork {
+    pub fn from_env() -> Result<Self> {
+        let mut network = Self::default();
+        if let Ok(address) = std::env::var("RELAY_MEDIA_IP") {
+            network.bind_ip = address.parse().context("invalid RELAY_MEDIA_IP")?;
+        }
+        if let Ok(url) = std::env::var("RELAY_ICE_URL") {
+            network.ice_servers.push(RTCIceServer {
+                urls: vec![url],
+                username: std::env::var("RELAY_ICE_USERNAME").unwrap_or_default(),
+                credential: std::env::var("RELAY_ICE_CREDENTIAL").unwrap_or_default(),
+            });
+        }
+        network.relay_only = std::env::var("RELAY_ICE_RELAY_ONLY").as_deref() == Ok("1");
+        anyhow::ensure!(
+            !network.relay_only
+                || network.ice_servers.iter().any(|server| server
+                    .urls
+                    .iter()
+                    .any(|url| url.starts_with("turn:") || url.starts_with("turns:"))),
+            "relay-only ICE requires a TURN URL"
+        );
+        Ok(network)
+    }
+}
+
+pub struct PeerEvents {
+    pub tracks: mpsc::Receiver<Arc<dyn TrackRemote>>,
+    pub state: watch::Receiver<RTCPeerConnectionState>,
+    pub gathering: watch::Receiver<RTCIceGatheringState>,
+    pub estimated_bitrate: Arc<AtomicU64>,
+}
+
+struct ObservedGcc {
+    estimator: Gcc,
+    bitrate: Arc<AtomicU64>,
+}
+
+impl BandwidthEstimator for ObservedGcc {
+    fn on_reports(&mut self, now: Instant, reports: &[PacketReport]) {
+        self.estimator.on_reports(now, reports);
+        if !reports.is_empty() {
+            self.bitrate
+                .store(self.estimator.target_bitrate() as u64, Relaxed);
+        }
+    }
+
+    fn target_bitrate(&self) -> f64 {
+        self.estimator.target_bitrate()
+    }
+
+    fn handle_timeout(&mut self, now: Instant) {
+        self.estimator.handle_timeout(now);
+    }
+
+    fn poll_timeout(&self) -> Option<Instant> {
+        self.estimator.poll_timeout()
+    }
+}
+
+struct Handler {
+    tracks: mpsc::Sender<Arc<dyn TrackRemote>>,
+    state: watch::Sender<RTCPeerConnectionState>,
+    gathering: watch::Sender<RTCIceGatheringState>,
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for Handler {
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let _ = self.tracks.try_send(track);
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        self.state.send_replace(state);
+    }
+
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        self.gathering.send_replace(state);
+    }
+}
+
+pub async fn create_peer(network: &MediaNetwork) -> Result<(Arc<dyn PeerConnection>, PeerEvents)> {
+    let mut media = MediaEngine::default();
+    media.register_codec(
+        rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters {
+            rtp_codec: opus_codec(),
+            payload_type: OPUS_PAYLOAD,
+        },
+        RtpCodecKind::Audio,
+    )?;
+    let registry = register_default_interceptors(Registry::new(), &mut media)?;
+    let estimated_bitrate = Arc::new(AtomicU64::new(0));
+    let registry = configure_congestion_control(
+        registry,
+        ObservedGcc {
+            estimator: Gcc::default(),
+            bitrate: estimated_bitrate.clone(),
+        },
+        CongestionFeedback::Twcc,
+        &mut media,
+    )?;
+    let (tracks, track_events) = mpsc::channel(32);
+    let (state, state_events) = watch::channel(RTCPeerConnectionState::New);
+    let (gathering, gathering_events) = watch::channel(RTCIceGatheringState::New);
+    let config = RTCConfigurationBuilder::default()
+        .with_ice_servers(network.ice_servers.clone())
+        .with_ice_transport_policy(if network.relay_only {
+            RTCIceTransportPolicy::Relay
+        } else {
+            RTCIceTransportPolicy::All
+        })
+        .build();
+    let mut settings = SettingEngineBuilder::new();
+    if network
+        .ice_servers
+        .iter()
+        .flat_map(|server| &server.urls)
+        .any(|url| url.starts_with("turns:"))
+    {
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        settings =
+            settings.with_turn_tls(TurnTlsConfig::new(TurnTlsTrust::Roots(Arc::new(roots)))?);
+    }
+    let peer = PeerConnectionBuilder::new()
+        .with_configuration(config)
+        .with_setting_engine(settings.build())
+        .with_media_engine(media)
+        .with_interceptor_registry(registry)
+        .with_handler(Arc::new(Handler {
+            tracks,
+            state,
+            gathering,
+        }))
+        .with_udp_addrs(vec![SocketAddr::new(network.bind_ip, 0)])
+        .build()
+        .await?;
+    Ok((
+        Arc::new(peer),
+        PeerEvents {
+            tracks: track_events,
+            state: state_events,
+            gathering: gathering_events,
+            estimated_bitrate,
+        },
+    ))
+}
+
+fn opus_codec() -> RTCRtpCodec {
+    RTCRtpCodec {
+        mime_type: "audio/opus".into(),
+        clock_rate: 48_000,
+        channels: 2,
+        sdp_fmtp_line: "minptime=20;useinbandfec=1".into(),
+        rtcp_feedback: Vec::new(),
+    }
+}
+
+pub fn audio_track(stream: String) -> MediaStreamTrack {
+    MediaStreamTrack::new(
+        stream.clone(),
+        format!("{stream}-voice"),
+        "Voice".into(),
+        RtpCodecKind::Audio,
+        vec![RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(rand::random_range(1..=u32::MAX)),
+                ..Default::default()
+            },
+            codec: opus_codec(),
+            ..Default::default()
+        }],
+    )
+}
+
+pub async fn local_sdp(
+    peer: &dyn PeerConnection,
+    events: &mut PeerEvents,
+    sdp: RTCSessionDescription,
+) -> Result<String> {
+    peer.set_local_description(sdp).await?;
+    tokio::time::timeout(
+        NEGOTIATION_TIMEOUT,
+        events
+            .gathering
+            .wait_for(|state| *state == RTCIceGatheringState::Complete),
+    )
+    .await
+    .context("ICE candidate gathering timed out")??;
+    Ok(peer
+        .local_description()
+        .await
+        .context("missing local session description")?
+        .sdp)
 }

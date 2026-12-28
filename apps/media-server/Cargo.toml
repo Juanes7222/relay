@@ -4,11 +4,28 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+default-run = "relay-media-server"
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
+axum = { workspace = true, features = ["ws"] }
+bytes.workspace = true
+cpal.workspace = true
+futures-util.workspace = true
+opus.workspace = true
+prost.workspace = true
+rand.workspace = true
+relay-protocol.workspace = true
+ringbuf.workspace = true
+rubato.workspace = true
 rtc.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+subtle.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+webpki-roots.workspace = true
 webrtc.workspace = true
 
 [lints]

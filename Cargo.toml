@@ -10,21 +10,32 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1.0"
+async-trait = "0.1"
 axum = "0.8.9"
+bytes = "1"
+cpal = "0.17.3"
 directories = "6.0"
 iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "tokio", "x11"] }
+futures-util = "0.3"
+opus = "0.4"
 prost = "0.14.6"
 prost-build = "0.14.6"
 protoc-bin-vendored = "3.2.0"
 relay-protocol = { version = "0.1.0", path = "crates/protocol" }
+rand = "0.10"
+ringbuf = "0.6.1"
+rubato = { version = "0.16.2", default-features = false }
 rtc = { version = "0.21.5", default-features = false }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "migrate", "macros"] }
 tempfile = "3"
 tokio = "1.52"
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tower = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-webrtc = "0.21.5"
+subtle = "2.6"
+webpki-roots = "1"
+webrtc = { version = "0.21.5", features = ["turn-tls"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

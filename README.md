@@ -1,10 +1,11 @@
 # Relay
 
-Relay is a self-hosted desktop communication project. The development foundation includes a loopback control server, a desktop window backed by local SQLite preferences, shared Protobuf contracts, and a WebRTC startup check. The [product specification](Proyecto_Relay.md) defines the full application. The [foundation ADR](docs/adr/0001-development-foundation.md) records the initial boundaries.
+Relay is a self-hosted desktop communication project. The workspace includes a loopback control server, a desktop window backed by local SQLite preferences, shared Protobuf contracts, and a headless group voice engine. The [product specification](Proyecto_Relay.md) defines the full application. The [foundation ADR](docs/adr/0001-development-foundation.md) records the initial boundaries.
 
 ## Prerequisites
 
 - Windows x64 with Git, [rustup](https://rustup.rs/), and [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** workload and a Windows SDK. Cargo uses the MSVC linker and C compiler.
+- CMake on `PATH` to build bundled libopus.
 - Docker Desktop in Linux container mode with Docker Compose v2 for PostgreSQL.
 - [Buf 1.76.0](https://github.com/bufbuild/buf/releases/tag/v1.76.0) and [cargo-deny 0.22.3](https://github.com/EmbarkStudios/cargo-deny/releases/tag/0.22.3) on `PATH` to run the schema and dependency checks locally.
 
@@ -15,7 +16,7 @@ rustup show
 cargo build --workspace --locked
 ```
 
-The Linux CI build uses a C toolchain and `libxkbcommon-dev` and `libxkbcommon-x11-0` on Ubuntu. Launching the desktop on Linux requires an X11 or XWayland session.
+The Linux CI build uses a C toolchain, CMake, `libasound2-dev`, `libxkbcommon-dev`, and `libxkbcommon-x11-0` on Ubuntu. Launching the desktop on Linux requires an X11 or XWayland session.
 
 ## Run locally
 
@@ -51,14 +52,17 @@ The server applies embedded migrations before serving requests. Readiness return
 
 Stop the server with Ctrl+C and the database with `docker compose down`. The named PostgreSQL volume persists across restarts. PostgreSQL reads its password file when it initializes the volume. If the password file is lost, restore the matching password or recreate the disposable database after backing up any data you need. Clear `PGPASSWORD` from the shell with `Remove-Item Env:PGPASSWORD` when finished.
 
-### Desktop and media
+### Desktop
 
 ```powershell
 cargo run --locked -p relay-desktop
-cargo run --locked -p relay-media-server
 ```
 
-The desktop window saves its appearance preference to `relay.sqlite3` in the OS-local application data directory. Set `RELAY_DATA_DIR` to use an isolated directory, such as `.relay-data`. The media executable opens a loopback WebRTC peer, verifies that its local audio offer advertises Opus, and exits.
+The desktop window saves its appearance preference to `relay.sqlite3` in the OS-local application data directory. Set `RELAY_DATA_DIR` to use an isolated directory, such as `.relay-data`.
+
+### Group voice
+
+The media service and voice CLI run independently of the desktop and database. See the [voice development guide](docs/voice.md) for joining a room, configuring ICE and TURN, and running the synthetic voice test.
 
 ## Checks
 

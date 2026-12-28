@@ -19,7 +19,7 @@ fn client_hello_preserves_the_v1_wire_format() {
 
 #[test]
 fn unknown_payload_fields_leave_envelope_metadata_available() {
-    let wire = b"\x08\x01\x12\x05ready\x62\x00";
+    let wire = b"\x08\x01\x12\x05ready\xa2\x06\x00";
 
     let envelope = Envelope::decode(wire.as_slice()).unwrap();
     assert_eq!(envelope.protocol_major, PROTOCOL_MAJOR);
