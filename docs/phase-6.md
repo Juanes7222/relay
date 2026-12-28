@@ -29,6 +29,8 @@ Inno Setup 6.7.1 built installers for Relay `0.1.0` and `0.1.1-validation.1`. Th
 
 The separate [Windows installer validation workflow](../.github/workflows/windows-installer-validation.yml) builds on one hosted runner and exercises the installer on a fresh Windows runner. Publisher trust and the public release feed require the production credentials listed in the [desktop release guide](desktop-release.md#production-credentials-and-access).
 
+The initial executable imported `MSVCP140.dll` and `VCRUNTIME140.dll`. The production and fixture builds now use static MSVC runtime linkage. A local PE import check confirmed that the rebuilt executable drops both imports. Packaging now checks for external Visual C++ runtime imports before producing a Windows release.
+
 ## Persistence, recovery and protocol validation
 
 - Restored a custom-format PostgreSQL 17 backup into a separately named database. Digests and counts matched all 12 tables, including 5,028 messages, 25 users, eight linked identities, 24 sessions, memberships and migration history. Ran the database and authorization suite against the restored database.

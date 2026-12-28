@@ -17,6 +17,7 @@ jobs:
     environment: desktop-release
     env:
       RELAY_UPDATE_PUBLIC_KEY: ${{ vars.RELAY_UPDATE_PUBLIC_KEY }}
+      RELAY_DESKTOP_BINARY: target/x86_64-pc-windows-msvc/release/relay-desktop.exe
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -42,7 +43,7 @@ jobs:
         run: |
           cargo test -p relay-desktop --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build -p relay-desktop --release --locked
+          ./packaging/windows/build-desktop.ps1
 
       - name: Build the per-user installer
         shell: pwsh
@@ -57,7 +58,7 @@ jobs:
           $setup = Start-Process -FilePath $compilerSetup -ArgumentList @('/PORTABLE=1', '/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NOICONS', '/SP-', ('/DIR="' + $compiler + '"')) -WindowStyle Hidden -Wait -PassThru
           if ($setup.ExitCode -ne 0) { exit $setup.ExitCode }
           $iscc = Join-Path $compiler 'ISCC.exe'
-          $package = Join-Path $PWD 'target/release/relay-desktop.exe'
+          $package = Join-Path $PWD $env:RELAY_DESKTOP_BINARY
           $output = Join-Path $PWD 'target/desktop-release'
           & $iscc "/DRelayVersion=$env:RELAY_VERSION" "/DRelayChannel=$env:RELAY_UPDATE_CHANNEL" "/DRelayPackage=$package" "/O$output" packaging/windows/relay.iss
 
@@ -67,7 +68,7 @@ jobs:
         shell: pwsh
         run: |
           $packageUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/relay-desktop.exe"
-          python packaging/windows/sign_update.py --version $env:RELAY_VERSION --channel $env:RELAY_UPDATE_CHANNEL --package target/release/relay-desktop.exe --url $packageUrl --output target/desktop-release/manifest.json
+          python packaging/windows/sign_update.py --version $env:RELAY_VERSION --channel $env:RELAY_UPDATE_CHANNEL --package $env:RELAY_DESKTOP_BINARY --url $packageUrl --output target/desktop-release/manifest.json
 
       - name: Publish package and update the channel feed
         env:
@@ -84,7 +85,7 @@ jobs:
             if (($published | ConvertFrom-Json).isDraft) { throw 'Resolve the incomplete draft release before retrying.' }
             gh release download $release --pattern manifest.json --dir target/desktop-release --clobber
           } else {
-            gh release create $release --verify-tag --title "Relay Desktop $env:RELAY_VERSION" --generate-notes @options target/release/relay-desktop.exe target/desktop-release/RelayDesktopSetup.exe $manifest
+            gh release create $release --verify-tag --title "Relay Desktop $env:RELAY_VERSION" --generate-notes @options $env:RELAY_DESKTOP_BINARY target/desktop-release/RelayDesktopSetup.exe $manifest
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           gh release view $feed --json tagName 2>$null | Out-Null

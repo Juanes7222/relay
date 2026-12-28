@@ -22,8 +22,8 @@ tar -xf $archive -C $sourcePath
 Remove-Item -LiteralPath $archive
 
 function Build-Package([string] $Name, [string] $Version) {
-    cargo build --release --locked -p relay-desktop
-    $binary = Join-Path $sourcePath 'target/release/relay-desktop.exe'
+    & ./packaging/windows/build-desktop.ps1
+    $binary = Join-Path $sourcePath 'target/x86_64-pc-windows-msvc/release/relay-desktop.exe'
     Copy-Item -LiteralPath $binary -Destination (Join-Path $fixturePath "$Name.exe")
     $compilerArgs = @(
         "/DRelayVersion=$Version", '/DRelayChannel=experimental', "/DRelayPackage=$binary",

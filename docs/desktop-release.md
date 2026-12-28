@@ -10,6 +10,8 @@ Relay Desktop uses a per-user Windows installer and a signed HTTPS feed. The ins
 
 Download `RelayDesktopSetup.exe` from the versioned release for initial installation. `relay-desktop.exe` is the full update payload. The Ed25519 manifest signs the release version, channel, target, HTTPS URL, length, SHA-256 hash and expiration. Authenticode is a separate signature for Windows publisher trust. Where a code-signing certificate is available, sign the executable before generating the manifest and sign the installer before distribution.
 
+Build the Windows x64 release executable with `./packaging/windows/build-desktop.ps1` from the repository root. The script links the MSVC runtime statically and checks the executable's imports before packaging. Both installer and update builds use this script. Windows N editions need the Media Feature Pack for the Windows media APIs Relay imports. [Microsoft Media Feature Pack](https://support.microsoft.com/en-us/windows/media-feature-pack-for-windows-n-8622b390-4ce6-43c9-9b42-549e5328e407)
+
 The manifest expires after 90 days. Publish a new patch release or refresh the manifest for the exact same published package before it expires. For a refresh, run `packaging/windows/sign_update.py` with the same version, channel, URL and verified package, then replace only the channel's `manifest.json`. To use a different HTTPS host, build with `RELAY_UPDATE_FEED`, `RELAY_UPDATE_PUBLIC_KEY` and `RELAY_UPDATE_CHANNEL`; serve the signed manifest and package there. Replacing the embedded signing key requires distributing a new trusted installer.
 
 ## Validate the installer before publishing
