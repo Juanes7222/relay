@@ -12,6 +12,26 @@ Download `RelayDesktopSetup.exe` from the versioned release for initial installa
 
 The manifest expires after 90 days. Publish a new patch release or refresh the manifest for the exact same published package before it expires. For a refresh, run `packaging/windows/sign_update.py` with the same version, channel, URL and verified package, then replace only the channel's `manifest.json`. To use a different HTTPS host, build with `RELAY_UPDATE_FEED`, `RELAY_UPDATE_PUBLIC_KEY` and `RELAY_UPDATE_CHANNEL`; serve the signed manifest and package there. Replacing the embedded signing key requires distributing a new trusted installer.
 
+## Validate the installer before publishing
+
+Run [Windows installer validation](../.github/workflows/windows-installer-validation.yml) from Actions. One Windows runner compiles two desktop versions and builds their Inno Setup installers. A separate fresh Windows runner installs and launches the desktop, upgrades it, interrupts the HTTPS download, blocks executable replacement with a Windows file lock, retries the staged update offline, and reinstalls after simulated executable damage. The drill checks the Start menu shortcut, installed file hashes, and retention of a saved SQLite preference. It uses a disposable Ed25519 test key and a localhost TLS certificate that the test removes from the current user's trust store.
+
+To repeat the drill in a clean Windows x64 lab with an interactive desktop, use PowerShell 7, Python 3.11 or later, OpenSSL 3, the [workspace build prerequisites](../README.md), and Inno Setup 6.7.1. The prepare script builds the checked-out commit in a separate directory. Use fresh paths and a Windows profile without an experimental Relay install.
+
+```powershell
+./packaging/windows/validation/prepare.ps1 -Compiler 'C:\Tools\Inno Setup 6\ISCC.exe' -Fixtures target/installer-fixtures -BuildDirectory target/installer-build
+./packaging/windows/validation/exercise.ps1 -Fixtures target/installer-fixtures -Work target/installer-drill
+```
+
+## Production credentials and access
+
+| Release check | What the operator provisions |
+| --- | --- |
+| Publish the official update feed | The repository owner configures the `desktop-release` environment and protects release tags. Set `RELAY_UPDATE_PUBLIC_KEY` and provision the matching Ed25519 PKCS#8 PEM private key as `RELAY_UPDATE_SIGNING_KEY`. GitHub Actions supplies the repository publication token. A self-hosted feed also needs deployment access and a trusted HTTPS certificate. |
+| Verify the Windows publisher | Provision a trusted Authenticode signing identity and access to its private key, certificate store, hardware token, or signing service. Sign the application before hashing it into the update manifest. Sign the installer before distribution and verify both signatures on a clean end-user Windows image. |
+
+Verify signing and the official feed separately from the disposable installer drill. The installer workflow publishes from a `desktop-v*` tag. The validation workflow exercises local test packages using loopback HTTPS.
+
 ## Shutdown and recovery
 
 Relay stops background updates when a call starts and retries when the call ends. A shutdown requested while in a call defers the installation. Once Relay has finished a normal quit outside a call, its helper acquires the installation lock, rechecks the signature and package, and replaces only the executable. An incomplete download or failed replacement leaves the installed executable usable. Keep database migrations compatible with the previous release whenever feasible. If a release launches but fails after migrating local data, ship a newer fixed version or restore compatible data before reinstalling an older release.
