@@ -28,6 +28,7 @@ pub(crate) struct App {
     pub(crate) turn: Option<Arc<crate::voice::TurnIssuer>>,
     pub(crate) federation: Option<Arc<crate::federation::Federation>>,
     pub(crate) legacy_registration: bool,
+    pub(crate) open_federated_registration: bool,
     requests: Arc<Semaphore>,
 }
 
@@ -40,6 +41,7 @@ impl App {
             turn: None,
             federation: None,
             legacy_registration: true,
+            open_federated_registration: false,
             passwords: Arc::new(PasswordWork::new().await?),
             requests: Arc::new(Semaphore::new(64)),
         })

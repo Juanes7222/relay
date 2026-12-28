@@ -17,6 +17,8 @@ pub struct Provider {
 pub struct Directory {
     pub providers: Vec<Provider>,
     pub legacy_registration: bool,
+    #[serde(default)]
+    pub open_federated_registration: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -28,6 +30,7 @@ pub enum SignIn {
     Register {
         provider: String,
         username: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
         invitation: String,
     },
 }

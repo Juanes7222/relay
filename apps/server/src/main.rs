@@ -80,12 +80,11 @@ async fn serve(pool: PgPool) -> Result<()> {
         .map_err(|_| anyhow!("could not initialize password hashing"))?;
     app.turn = voice::TurnIssuer::from_env()?.map(std::sync::Arc::new);
     app.federation = federation::from_env()?.map(std::sync::Arc::new);
-    app.legacy_registration = match env::var("RELAY_LEGACY_REGISTRATION").as_deref() {
-        Ok("true") => true,
-        Ok("false") => false,
-        Err(env::VarError::NotPresent) => app.federation.is_none(),
-        _ => bail!("RELAY_LEGACY_REGISTRATION must be true or false"),
-    };
+    app.legacy_registration = config::flag("RELAY_LEGACY_REGISTRATION", app.federation.is_none())?;
+    app.open_federated_registration = config::flag("RELAY_OPEN_FEDERATED_REGISTRATION", false)?;
+    if app.open_federated_registration && app.federation.is_none() {
+        bail!("open federated registration requires at least one configured identity provider");
+    }
     if app.turn.is_some() && media.is_none() {
         bail!("TURN credential issuance requires the media authorization listener");
     }

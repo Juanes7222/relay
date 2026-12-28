@@ -280,6 +280,10 @@ impl Fixture {
     }
 
     async fn on_origin(origin: Url) -> Self {
+        Self::with_registration(origin, false).await
+    }
+
+    async fn with_registration(origin: Url, open: bool) -> Self {
         let pool = database::connect(&env::var("RELAY_DATABASE_URL").unwrap())
             .await
             .unwrap();
@@ -288,6 +292,7 @@ impl Fixture {
         let mut federation = federation();
         federation.origin = origin;
         app.federation = Some(Arc::new(federation));
+        app.open_federated_registration = open;
         Self {
             pool,
             media: crate::voice::internal(app.clone()),
@@ -519,6 +524,53 @@ impl Fixture {
         assert_eq!(status, StatusCode::OK, "{result}");
         result["login"].clone()
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn open_registration_creates_provider_accounts_without_community_membership() {
+    let fixture = Fixture::with_registration(Url::parse(SITE).unwrap(), true).await;
+    let providers = fixture
+        .api("GET", "auth/providers", None, Value::Null, 200)
+        .await;
+    assert_eq!(providers["open_federated_registration"], true);
+
+    for provider in ["google", "discord"] {
+        let subject = subject();
+        let username = random_username();
+        let registration = json!({"operation":"register","provider":provider,"username":username});
+        let (status, created) = fixture.flow(None, registration, provider, &subject).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let login = &created["login"];
+        assert_eq!(login["user"]["username"], username);
+        let token = str_field(login, "token");
+        let communities = fixture
+            .api("GET", "communities", Some(token), Value::Null, 200)
+            .await;
+        assert_eq!(communities["items"], json!([]));
+        let (status, signed_in) = fixture
+            .flow(
+                None,
+                json!({"operation":"login","provider":provider}),
+                provider,
+                &subject,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{signed_in}");
+        assert_eq!(signed_in["login"]["user"]["id"], login["user"]["id"]);
+    }
+
+    let closed = Fixture::new().await;
+    let error = closed
+        .api(
+            "POST",
+            "auth/federation",
+            None,
+            json!({"operation":"register","provider":"google","username":random_username()}),
+            400,
+        )
+        .await;
+    assert_eq!(error["error"], "invitation_required");
 }
 
 struct Attempt {

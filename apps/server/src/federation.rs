@@ -46,6 +46,7 @@ pub(crate) fn routes() -> Router<App> {
 struct Directory {
     providers: Vec<ProviderSummary>,
     legacy_registration: bool,
+    open_federated_registration: bool,
 }
 
 #[derive(Serialize)]
@@ -69,6 +70,7 @@ async fn directory(State(app): State<App>) -> Json<Directory> {
     Json(Directory {
         providers: summaries(&app),
         legacy_registration: app.legacy_registration,
+        open_federated_registration: app.open_federated_registration,
     })
 }
 
@@ -81,7 +83,7 @@ enum PublicRequest {
     Register {
         provider: String,
         username: String,
-        invitation: String,
+        invitation: Option<String>,
     },
 }
 
@@ -169,7 +171,7 @@ async fn start_public(
             provider,
             Operation::Register,
             Some(domain::username(username)?),
-            Some(invitations::digest(invitation)?),
+            registration_invitation(&app, invitation.as_deref())?,
         ),
     };
     start(
@@ -185,6 +187,14 @@ async fn start_public(
         },
     )
     .await
+}
+
+fn registration_invitation(app: &App, invitation: Option<&str>) -> Result<Option<[u8; 32]>> {
+    match invitation {
+        Some(token) => invitations::digest(token).map(Some),
+        None if app.open_federated_registration => Ok(None),
+        None => Err(ApiError::Invalid("invitation_required")),
+    }
 }
 
 async fn start_authenticated(
@@ -705,7 +715,12 @@ async fn apply_outcome(
         Operation::Login => {
             accounts::login(connection, &attempt.authority, &verified.subject).await
         }
-        Operation::Register => accounts::register(connection, attempt, &verified.subject).await,
+        Operation::Register => {
+            if attempt.invitation_hash.is_none() && !app.open_federated_registration {
+                return Err(ApiError::Invalid("invitation_required"));
+            }
+            accounts::register(connection, attempt, &verified.subject).await
+        }
         Operation::Link | Operation::Verify | Operation::Profile => {
             let (Some(user), Some(session)) = (attempt.user_id, attempt.session_id) else {
                 return Err(ApiError::Internal);

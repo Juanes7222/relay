@@ -181,6 +181,7 @@ fn login(app: &App) -> View<'_> {
         .into();
     }
     let sign_up = form.register;
+    let open_registration = app.federation.open_registration();
     let legacy = app.federation.legacy
         && (!sign_up
             || app
@@ -201,7 +202,9 @@ fn login(app: &App) -> View<'_> {
                 32
             )
             .font(BOLD),
-            quiet(if sign_up {
+            quiet(if sign_up && open_registration && !legacy {
+                "Choose a username and continue with your sign-in provider."
+            } else if sign_up {
                 "Use an invitation from your server or community."
             } else {
                 "Sign in to your community server."
@@ -241,7 +244,7 @@ fn login(app: &App) -> View<'_> {
             .spacing(7),
         );
     }
-    if sign_up {
+    if sign_up && (legacy || !open_registration) {
         inputs = inputs.push(
             column![
                 heading("Invitation code", 14),
@@ -385,6 +388,8 @@ fn login(app: &App) -> View<'_> {
                 command(
                     if sign_up {
                         "Sign in"
+                    } else if open_registration {
+                        "Create an account"
                     } else {
                         "Register with invite"
                     },

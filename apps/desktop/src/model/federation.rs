@@ -23,6 +23,14 @@ pub struct Federation {
     run: u64,
 }
 
+impl Federation {
+    pub fn open_registration(&self) -> bool {
+        self.directory
+            .as_ref()
+            .is_some_and(|directory| directory.open_federated_registration)
+    }
+}
+
 #[derive(Clone)]
 pub struct Waiting {
     api: Control,
@@ -104,6 +112,7 @@ impl App {
                     Err(Error::Rejected { status: 404, .. }) => Some(Directory {
                         providers: Vec::new(),
                         legacy_registration: true,
+                        open_federated_registration: false,
                     }),
                     Err(error) => {
                         self.error = Some(describe(error));
@@ -265,9 +274,18 @@ impl App {
         };
         let (title, input) = if self.form.register {
             let username = self.form.username.trim().to_owned();
-            let invitation = self.form.invite.trim().to_owned();
-            if username.is_empty() || invitation.is_empty() {
-                self.error = Some("Enter your Relay username and invitation code.".into());
+            let open_registration = self.federation.open_registration();
+            let invitation = if open_registration {
+                String::new()
+            } else {
+                self.form.invite.trim().to_owned()
+            };
+            if username.is_empty() {
+                self.error = Some("Enter your Relay username.".into());
+                return Task::none();
+            }
+            if !open_registration && invitation.is_empty() {
+                self.error = Some("Enter your invitation code.".into());
                 return Task::none();
             }
             (

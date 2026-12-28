@@ -145,10 +145,10 @@ pub(super) async fn register(
     subject: &str,
 ) -> Result<(Completed, Uuid)> {
     let username = attempt.username.ok_or(ApiError::Internal)?;
-    let digest: [u8; 32] = attempt
+    let digest: Option<[u8; 32]> = attempt
         .invitation_hash
-        .ok_or(ApiError::Internal)?
-        .try_into()
+        .map(TryInto::try_into)
+        .transpose()
         .map_err(|_| ApiError::Internal)?;
     let associated: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM relay.external_accounts WHERE authority = $1 AND subject = $2)",
@@ -161,7 +161,9 @@ pub(super) async fn register(
         .fetch_one(&mut *connection)
         .await?;
     link(connection, user, &attempt.authority, subject, true).await?;
-    if let Some(community) = invitations::redeem(connection, &digest, user, false).await? {
+    if let Some(digest) = digest
+        && let Some(community) = invitations::redeem(connection, &digest, user, false).await?
+    {
         invitations::add_member(connection, community, user).await?;
     }
     let login = start_session(connection, User { id: user, username }).await?;

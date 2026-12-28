@@ -58,10 +58,12 @@ See the provider contracts for [Discord OAuth 2.0](https://docs.discord.com/deve
 
 1. Back up PostgreSQL and preserve the current control server configuration. Start the updated server to apply the additive migration.
 2. Existing passwords and Relay bearer sessions continue to work. Open **Sessions** to link an external identity on the existing account. Old sessions can verify with the existing password before changing sign-in methods.
-3. Issue Relay invitations as before. Choose **Register with invite** for a new account. Choose **Continue with** a provider in the desktop and enter the pairing code on the server page opened by the system browser. Return to Relay when the browser asks.
+3. Choose **Create an account** on an open-registration instance or **Register with invite** on an invitation-only instance. Choose **Continue with** a provider in the desktop and enter the pairing code on the server page opened by the system browser. Pairing binds the browser authorization to the desktop session. Return to Relay when the browser asks.
 4. Use **Connect another account** to add providers. Account connections and imported profile fields are private by default. Opt in to sharing external profile information with people in shared communities.
 
 New registrations default to providers on a federated server. `RELAY_LEGACY_REGISTRATION=true` explicitly keeps password registration for older clients. An instance with no `RELAY_FEDERATION_CONFIG` defaults to password registration. Set `RELAY_LEGACY_REGISTRATION=false` to disable it explicitly. Password users retain their existing login and password-change paths. Passwordless users sign in again after expiration to receive a fresh Relay session. Use **Sessions** to revoke other sessions on the same account. Provider-side suspension affects later verifications. Account recovery after loss of every credential requires an instance-specific operator recovery policy.
+
+Set `RELAY_OPEN_FEDERATED_REGISTRATION=true` to let people register with a verified identity from a configured provider. The default requires an invitation. Open registration requires provider configuration at startup. It applies only to provider registrations and grants no community access. The desktop needs the updated provider-directory contract to show the invitation-free form.
 
 A disconnected identity can be linked again after new proof. Disconnecting or disabling an external sign-in method leaves existing Relay sessions independently revocable. Prefer revoking unwanted sessions directly. The server protects the last eligible configured method during concurrent changes.
 
@@ -71,8 +73,8 @@ All paths are under `/api/v1`.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /auth/providers` | Discover configured sign-in providers and whether password registration is enabled. |
-| `POST /auth/federation` | Start a `login` or invitation-only `register` by provider ID. Registration includes a Relay username and invitation. |
+| `GET /auth/providers` | Discover configured sign-in providers and whether password registration or open federated registration is enabled. |
+| `POST /auth/federation` | Start a `login` or `register` by provider ID. Registration includes a Relay username. An invitation is required when open federated registration is disabled. |
 | `POST /me/federation` | Start a bearer-authenticated `link`, `verify`, or `profile` operation. Link accepts `sign_in_enabled` and defaults to true. Profile import uses a connected account UUID. |
 | `POST /auth/federation/{id}/complete` | Submit the desktop proof in JSON. Management attempts also require the original Relay session. Results are `pending`, `signed_in` with a Relay login, or `updated`. |
 | `POST /auth/federation/{id}/cancel` | Cancel an uncompleted transaction using the desktop proof and applicable Relay bearer. |

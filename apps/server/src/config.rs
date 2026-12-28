@@ -12,6 +12,17 @@ pub(crate) fn database_url() -> Result<String> {
     env::var("RELAY_DATABASE_URL").context("set RELAY_DATABASE_URL to a PostgreSQL URL")
 }
 
+pub(crate) fn flag(name: &str, default: bool) -> Result<bool> {
+    optional(name)?
+        .map(|value| {
+            value
+                .parse::<bool>()
+                .with_context(|| format!("{name} must be true or false"))
+        })
+        .transpose()
+        .map(|value| value.unwrap_or(default))
+}
+
 pub(crate) struct Listeners {
     pub(crate) public: TcpListener,
     pub(crate) media: Option<(TcpListener, [u8; 32])>,
