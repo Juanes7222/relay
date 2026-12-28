@@ -20,7 +20,7 @@ jobs:
         with:
           name: windows-installer-fixtures
           path: ${{ runner.temp }}/relay-fixtures
-          run-id: 52354199271
+          run-id: 52355360190
           github-token: ${{ github.token }}
       - name: Exercise on a fresh runner with machine certificate trust
         timeout-minutes: 4
