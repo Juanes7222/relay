@@ -2,8 +2,6 @@ name: Windows installer validation
 
 on:
   workflow_dispatch:
-  push:
-    branches: ['phase6/windows-installer-*']
   pull_request:
     paths:
       - '.github/workflows/windows-installer-validation.yml'
@@ -68,11 +66,13 @@ jobs:
           path: ${{ runner.temp }}/relay-fixtures
 
       - name: Exercise install, upgrades, interruption, and recovery
+        timeout-minutes: 4
         shell: pwsh
         run: |
           $options = @{
             Fixtures = Join-Path $env:RUNNER_TEMP 'relay-fixtures'
             Work = Join-Path $env:RUNNER_TEMP 'relay-installer-test'
+            UseMachineTrust = $true
           }
           & ./packaging/windows/validation/exercise.ps1 @options
 
