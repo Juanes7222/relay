@@ -1,0 +1,7 @@
+/target/
+/.dev-tools/
+/.relay-data/
+/.secrets/
+.env
+.env.*
+!.env.example

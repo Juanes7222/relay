@@ -1,0 +1,39 @@
+[workspace]
+members = ["apps/desktop", "apps/media-server", "apps/server", "crates/protocol"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = "0.8.9"
+directories = "6.0"
+iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "tokio", "x11"] }
+prost = "0.14.6"
+prost-build = "0.14.6"
+protoc-bin-vendored = "3.2.0"
+relay-protocol = { version = "0.1.0", path = "crates/protocol" }
+rtc = { version = "0.21.5", default-features = false }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "migrate", "macros"] }
+tempfile = "3"
+tokio = "1.52"
+tower = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+webrtc = "0.21.5"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"

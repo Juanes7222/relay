@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package relay.v1;
+
+// One envelope per binary WebSocket message.
+message Envelope {
+  uint32 protocol_major = 1;
+  string message_id = 2;
+  optional string cursor = 3;
+
+  oneof payload {
+    ClientHello client_hello = 10;
+    ServerHello server_hello = 11;
+  }
+}
+
+message ClientHello {
+  repeated uint32 supported_protocol_majors = 1;
+}
+
+message ServerHello {
+  uint32 selected_protocol_major = 1;
+}

@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Verify pinned Rust toolchain
+        run: rustup show
+
+      - name: Install Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-0
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build
+        run: cargo build --workspace --locked
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Verify WebRTC initialization
+        run: cargo run --locked -p relay-media-server
+
+      - name: Test PostgreSQL migrations and readiness
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          umask 077
+          mkdir -p .secrets
+          openssl rand -hex 32 > .secrets/postgres-password
+          export PGPASSWORD="$(cat .secrets/postgres-password)"
+          echo "::add-mask::$PGPASSWORD"
+          export RELAY_POSTGRES_PORT=55432
+          export RELAY_DATABASE_URL="postgres://relay@127.0.0.1:$RELAY_POSTGRES_PORT/relay?sslmode=disable"
+          docker compose up -d --wait postgres
+          cargo test --locked -p relay-server migrated_postgres_is_ready -- --ignored
+
+      - name: Stop PostgreSQL
+        if: always() && runner.os == 'Linux'
+        run: docker compose down
+
+  contracts:
+    name: Protocol and dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1
+        with:
+          version: '1.76.0'
+          setup_only: true
+
+      - name: Check Protobuf schemas
+        shell: bash
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          buf format --diff --exit-code
+          buf lint
+          if [[ -n "$BASE_REF" && ! "$BASE_REF" =~ ^0+$ ]]; then
+            git cat-file -e "$BASE_REF^{commit}"
+            if git cat-file -e "$BASE_REF:buf.yaml" 2>/dev/null; then
+              baseline="$RUNNER_TEMP/relay-proto-base.tar"
+              git archive --format=tar --output="$baseline" "$BASE_REF" buf.yaml crates/protocol/proto
+              buf breaking --against "$baseline"
+            fi
+          fi
+
+      - name: Check Rust advisories, sources, and licenses
+        shell: bash
+        run: |
+          archive=cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$archive"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --remote-name "$url"
+          curl --fail --silent --show-error --location --remote-name "$url.sha256"
+          printf '%s  %s\n' "$(awk '{print $1}' "$archive.sha256")" "$archive" | sha256sum --check
+          tar -xzf "$archive"
+          cd "$GITHUB_WORKSPACE"
+          rustup show
+          "$RUNNER_TEMP/${archive%.tar.gz}/cargo-deny" --locked check
