@@ -66,4 +66,6 @@ If startup cannot connect to PostgreSQL, verify the session pooler URI, the CA f
 
 ## Updates and data retention
 
-The Blueprint disables deploys on code commits. Blueprint configuration sync can still trigger a deploy. Before deploying a revision with migrations, take a database backup you can restore. Use [Supabase backups](https://supabase.com/docs/guides/platform/backups) if available for your plan, or use the logical backup procedure in the [self-hosting runbook](operations.md). A service rollback switches the application revision. Restoring database state requires a separate recovery action.
+The Blueprint disables deploys on code commits. Blueprint configuration sync can still trigger a deploy. Before deploying a revision with migrations, take a database backup you can restore. Use [Supabase backups](https://supabase.com/docs/guides/platform/backups) if available for your plan, or use the logical backup procedure in the [self-hosting runbook](operations.md).
+
+Render's rollback switches the application revision. An older Relay binary refuses to start if the database records a migration newer than the ones it ships. To recover after a migration, use a fixed build that includes the applied migrations, or restore the pre-upgrade backup to a separate database and point the previous revision at that database. Keep the newer database until any writes made after the backup have been accounted for.
