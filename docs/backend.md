@@ -67,7 +67,7 @@ Remove-Variable nodeKey
 
 A successful grant response contains `room_id`, `token`, and `expires_at`. The room ID is the voice channel ID. Grant lifetime is capped by the underlying session. A node checks the grant via `POST /internal/v1/voice/authorize` on the private port with the node secret as its bearer credential. The JSON body contains `room_id` and the client's grant `token`. The response returns `user_id`, `session_id`, `room_id`, and `expires_at`. Validation checks the room, grant expiry, session, membership, and channel visibility. The public API port does not serve this route. Leave the private port unproxied.
 
-The existing headless SFU still runs with its standalone development credential. The grant and validation endpoint form the Phase 1 integration boundary. Wiring these grants into SFU admission, enforcing revocation for an already connected peer, and issuing temporary TURN credentials belong to the voice phase. Messaging, presence, and real-time event delivery belong to the text phase.
+The existing headless SFU still runs with its standalone development credential. The grant and validation endpoint form the Phase 1 integration boundary. Wiring these grants into SFU admission, enforcing revocation for an already connected peer, and issuing temporary TURN credentials belong to the voice phase. For authenticated chat, history, and presence, see the [real-time text guide](realtime.md).
 
 ## Verify
 

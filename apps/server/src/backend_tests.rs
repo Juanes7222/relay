@@ -1,3 +1,5 @@
+mod realtime;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -17,6 +19,7 @@ struct Fixture {
     public: Router,
     internal: Router,
     node: String,
+    realtime: std::sync::Arc<crate::realtime::Hub>,
 }
 
 impl Fixture {
@@ -26,11 +29,13 @@ impl Fixture {
             .unwrap();
         let (node, key) = credentials::new_token().unwrap();
         let app = api::App::new(pool.clone(), Some(key)).await.unwrap();
+        let realtime = app.realtime.clone();
         Self {
             public: health::router(pool.clone()).merge(api::public(app.clone())),
             internal: voice::internal(app),
             pool,
             node,
+            realtime,
         }
     }
 

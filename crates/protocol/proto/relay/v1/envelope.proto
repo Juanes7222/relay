@@ -13,6 +13,16 @@ message Envelope {
     ServerHello server_hello = 11;
     VoiceOffer voice_offer = 12;
     VoiceAnswer voice_answer = 13;
+    SubscribeText subscribe_text = 20;
+    UnsubscribeText unsubscribe_text = 21;
+    TextSubscription text_subscription = 22;
+    CreateText create_text = 23;
+    TextAccepted text_accepted = 24;
+    TextCreated text_created = 25;
+    ReadTextHistory read_text_history = 26;
+    TextHistory text_history = 27;
+    TextPresence text_presence = 28;
+    RealtimeError realtime_error = 29;
   }
 }
 
@@ -32,4 +42,73 @@ message VoiceOffer {
 
 message VoiceAnswer {
   string sdp = 1;
+}
+
+message SubscribeText {
+  string channel_id = 1;
+  // Omit to start live at the current head. Zero requests replay from the beginning.
+  optional uint64 after = 2;
+}
+
+message UnsubscribeText {
+  string channel_id = 1;
+}
+
+message TextSubscription {
+  string channel_id = 1;
+  bool active = 2;
+  uint64 cursor = 3;
+}
+
+message CreateText {
+  string channel_id = 1;
+  string client_message_id = 2;
+  string text = 3;
+}
+
+message TextMessage {
+  string id = 1;
+  string channel_id = 2;
+  uint64 sequence = 3;
+  string author_id = 4;
+  string author_username = 5;
+  string text = 6;
+  int64 created_at_ms = 7;
+}
+
+message TextAccepted {
+  string client_message_id = 1;
+  TextMessage message = 2;
+}
+
+message TextCreated {
+  TextMessage message = 1;
+}
+
+message ReadTextHistory {
+  string channel_id = 1;
+  // Exclusive upper bound. Omit to begin at the latest message.
+  optional uint64 before = 2;
+  uint32 limit = 3;
+}
+
+message TextHistory {
+  string channel_id = 1;
+  // Newest first. Pass next_before as before to load older messages.
+  repeated TextMessage messages = 2;
+  optional uint64 next_before = 3;
+}
+
+message TextPresence {
+  string channel_id = 1;
+  // Complete ephemeral snapshot of authorized online subscribers.
+  repeated string user_ids = 2;
+}
+
+message RealtimeError {
+  string code = 1;
+  // When true the server closes the connection after sending the error.
+  bool fatal = 2;
+  // Set when an unsolicited error applies to a single subscription.
+  optional string channel_id = 3;
 }

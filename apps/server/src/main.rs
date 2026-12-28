@@ -8,6 +8,7 @@ mod error;
 mod health;
 mod identity;
 mod invitations;
+mod realtime;
 mod voice;
 
 #[cfg(test)]
@@ -16,6 +17,7 @@ mod backend_tests;
 use std::env;
 
 use anyhow::{Context, Result, anyhow, bail};
+use axum::serve::ListenerExt;
 use relay_protocol::v1::PROTOCOL_MAJOR;
 use sqlx::PgPool;
 use tokio::sync::watch;
@@ -75,15 +77,20 @@ async fn serve(pool: PgPool) -> Result<()> {
         .await
         .map_err(|_| anyhow!("could not initialize password hashing"))?;
     let (stop, wait) = watch::channel(false);
+    let realtime = app.realtime.clone();
     let signal = tokio::spawn(async move {
         shutdown_signal().await;
+        realtime.shutdown();
         stop.send_replace(true);
     });
     let maintenance = tokio::spawn(database::maintenance(pool.clone()));
 
     info!(address = %public.local_addr()?, protocol_major = PROTOCOL_MAJOR, "Relay server listening");
-    let public = axum::serve(public, health::router(pool).merge(api::public(app.clone())))
-        .with_graceful_shutdown(wait_for_stop(wait.clone()));
+    let public = axum::serve(
+        public.tap_io(tune_public_stream),
+        health::router(pool).merge(api::public(app.clone())),
+    )
+    .with_graceful_shutdown(wait_for_stop(wait.clone()));
     let internal = async {
         if let Some((listener, _)) = media {
             info!(address = %listener.local_addr()?, "media authorization listening");
@@ -102,6 +109,12 @@ async fn serve(pool: PgPool) -> Result<()> {
 
 async fn wait_for_stop(mut signal: watch::Receiver<bool>) {
     let _ = signal.wait_for(|stopped| *stopped).await;
+}
+
+fn tune_public_stream(stream: &mut tokio::net::TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(%error, "could not disable Nagle on control stream");
+    }
 }
 
 async fn shutdown_signal() {

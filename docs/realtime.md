@@ -1,0 +1,56 @@
+# Real-time text communication
+
+Start PostgreSQL and the control server and create an account using the [backend guide](backend.md). Create a text channel by setting `kind` to `text` in the channel creation request. Invite each participant to the community and obtain a separate session for each account.
+
+Run the headless chat client in each participant's terminal. Set `$account` to the registration or login response for that participant, and `$channel` to the channel creation or detail response.
+
+```powershell
+$env:RELAY_SESSION_TOKEN = $account.token
+cargo run --locked -p relay-client-sdk --bin relay-chat -- ws://127.0.0.1:8080/api/v1/realtime $channel.id
+Remove-Item Env:RELAY_SESSION_TOKEN
+```
+
+Type a message to send it. Use `/history` to fetch the latest page, `/history <before>` to fetch an older page, or `/quit` to exit. The same API port provides WebSocket upgrades. A reverse proxy must forward upgrades, preserve the Authorization header, and expose WSS to remote clients. The SDK permits plaintext WebSockets only for loopback. Configure connection and request limits on the proxy as described in the backend guide.
+
+## Protocol
+
+Upgrade `GET /api/v1/realtime` using the same bearer session as the REST API. The connection must send `ClientHello` first. The server selects major 1 from the advertised versions or reports `unsupported_protocol`. There is one binary Protobuf `relay.v1.Envelope` per WebSocket message. The client supplies a printable request ID up to 64 bytes. A command response echoes that ID. Unknown server payloads are ignored by the SDK so new event types can be added in v1.
+
+| Client command | Server response and semantics |
+|---|---|
+| `SubscribeText` | Returns `TextSubscription` with the starting cursor. Omit `after` to start live at the current head, use zero to replay from the beginning, or resume with the last applied sequence. |
+| `UnsubscribeText` | Returns an inactive `TextSubscription`. This ends both message and presence delivery for the channel. |
+| `CreateText` | Returns `TextAccepted` only after PostgreSQL commits. Send a UUID `client_message_id`, the channel ID, and up to 4,096 UTF-8 bytes of nonblank text. An identical retry returns the original message. A different body or channel with the same key returns `idempotency_conflict`. |
+| `ReadTextHistory` | Returns `TextHistory` in newest-first order. The optional `before` cursor is exclusive. Pass `next_before` to fetch the next page. Pages cap at 12 messages. |
+
+`TextCreated` events arrive oldest first within each subscribed channel. The envelope ID is the stable message UUID and the envelope cursor is the decimal channel sequence. Live events and history contain the same message identifiers. Merge them by channel and sequence or by message ID. An acknowledgment confirms one send. Advance the live cursor only after applying an ordered event. `TextPresence` carries a full snapshot of unique user IDs with active, authorized subscriptions to that channel. A final disconnect removes the user's presence. Multiple sockets for a user count once.
+
+`RealtimeError` contains a stable code. A fatal error ends the connection. Invalid credentials at upgrade return HTTP 401. A revoked or expired session ends an active socket. If channel access changes, the server drops the subscription and sends `subscription_revoked`. An unavailable or inaccessible channel returns `not_found`. Administrative changes and deletes use the existing control API. A future or invalid cursor yields `invalid_cursor`. If that occurs, discard that local checkpoint and reload from history before resuming live delivery.
+
+## Limits and recovery
+
+The server admits up to 128 realtime sockets, eight per user, and eight subscriptions per socket. It accepts up to 20 commands per second per socket with an initial burst of 40. The frame and message limit is 64 KiB. The server checks active access on delivery and checks idle subscriptions every two seconds. It sends WebSocket pings every 20 seconds and allows ten seconds for the matching pong. A socket that cannot write a frame within two seconds is disconnected. Other connections keep processing independently. The server logs connection counts, timeouts, and commit timings at debug or trace levels without logging message contents or bearer credentials.
+
+Use `relay_client_sdk::Client` in a Tokio runtime to submit commands and receive envelopes independently of any GUI. The SDK exposes a connection status watch receiver, reconnects with jitter and backoff, restores subscriptions from their last enqueued sequence, discards repeated live events, and retries in-flight commands with the same request IDs and idempotency keys. It stops retrying when credentials are rejected or the protocol is incompatible. The SDK bounds its command and event queues. Callers should consume events continuously and persist applied checkpoints if they need recovery after a client process restart. The current CLI and SDK retain pending commands only in memory.
+
+This phase supports immutable text, history, presence in subscribed channels, and recovery. Persistent desktop caching, user availability outside a subscribed channel, message editing and deletion, attachments, and SFU admission remain separate work.
+
+## Verify
+
+Set the PostgreSQL environment for a disposable database and run:
+
+```powershell
+cargo test --locked -p relay-server realtime -- --ignored --nocapture
+```
+
+These tests run clients over real sockets against PostgreSQL. They exercise concurrent writes, paging, repeated requests, loss of the TCP connection, automatic replay, presence, permission changes, malformed and oversized frames, connection limits, and recovery after a non-reading client hits its write deadline. See the [text stream ADR](adr/0004-realtime-text-streams.md) for the persistence and delivery decisions.
+
+To include a 30-second TCP cut and print loopback delivery and catch-up timings from an optimized build:
+
+```powershell
+$env:RELAY_TEST_TEXT_LONG_OUTAGE = '1'
+cargo test --release --locked -p relay-server realtime_group_delivery_history_and_reconnect -- --ignored --nocapture
+Remove-Item Env:RELAY_TEST_TEXT_LONG_OUTAGE
+```
+
+In one optimized Windows loopback run against PostgreSQL in Docker, two publishers queued a burst of 24 messages and a third client observed all 24 in order. Delivery took 577 ms in total (42 messages per second), with queue-to-observer latency of 330 ms at p50 and 543 ms at p95. The reader recovered both missed messages 346 ms after the route returned from a 30-second cut. Peak sampled working set was 21.6 MiB for the test process hosting the server, clients, and TCP proxy, excluding PostgreSQL. These timings describe that burst and environment.

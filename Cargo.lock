@@ -3122,6 +3122,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "relay-client-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "prost",
+ "rand 0.10.5",
+ "relay-protocol",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+]
+
+[[package]]
 name = "relay-desktop"
 version = "0.1.0"
 dependencies = [
@@ -3178,7 +3192,10 @@ dependencies = [
  "argon2",
  "axum",
  "base64 0.22.1",
+ "futures-util",
+ "prost",
  "rand 0.10.5",
+ "relay-client-sdk",
  "relay-protocol",
  "serde",
  "serde_json",
@@ -3186,6 +3203,7 @@ dependencies = [
  "sqlx",
  "subtle",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tracing",
  "tracing-subscriber",

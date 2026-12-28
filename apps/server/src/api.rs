@@ -24,6 +24,7 @@ pub(crate) struct App {
     pub(crate) pool: PgPool,
     pub(crate) passwords: Arc<PasswordWork>,
     pub(crate) media_key: Option<[u8; 32]>,
+    pub(crate) realtime: Arc<crate::realtime::Hub>,
     requests: Arc<Semaphore>,
 }
 
@@ -32,6 +33,7 @@ impl App {
         Ok(Self {
             pool,
             media_key,
+            realtime: Arc::new(crate::realtime::Hub::default()),
             passwords: Arc::new(PasswordWork::new().await?),
             requests: Arc::new(Semaphore::new(64)),
         })
@@ -44,7 +46,8 @@ pub(crate) fn public(app: App) -> Router {
             "/api/v1",
             crate::identity::routes()
                 .merge(crate::communities::routes())
-                .merge(crate::voice::routes()),
+                .merge(crate::voice::routes())
+                .merge(crate::realtime::routes()),
         )
         .fallback(|| async { ApiError::NotFound })
         .method_not_allowed_fallback(|| async {

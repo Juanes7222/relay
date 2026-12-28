@@ -1,0 +1,588 @@
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
+
+use axum::serve::ListenerExt;
+use futures_util::{SinkExt, StreamExt};
+use prost::Message as _;
+use relay_client_sdk::{Client, Status};
+use relay_protocol::v1::{
+    ClientHello, Envelope, MAX_REALTIME_BYTES, PROTOCOL_MAJOR, SubscribeText, envelope::Payload,
+};
+use serde_json::json;
+use tokio::{
+    net::{TcpListener, TcpSocket, TcpStream},
+    sync::watch,
+    task::JoinHandle,
+    time,
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, client_async, connect_async,
+    tungstenite::{Message, client::IntoClientRequest, error::Error},
+};
+use uuid::Uuid;
+
+use super::{Fixture, username, value};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Run {
+    fixture: Fixture,
+    address: SocketAddr,
+    server: JoinHandle<()>,
+    community: String,
+    room: Uuid,
+    owner: String,
+    member: String,
+    reader: String,
+    reader_id: Uuid,
+    outsider: String,
+}
+
+impl Run {
+    async fn new() -> Self {
+        let fixture = Fixture::new().await;
+        let invite = fixture.site_invite().await;
+        let owner = fixture
+            .register(&username(), value(&invite, "token"), 201)
+            .await;
+        let owner = value(&owner, "token").to_owned();
+        let community = fixture
+            .api(
+                "POST",
+                "/communities",
+                Some(&owner),
+                json!({"name":"Text tests"}),
+                201,
+            )
+            .await;
+        let community = format!("/communities/{}", value(&community, "id"));
+        let channel = fixture
+            .api(
+                "POST",
+                &format!("{community}/channels"),
+                Some(&owner),
+                json!({"name":"Chat","kind":"text","minimum_role":"member"}),
+                201,
+            )
+            .await;
+        let room = value(&channel, "id").parse().unwrap();
+        let mut users = Vec::new();
+        for _ in 0..2 {
+            let invite = fixture
+                .api(
+                    "POST",
+                    &format!("{community}/invitations"),
+                    Some(&owner),
+                    serde_json::Value::Null,
+                    201,
+                )
+                .await;
+            users.push(
+                fixture
+                    .register(&username(), value(&invite, "token"), 201)
+                    .await,
+            );
+        }
+        let invite = fixture.site_invite().await;
+        let outsider = fixture
+            .register(&username(), value(&invite, "token"), 201)
+            .await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = fixture.public.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener.tap_io(crate::tune_public_stream), router)
+                .await
+                .unwrap();
+        });
+        Self {
+            fixture,
+            address,
+            server,
+            community,
+            room,
+            owner,
+            member: value(&users[0], "token").into(),
+            reader: value(&users[1], "token").into(),
+            reader_id: value(&users[1]["user"], "id").parse().unwrap(),
+            outsider: value(&outsider, "token").into(),
+        }
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.fixture.realtime.shutdown();
+        self.server.abort();
+    }
+}
+
+fn endpoint(address: SocketAddr) -> String {
+    format!("ws://{address}/api/v1/realtime")
+}
+
+async fn until(client: &mut Client, check: impl Fn(&Envelope) -> bool) -> Envelope {
+    time::timeout(TIMEOUT, async {
+        loop {
+            let event = client.recv().await.expect("client stopped");
+            if check(&event) {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("expected realtime event")
+}
+
+async fn response(client: &mut Client, id: Uuid) -> Payload {
+    until(client, |event| event.message_id == id.to_string())
+        .await
+        .payload
+        .unwrap()
+}
+
+async fn connected(client: &mut Client, channel: Uuid) {
+    let id = client.subscribe(channel, Some(0)).unwrap();
+    assert!(matches!(response(client, id).await, Payload::TextSubscription(item) if item.active));
+}
+
+async fn presence(client: &mut Client, users: usize) {
+    until(client, |event| matches!(&event.payload, Some(Payload::TextPresence(snapshot)) if snapshot.user_ids.len() == users)).await;
+}
+
+async fn messages(client: &mut Client, count: usize, after: u64) -> Vec<(u64, u128)> {
+    let mut seen = Vec::new();
+    for _ in 0..count {
+        let event = until(client, |event| {
+            matches!(&event.payload, Some(Payload::TextCreated(created))
+                if created.message.as_ref().is_some_and(|message| message.sequence > after))
+        })
+        .await;
+        let Some(Payload::TextCreated(created)) = event.payload else {
+            unreachable!()
+        };
+        let message = created.message.unwrap();
+        assert_eq!(event.message_id, message.id);
+        assert_eq!(event.cursor, Some(message.sequence.to_string()));
+        seen.push((
+            message.sequence,
+            unix_micros().saturating_sub(message.text.parse::<u128>().unwrap()),
+        ));
+    }
+    seen
+}
+
+fn unix_micros() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros()
+}
+
+async fn proxy(target: SocketAddr) -> (SocketAddr, watch::Sender<bool>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (route, available) = watch::channel(true);
+    let task = tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut available = available.clone();
+            if !*available.borrow() {
+                continue;
+            }
+            tokio::spawn(async move {
+                let Ok(mut server) = TcpStream::connect(target).await else {
+                    return;
+                };
+                crate::tune_public_stream(&mut server);
+                crate::tune_public_stream(&mut client);
+                tokio::select! {
+                    _ = available.wait_for(|ready| !*ready) => {}
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                }
+            });
+        }
+    });
+    (address, route, task)
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn realtime_group_delivery_history_and_reconnect() {
+    let run = Run::new().await;
+    let url = endpoint(run.address);
+    let (bridge, route, proxy_task) = proxy(run.address).await;
+    let mut owner = Client::start(&url, &run.owner).unwrap();
+    let mut member = Client::start(&url, &run.member).unwrap();
+    let mut reader = Client::start(&endpoint(bridge), &run.reader).unwrap();
+    let mut outsider = Client::start(&url, &run.outsider).unwrap();
+    connected(&mut owner, run.room).await;
+    connected(&mut member, run.room).await;
+    connected(&mut reader, run.room).await;
+    presence(&mut owner, 3).await;
+    let staff = run
+        .fixture
+        .api(
+            "POST",
+            &format!("{}/channels", run.community),
+            Some(&run.owner),
+            json!({"name":"Staff","kind":"text","minimum_role":"admin"}),
+            201,
+        )
+        .await;
+    let staff_id = value(&staff, "id").parse().unwrap();
+    let denied = member.subscribe(staff_id, Some(0)).unwrap();
+    assert!(
+        matches!(response(&mut member, denied).await, Payload::RealtimeError(error) if error.code == "not_found")
+    );
+    let staff_message = owner
+        .create(staff_id, Uuid::new_v4(), "isolated staff text".into())
+        .unwrap();
+    assert!(matches!(
+        response(&mut owner, staff_message).await,
+        Payload::TextAccepted(_)
+    ));
+    let denied = outsider.subscribe(run.room, Some(0)).unwrap();
+    assert!(
+        matches!(response(&mut outsider, denied).await, Payload::RealtimeError(error) if error.code == "not_found")
+    );
+    let denied = outsider.history(run.room, None, 3).unwrap();
+    assert!(
+        matches!(response(&mut outsider, denied).await, Payload::RealtimeError(error) if error.code == "not_found")
+    );
+    let denied = outsider
+        .create(run.room, Uuid::new_v4(), "foreign write".into())
+        .unwrap();
+    assert!(
+        matches!(response(&mut outsider, denied).await, Payload::RealtimeError(error) if error.code == "not_found")
+    );
+
+    let started = Instant::now();
+    let key = Uuid::new_v4();
+    let content = unix_micros().to_string();
+    let first = owner.create(run.room, key, content.clone()).unwrap();
+    for _ in 0..11 {
+        owner
+            .create(run.room, Uuid::new_v4(), unix_micros().to_string())
+            .unwrap();
+    }
+    for _ in 0..12 {
+        member
+            .create(run.room, Uuid::new_v4(), unix_micros().to_string())
+            .unwrap();
+    }
+    let delivery = messages(&mut reader, 24, 0).await;
+    assert_eq!(
+        delivery.iter().map(|item| item.0).collect::<Vec<_>>(),
+        (1..=24).collect::<Vec<_>>()
+    );
+    let mut latency = delivery.into_iter().map(|item| item.1).collect::<Vec<_>>();
+    latency.sort_unstable();
+    println!(
+        "text loopback burst: 24 messages, elapsed_ms={:.2}, messages_per_second={:.1}, p50_us={}, p95_us={}",
+        started.elapsed().as_secs_f64() * 1000.0,
+        24.0 / started.elapsed().as_secs_f64(),
+        latency[11],
+        latency[22],
+    );
+    let Payload::TextAccepted(ack) = response(&mut owner, first).await else {
+        panic!("missing acceptance")
+    };
+    let retry = owner.create(run.room, key, content).unwrap();
+    let Payload::TextAccepted(again) = response(&mut owner, retry).await else {
+        panic!("missing retry acceptance")
+    };
+    assert_eq!(ack, again);
+    let mismatch = owner.create(run.room, key, "changed body".into()).unwrap();
+    assert!(
+        matches!(response(&mut owner, mismatch).await, Payload::RealtimeError(error) if error.code == "idempotency_conflict")
+    );
+
+    let history = reader.history(run.room, None, 3).unwrap();
+    let Payload::TextHistory(page) = response(&mut reader, history).await else {
+        panic!("missing history")
+    };
+    assert_eq!(
+        page.messages
+            .iter()
+            .map(|row| row.sequence)
+            .collect::<Vec<_>>(),
+        [24, 23, 22]
+    );
+    let history = reader.history(run.room, page.next_before, 3).unwrap();
+    let Payload::TextHistory(page) = response(&mut reader, history).await else {
+        panic!("missing history")
+    };
+    assert_eq!(
+        page.messages
+            .iter()
+            .map(|row| row.sequence)
+            .collect::<Vec<_>>(),
+        [21, 20, 19]
+    );
+
+    let mut status = reader.status();
+    let outage_started = Instant::now();
+    route.send_replace(false);
+    time::timeout(
+        TIMEOUT,
+        status.wait_for(|status| *status == Status::Reconnecting),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    presence(&mut owner, 2).await;
+    member
+        .create(run.room, Uuid::new_v4(), unix_micros().to_string())
+        .unwrap();
+    member
+        .create(run.room, Uuid::new_v4(), unix_micros().to_string())
+        .unwrap();
+    assert_eq!(
+        messages(&mut owner, 2, 24)
+            .await
+            .iter()
+            .map(|item| item.0)
+            .collect::<Vec<_>>(),
+        [25, 26]
+    );
+    if std::env::var_os("RELAY_TEST_TEXT_LONG_OUTAGE").is_some() {
+        time::sleep_until(time::Instant::from_std(
+            outage_started + Duration::from_secs(30),
+        ))
+        .await;
+    }
+    let recovery = Instant::now();
+    route.send_replace(true);
+    time::timeout(
+        Duration::from_secs(35),
+        status.wait_for(|status| *status == Status::Ready),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        messages(&mut reader, 2, 24)
+            .await
+            .iter()
+            .map(|item| item.0)
+            .collect::<Vec<_>>(),
+        [25, 26]
+    );
+    println!(
+        "text reconnection and replay: elapsed_ms={:.2}",
+        recovery.elapsed().as_secs_f64() * 1000.0
+    );
+    presence(&mut owner, 3).await;
+
+    run.fixture
+        .api(
+            "DELETE",
+            &format!("{}/members/{}", run.community, run.reader_id),
+            Some(&run.owner),
+            serde_json::Value::Null,
+            204,
+        )
+        .await;
+    until(&mut reader, |event| matches!(&event.payload, Some(Payload::RealtimeError(error))
+        if error.code == "subscription_revoked" && error.channel_id.as_deref() == Some(&run.room.to_string()))).await;
+    let denied = reader.history(run.room, None, 1).unwrap();
+    assert!(
+        matches!(response(&mut reader, denied).await, Payload::RealtimeError(error) if error.code == "not_found")
+    );
+
+    run.fixture
+        .api(
+            "DELETE",
+            "/sessions/current",
+            Some(&run.member),
+            serde_json::Value::Null,
+            204,
+        )
+        .await;
+    let mut status = member.status();
+    time::timeout(
+        TIMEOUT,
+        status.wait_for(|status| *status == Status::AuthenticationRequired),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let total: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM relay.text_messages WHERE channel_id = $1")
+            .bind(run.room)
+            .fetch_one(&run.fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(total, 26);
+    proxy_task.abort();
+}
+
+fn raw_request(
+    address: SocketAddr,
+    token: &str,
+) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    let mut request = endpoint(address).into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
+async fn raw_send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    version: u32,
+    payload: Payload,
+) {
+    let message = Envelope {
+        protocol_major: version,
+        message_id: Uuid::new_v4().to_string(),
+        cursor: None,
+        payload: Some(payload),
+    };
+    socket
+        .send(Message::Binary(message.encode_to_vec().into()))
+        .await
+        .unwrap();
+}
+
+async fn raw_receive<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+) -> Envelope {
+    let Message::Binary(bytes) = time::timeout(TIMEOUT, socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected binary frame")
+    };
+    Envelope::decode(bytes).unwrap()
+}
+
+fn hello(supported_protocol_majors: Vec<u32>) -> Payload {
+    Payload::ClientHello(ClientHello {
+        supported_protocol_majors,
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn realtime_wire_bounds_and_slow_reader_isolation() {
+    let run = Run::new().await;
+    let unauthenticated = connect_async(endpoint(run.address)).await;
+    assert!(matches!(unauthenticated, Err(Error::Http(response)) if response.status() == 401));
+
+    let mut sockets: Vec<WebSocketStream<MaybeTlsStream<TcpStream>>> = Vec::new();
+    for _ in 0..8 {
+        let (mut socket, _) = connect_async(raw_request(run.address, &run.owner))
+            .await
+            .unwrap();
+        raw_send(&mut socket, 99, hello(vec![99, 1])).await;
+        assert!(
+            matches!(raw_receive(&mut socket).await.payload, Some(Payload::ServerHello(hello)) if hello.selected_protocol_major == 1)
+        );
+        sockets.push(socket);
+    }
+    assert!(
+        matches!(connect_async(raw_request(run.address, &run.owner)).await, Err(Error::Http(response)) if response.status() == 429)
+    );
+    drop(sockets);
+
+    let (mut invalid, _) = connect_async(raw_request(run.address, &run.member))
+        .await
+        .unwrap();
+    raw_send(&mut invalid, 99, hello(vec![99])).await;
+    assert!(
+        matches!(raw_receive(&mut invalid).await.payload, Some(Payload::RealtimeError(error)) if error.fatal && error.code == "unsupported_protocol")
+    );
+    let (mut malformed, _) = connect_async(raw_request(run.address, &run.member))
+        .await
+        .unwrap();
+    raw_send(&mut malformed, 1, hello(vec![1])).await;
+    raw_receive(&mut malformed).await;
+    malformed
+        .send(Message::Binary(vec![0xff].into()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(raw_receive(&mut malformed).await.payload, Some(Payload::RealtimeError(error)) if error.fatal && error.code == "malformed_envelope")
+    );
+    let (mut oversized, _) = connect_async(raw_request(run.address, &run.member))
+        .await
+        .unwrap();
+    raw_send(&mut oversized, 1, hello(vec![1])).await;
+    raw_receive(&mut oversized).await;
+    oversized
+        .send(Message::Binary(vec![0; MAX_REALTIME_BYTES + 1].into()))
+        .await
+        .unwrap();
+    let reply = time::timeout(TIMEOUT, oversized.next()).await.unwrap();
+    assert!(!matches!(reply, Some(Ok(Message::Binary(_)))));
+    wait_count(&run, 0).await;
+
+    let user: Uuid = sqlx::query_scalar("SELECT user_id FROM relay.sessions WHERE token_hash = $1")
+        .bind(
+            crate::credentials::token_hash(&run.owner)
+                .unwrap()
+                .as_slice(),
+        )
+        .fetch_one(&run.fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO relay.text_messages (channel_id, sequence, author_id, client_message_id, body)
+         SELECT $1, n, $2, gen_random_uuid(), repeat('x', 4096) FROM generate_series(1, 5000) n",
+    )
+    .bind(run.room)
+    .bind(user)
+    .execute(&run.fixture.pool)
+    .await
+    .unwrap();
+    let tcp = TcpSocket::new_v4().unwrap();
+    tcp.set_recv_buffer_size(4096).unwrap();
+    let stream = tcp.connect(run.address).await.unwrap();
+    let (mut slow, _) = client_async(raw_request(run.address, &run.owner), stream)
+        .await
+        .unwrap();
+    raw_send(&mut slow, 1, hello(vec![1])).await;
+    raw_receive(&mut slow).await;
+    raw_send(
+        &mut slow,
+        PROTOCOL_MAJOR,
+        Payload::SubscribeText(SubscribeText {
+            channel_id: run.room.to_string(),
+            after: Some(0),
+        }),
+    )
+    .await;
+    raw_receive(&mut slow).await;
+    // Stop draining the socket during its replay while an independent client queries the same channel.
+    let mut healthy = Client::start(&endpoint(run.address), &run.member).unwrap();
+    let history = healthy.history(run.room, None, 12).unwrap();
+    assert!(
+        matches!(response(&mut healthy, history).await, Payload::TextHistory(page) if page.messages.len() == 12)
+    );
+    wait_count(&run, 1).await;
+    let write = healthy
+        .create(
+            run.room,
+            Uuid::new_v4(),
+            "healthy client still works".into(),
+        )
+        .unwrap();
+    assert!(
+        matches!(response(&mut healthy, write).await, Payload::TextAccepted(ack) if ack.message.as_ref().is_some_and(|message| message.sequence == 5001))
+    );
+}
+
+async fn wait_count(run: &Run, expected: usize) {
+    time::timeout(TIMEOUT, async {
+        while run.fixture.realtime.connection_count() != expected {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("socket permits did not recover");
+}

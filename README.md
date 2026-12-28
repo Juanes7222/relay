@@ -1,6 +1,6 @@
 # Relay
 
-Relay is a self-hosted desktop communication project. The workspace includes an invitation-based control server, a desktop window backed by local SQLite preferences, shared Protobuf contracts, and a headless group voice engine. The [product specification](Proyecto_Relay.md) defines the full application. The [foundation ADR](docs/adr/0001-development-foundation.md) records the initial boundaries.
+Relay is a self-hosted desktop communication project. The workspace includes an invitation-based control server with real-time text, a desktop window backed by local SQLite preferences, shared Protobuf contracts, and a headless group voice engine. The [product specification](Proyecto_Relay.md) defines the full application. The [foundation ADR](docs/adr/0001-development-foundation.md) records the initial boundaries.
 
 ## Prerequisites
 
@@ -63,6 +63,10 @@ The desktop window saves its appearance preference to `relay.sqlite3` in the OS-
 ### Group voice
 
 The media service and voice CLI run independently of the desktop and database. See the [voice development guide](docs/voice.md) for joining a room, configuring ICE and TURN, and running the synthetic voice test.
+
+### Text chat
+
+See the [real-time text guide](docs/realtime.md) to run the headless chat client, connect to the authenticated WebSocket API, and verify history and reconnect behavior.
 
 ## Checks
 
