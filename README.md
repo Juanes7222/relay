@@ -20,6 +20,9 @@ The Linux CI build uses a C toolchain, CMake, `libasound2-dev`, `libxkbcommon-de
 
 ## Run locally
 
+For deployment, monitoring, backups and upgrades, see the [self-hosting runbook](docs/operations.md).
+The [Phase 6 validation report](docs/phase-6.md) lists the tested paths and remaining release gates.
+
 ### Control server
 
 Start Docker Desktop, then run the following in PowerShell. The setup creates a random local password once and reuses it on subsequent runs. Restrict access to `.secrets/` to your local account.

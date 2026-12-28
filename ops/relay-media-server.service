@@ -1,0 +1,21 @@
+[Unit]
+Description=Relay WebRTC media server
+After=network-online.target relay-server.service
+Wants=network-online.target relay-server.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/relay/media.env
+EnvironmentFile=/etc/relay/media-node.env
+ExecStart=/opt/relay/bin/relay-media-server
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

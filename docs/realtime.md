@@ -29,6 +29,8 @@ Upgrade `GET /api/v1/realtime` using the same bearer session as the REST API. Th
 
 ## Limits and recovery
 
+A temporary database failure during command processing closes the realtime connection. The SDK reconnects and replays pending commands with their original identifiers. The desktop keeps a durable draft queued until the server acknowledges or rejects the operation.
+
 The server admits up to 128 realtime sockets, eight per user, and eight subscriptions per socket. It accepts up to 20 commands per second per socket with an initial burst of 40. The frame and message limit is 64 KiB. The server checks active access on delivery and checks idle subscriptions every two seconds. It sends WebSocket pings every 20 seconds and allows ten seconds for the matching pong. A socket that cannot write a frame within two seconds is disconnected. Other connections keep processing independently. The server logs connection counts, timeouts, and commit timings at debug or trace levels without logging message contents or bearer credentials.
 
 Use `relay_client_sdk::Client` in a Tokio runtime to submit commands and receive envelopes independently of any GUI. The SDK exposes a connection status watch receiver, reconnects with jitter and backoff, restores subscriptions from their last enqueued sequence, discards repeated live events, and retries in-flight commands with the same request IDs and idempotency keys. It stops retrying when credentials are rejected or the protocol is incompatible. The SDK bounds its command and event queues. Callers should consume events continuously and persist applied checkpoints if they need recovery after a client process restart. The current CLI and SDK retain pending commands only in memory.

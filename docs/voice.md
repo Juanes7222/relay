@@ -38,6 +38,8 @@ For local synthetic development, set `RELAY_MEDIA_DEV=1` and the same random `RE
 
 ## Network configuration
 
+The SFU serves loopback liveness and readiness probes on its signaling port. On shutdown, it stops accepting new sessions and drains connected peers with a five-second deadline. Membership and publication changes wake only peers in the affected room.
+
 By default peers gather UDP candidates on loopback. Set `RELAY_MEDIA_IP` to the local address to bind, or use `0.0.0.0` for IPv4 interfaces. For a remote development client, terminate TLS at a reverse proxy that supports WebSocket upgrades and forwards to the loopback service. Use the resulting `wss://` URL in the client.
 
 | Variable | Purpose |
