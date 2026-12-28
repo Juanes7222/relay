@@ -161,6 +161,25 @@ fn logo(app: &App) -> View<'static> {
 
 fn login(app: &App) -> View<'_> {
     let form = &app.form;
+    if form.managed_server && form.origin.is_empty() {
+        return container(
+            column![
+                logo(app),
+                heading("Server configuration error", 23),
+                text(
+                    app.error
+                        .as_deref()
+                        .unwrap_or("Check the configured server address.")
+                )
+                .style(text::danger),
+            ]
+            .spacing(12)
+            .max_width(420),
+        )
+        .padding(24)
+        .center(Fill)
+        .into();
+    }
     let sign_up = form.register;
     let legacy = app.federation.legacy
         && (!sign_up
@@ -239,53 +258,55 @@ fn login(app: &App) -> View<'_> {
             .spacing(7),
         );
     }
-    let mut servers = column![
-        row![
-            heading("Server address", 14).width(Fill),
-            button(
-                row![
-                    icon(if form.show_voice { X } else { PLUS }).size(14),
-                    text(if form.show_voice {
-                        "Hide voice server"
-                    } else if form.voice.is_empty() {
-                        "Voice server"
-                    } else {
-                        "Custom voice server"
-                    })
-                    .font(MEDIUM)
-                    .size(13)
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center)
-            )
-            .style(paint(Tone::Link))
-            .padding([2, 4])
-            .on_press(Message::ToggleVoiceServer)
+    if !form.managed_server {
+        let mut servers = column![
+            row![
+                heading("Server address", 14).width(Fill),
+                button(
+                    row![
+                        icon(if form.show_voice { X } else { PLUS }).size(14),
+                        text(if form.show_voice {
+                            "Hide voice server"
+                        } else if form.voice.is_empty() {
+                            "Voice server"
+                        } else {
+                            "Custom voice server"
+                        })
+                        .font(MEDIUM)
+                        .size(13)
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+                )
+                .style(paint(Tone::Link))
+                .padding([2, 4])
+                .on_press(Message::ToggleVoiceServer)
+            ]
+            .align_y(Alignment::Center),
+            field("https://relay.example.com", &form.origin)
+                .icon(field_icon(SERVER))
+                .on_input(|v| Message::AuthField(Field::Origin, v))
+                .on_submit(Message::Federated(
+                    crate::model::federation::Event::LoadProviders
+                )),
         ]
-        .align_y(Alignment::Center),
-        field("https://relay.example.com", &form.origin)
-            .icon(field_icon(SERVER))
-            .on_input(|v| Message::AuthField(Field::Origin, v))
-            .on_submit(Message::Federated(
-                crate::model::federation::Event::LoadProviders
-            )),
-    ]
-    .spacing(7);
-    if form.show_voice {
-        servers = servers
-            .push(
-                field("Voice server (optional)", &form.voice)
-                    .icon(field_icon(HEADPHONES))
-                    .on_input(|v| Message::AuthField(Field::Voice, v))
-                    .on_submit(if legacy {
-                        Message::Authenticate
-                    } else {
-                        Message::FocusNext
-                    }),
-            )
-            .push(quiet("Leave blank to use the server default."));
+        .spacing(7);
+        if form.show_voice {
+            servers = servers
+                .push(
+                    field("Voice server (optional)", &form.voice)
+                        .icon(field_icon(HEADPHONES))
+                        .on_input(|v| Message::AuthField(Field::Voice, v))
+                        .on_submit(if legacy {
+                            Message::Authenticate
+                        } else {
+                            Message::FocusNext
+                        }),
+                )
+                .push(quiet("Leave blank to use the server default."));
+        }
+        inputs = inputs.push(servers);
     }
-    inputs = inputs.push(servers);
     if crate::vault::AVAILABLE {
         inputs = inputs.push(
             checkbox(form.remember)

@@ -19,7 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["sqlite-bundled"] }
 time = { version = "0.3", features = ["local-offset"] }
-tokio = { workspace = true, features = ["fs", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "sync", "time"] }
 uuid.workspace = true
 webbrowser = "1"
 
@@ -32,7 +32,6 @@ reqwest.workspace = true
 ring.workspace = true
 rustls.workspace = true
 semver = "1"
-tokio = { workspace = true, features = ["io-util"] }
 tray-icon = { version = "0.29", default-features = false }
 windows-capture = "2.0.1"
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }

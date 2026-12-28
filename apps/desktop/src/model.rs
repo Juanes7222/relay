@@ -25,6 +25,7 @@ pub(crate) mod federation;
 use crate::{
     cache::{Catalog, Line, Pending, Profile, Scope, Timeline},
     call, conversation, platform, remote,
+    server_config::ServerConfig,
     settings::{Preferences, SettingsStore},
     vault,
 };
@@ -168,6 +169,7 @@ pub enum AdminField {
 pub struct Boot {
     store: SettingsStore,
     preferences: Preferences,
+    server: ServerConfig,
     restored: Option<(Login, Catalog)>,
 }
 
@@ -181,6 +183,7 @@ pub struct Login {
 pub struct Form {
     pub origin: String,
     pub voice: String,
+    pub managed_server: bool,
     pub username: String,
     pub password: String,
     pub invite: String,
@@ -194,6 +197,7 @@ impl Default for Form {
         Self {
             origin: "http://127.0.0.1:8080".into(),
             voice: String::new(),
+            managed_server: false,
             username: String::new(),
             password: String::new(),
             invite: String::new(),
@@ -555,6 +559,19 @@ impl App {
                         self.shortcut.clone_from(&boot.preferences.shortcut);
                         self.prefs = boot.preferences;
                         self.configure_shortcut();
+                        match boot.server {
+                            ServerConfig::Manual => {}
+                            ServerConfig::Configured(origin) => {
+                                self.form.managed_server = true;
+                                self.form.origin = origin;
+                            }
+                            ServerConfig::Invalid(error) => {
+                                self.form.managed_server = true;
+                                self.form.origin.clear();
+                                self.error = Some(error);
+                                return Task::none();
+                            }
+                        }
                         if let Some((login, catalog)) = boot.restored {
                             return self.activate(login, catalog);
                         }
@@ -564,7 +581,9 @@ impl App {
                 }
             }
             Message::AuthField(field, value) => {
-                if self.busy {
+                if self.busy
+                    || (self.form.managed_server && matches!(field, Field::Origin | Field::Voice))
+                {
                     return Task::none();
                 }
                 if matches!(field, Field::Origin) && self.form.origin != value {
@@ -589,7 +608,9 @@ impl App {
                 self.form.register = !self.form.register;
                 self.error = None;
             }
-            Message::ToggleVoiceServer => self.form.show_voice = !self.form.show_voice,
+            Message::ToggleVoiceServer if !self.form.managed_server => {
+                self.form.show_voice = !self.form.show_voice;
+            }
             Message::Remember(value) => self.form.remember = value,
             Message::Authenticate => return self.authenticate(),
             Message::Federated(event) => return self.federated(event),
@@ -2006,9 +2027,11 @@ impl App {
         self.federation.password.clear();
         self.federation.confirm_unlink = None;
         self.federation.peer = None;
-        self.form.origin.clone_from(&account.profile.origin);
-        self.form.voice.clone_from(&account.profile.voice_origin);
-        self.form.show_voice = !self.form.voice.is_empty();
+        if !self.form.managed_server {
+            self.form.origin.clone_from(&account.profile.origin);
+            self.form.voice.clone_from(&account.profile.voice_origin);
+            self.form.show_voice = !self.form.voice.is_empty();
+        }
         self.form
             .username
             .clone_from(&account.profile.user.username);
@@ -2085,9 +2108,12 @@ fn scroll_bottom() -> Task<Message> {
 }
 
 async fn load() -> Result<Box<Boot>, String> {
+    let server = ServerConfig::load().await;
     let store = SettingsStore::open().await.map_err(local_error)?;
     let preferences = store.preferences().await.map_err(local_error)?;
-    let restored = if let Some(profile) = store.restore_profile().await.map_err(local_error)? {
+    let restored = if let Some(profile) = store.restore_profile().await.map_err(local_error)?
+        && server.allows_session(&profile.origin)
+    {
         let scope = profile.scope();
         match vault::read(scope.clone()).await {
             Ok(Some(secret)) => {
@@ -2109,6 +2135,7 @@ async fn load() -> Result<Box<Boot>, String> {
     Ok(Box::new(Boot {
         store,
         preferences,
+        server,
         restored,
     }))
 }

@@ -13,6 +13,7 @@ $fixturesPath = (Resolve-Path -LiteralPath $Fixtures).Path
 $workPath = (New-Item -ItemType Directory -Path $Work).FullName
 $install = Join-Path $workPath 'Relay installation'
 $desktop = Join-Path $install 'relay-desktop.exe'
+$serverUrlFile = Join-Path $install 'relay-server-url.txt'
 $staging = Join-Path $install '.relay-update'
 $database = Join-Path $workPath 'profile/relay.sqlite3'
 $env:RELAY_DATA_DIR = Split-Path $database
@@ -38,15 +39,23 @@ function Test-InstalledHash([string] $Hash) {
     (Test-Path -LiteralPath $desktop) -and (Get-FileHash -LiteralPath $desktop).Hash -eq $Hash
 }
 
-function Install-Relay([string] $Setup, [string] $Hash) {
-    $result = Start-Process -FilePath (Join-Path $fixturesPath $Setup) -ArgumentList @(
+function Install-Relay([string] $Setup, [string] $Hash, [string] $ServerUrl) {
+    $arguments = @(
         '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/DIR="' + $install + '"')
-    ) -WindowStyle Hidden -Wait -PassThru
+    )
+    if ($ServerUrl) { $arguments += "/SERVERURL=$ServerUrl" }
+    $result = Start-Process -FilePath (Join-Path $fixturesPath $Setup) -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
     if ($result.ExitCode -or !(Test-InstalledHash $Hash) -or
         !(Test-Path -LiteralPath (Join-Path $install 'relay-installation')) -or
         !(Test-Path -LiteralPath (Join-Path $install 'LICENSE-lucide.txt')) -or
         !(Test-Path $uninstallKey) -or !(Test-Path -LiteralPath $shortcut)) {
         throw "Installation from $Setup failed verification (exit $($result.ExitCode))."
+    }
+}
+
+function Assert-ServerUrl([string] $Expected) {
+    if ((Get-Content -LiteralPath $serverUrlFile -Raw).Trim() -cne $Expected) {
+        throw 'Relay did not retain the expected server URL.'
     }
 }
 
@@ -60,7 +69,7 @@ function Uninstall-Relay {
     ) -WindowStyle Hidden -Wait -PassThru
     Wait-For 'uninstaller cleanup' {
         !(Test-Path $uninstallKey) -and !(Test-Path -LiteralPath $shortcut) -and
-        !(Test-Path -LiteralPath $desktop)
+        !(Test-Path -LiteralPath $desktop) -and !(Test-Path -LiteralPath $serverUrlFile)
     }
     if ($result.ExitCode -or !(Test-Path -LiteralPath $database)) {
         throw "Uninstall did not preserve the profile (exit $($result.ExitCode))."
@@ -166,20 +175,25 @@ try {
     }
     Write-Host 'The loopback HTTPS feed is ready.'
 
-    Install-Relay 'current-setup.exe' $currentHash
+    $customServer = 'http://127.0.0.1:1'
+    $packagedServer = "https://localhost:$Port"
+    Install-Relay 'current-setup.exe' $currentHash $customServer
+    Assert-ServerUrl $customServer
     $app = Start-Relay
     Close-Relay $app
     Test-Preferences 'seed'
     Write-Host 'Fresh per-user install, launch, shortcut, and profile creation passed.'
 
     Install-Relay 'next-setup.exe' $nextHash
+    Assert-ServerUrl $customServer
     $app = Start-Relay
     Close-Relay $app
     Test-Preferences 'check'
     Uninstall-Relay
-    Write-Host 'Installer upgrade, launch, uninstall, and profile retention passed.'
+    Write-Host 'Installer upgrade, launch, uninstall, and profile and server URL retention passed.'
 
     Install-Relay 'current-setup.exe' $currentHash
+    Assert-ServerUrl $packagedServer
     'truncated' | Set-Content -LiteralPath $mode -Encoding ascii
     $app = Start-Relay
     $partial = Join-Path $staging 'package.partial'
@@ -215,6 +229,7 @@ try {
     $app = Start-Relay
     Close-Relay $app
     Wait-For 'the cached update to replace the executable' { Test-InstalledHash $nextHash }
+    Assert-ServerUrl $packagedServer
     $app = Start-Relay
     Close-Relay $app
     Test-Preferences 'check'

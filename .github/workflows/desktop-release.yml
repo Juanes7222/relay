@@ -46,6 +46,8 @@ jobs:
           ./packaging/windows/build-desktop.ps1
 
       - name: Build the per-user installer
+        env:
+          RELAY_DESKTOP_SERVER_URL: ${{ vars.RELAY_DESKTOP_SERVER_URL }}
         shell: pwsh
         run: |
           $compilerSource = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_1/innosetup-6.7.1.exe'
@@ -60,7 +62,21 @@ jobs:
           $iscc = Join-Path $compiler 'ISCC.exe'
           $package = Join-Path $PWD $env:RELAY_DESKTOP_BINARY
           $output = Join-Path $PWD 'target/desktop-release'
-          & $iscc "/DRelayVersion=$env:RELAY_VERSION" "/DRelayChannel=$env:RELAY_UPDATE_CHANNEL" "/DRelayPackage=$package" "/O$output" packaging/windows/relay.iss
+          $compilerArgs = @("/DRelayVersion=$env:RELAY_VERSION", "/DRelayChannel=$env:RELAY_UPDATE_CHANNEL", "/DRelayPackage=$package", "/O$output")
+          if ($env:RELAY_DESKTOP_SERVER_URL) {
+            $address = $env:RELAY_DESKTOP_SERVER_URL.Trim()
+            $origin = $null
+            if ($address.Length -gt 1024 -or $address -match '[\x00-\x1f\x7f]' -or
+                ![Uri]::TryCreate($address, [UriKind]::Absolute, [ref]$origin) -or !$origin.Host -or
+                ($origin.Scheme -ne 'https' -and !($origin.Scheme -eq 'http' -and $origin.IsLoopback)) -or
+                $origin.UserInfo -or $origin.AbsolutePath -ne '/' -or $origin.Query -or $origin.Fragment) {
+              throw 'RELAY_DESKTOP_SERVER_URL must be an HTTPS origin, or HTTP on loopback.'
+            }
+            $config = Join-Path $env:RUNNER_TEMP 'relay-server-url.txt'
+            Set-Content -LiteralPath $config -Value $origin.AbsoluteUri -Encoding utf8NoBOM -NoNewline
+            $compilerArgs += "/DRelayServerUrlFile=$config"
+          }
+          & $iscc @compilerArgs packaging/windows/relay.iss
 
       - name: Sign the Windows update manifest
         env:

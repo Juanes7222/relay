@@ -6,6 +6,7 @@ mod conversation;
 mod model;
 mod platform;
 mod remote;
+mod server_config;
 mod settings;
 #[cfg(windows)]
 mod updates;

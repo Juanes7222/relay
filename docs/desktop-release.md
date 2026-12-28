@@ -14,9 +14,21 @@ Build the Windows x64 release executable with `./packaging/windows/build-desktop
 
 The manifest expires after 90 days. Publish a new patch release or refresh the manifest for the exact same published package before it expires. For a refresh, run `packaging/windows/sign_update.py` with the same version, channel, URL and verified package, then replace only the channel's `manifest.json`. To use a different HTTPS host, build with `RELAY_UPDATE_FEED`, `RELAY_UPDATE_PUBLIC_KEY` and `RELAY_UPDATE_CHANNEL`; serve the signed manifest and package there. Replacing the embedded signing key requires distributing a new trusted installer.
 
+## Configure the server origin
+
+Set the GitHub Actions environment variable `RELAY_DESKTOP_SERVER_URL` in `desktop-release` to include a default origin in the installer. Use a public HTTPS origin such as `https://relay.example.com`. The installer writes `relay-server-url.txt` beside the executable. Upgrades preserve a server address already set for that installation.
+
+Operators can provision a generic installer for a specific server from PowerShell.
+
+```powershell
+.\RelayDesktopSetup.exe /SERVERURL=https://relay.example.com
+```
+
+This parameter sets or replaces the installed address. The desktop's process environment variable `RELAY_DESKTOP_SERVER_URL` takes precedence over the file. With neither source set, Relay shows manual server setup. The configured origin is public and is also the default for remote voice signaling.
+
 ## Validate the installer before publishing
 
-Run [Windows installer validation](../.github/workflows/windows-installer-validation.yml) from Actions. One Windows runner compiles two desktop versions and builds their Inno Setup installers. A separate fresh Windows runner installs and launches the desktop, upgrades it, interrupts the HTTPS download, blocks executable replacement with a Windows file lock, retries the staged update offline, and reinstalls after simulated executable damage. The drill checks the Start menu shortcut, installed file hashes, and retention of a saved SQLite preference. It uses a disposable Ed25519 test key and a localhost TLS certificate. The lab script uses the current user's certificate store by default. The hosted workflow uses the disposable machine's certificate store for unattended trust. The drill removes the certificate when it finishes.
+Run [Windows installer validation](../.github/workflows/windows-installer-validation.yml) from Actions. One Windows runner compiles two desktop versions and builds their Inno Setup installers. A separate fresh Windows runner installs and launches the desktop, upgrades it, interrupts the HTTPS download, blocks executable replacement with a Windows file lock, retries the staged update offline, and reinstalls after simulated executable damage. The drill checks the Start menu shortcut, installed file hashes, and retention of the server address and a saved SQLite preference. It uses a disposable Ed25519 test key and a localhost TLS certificate. The lab script uses the current user's certificate store by default. The hosted workflow uses the disposable machine's certificate store for unattended trust. The drill removes the certificate when it finishes.
 
 To repeat the drill in a clean Windows x64 lab with an interactive desktop, use PowerShell 7, Python 3.11 or later, OpenSSL 3, the [workspace build prerequisites](../README.md), and Inno Setup 6.7.1. The prepare script builds the checked-out commit in a separate directory. Use fresh paths and a Windows profile without an experimental Relay install.
 

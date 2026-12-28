@@ -16,6 +16,8 @@ $sourcePath = (New-Item -ItemType Directory -Path (Join-Path $buildPath 'source'
 $archive = Join-Path $buildPath 'source.tar'
 $privateKey = Join-Path $buildPath 'validation-key.pem'
 $publicKey = Join-Path $buildPath 'validation-public.der'
+$serverUrlFile = Join-Path $buildPath 'relay-server-url.txt'
+Set-Content -LiteralPath $serverUrlFile -Value "https://localhost:$Port" -Encoding utf8NoBOM -NoNewline
 
 git archive --format=tar --output=$archive HEAD
 tar -xf $archive -C $sourcePath
@@ -27,6 +29,7 @@ function Build-Package([string] $Name, [string] $Version) {
     Copy-Item -LiteralPath $binary -Destination (Join-Path $fixturePath "$Name.exe")
     $compilerArgs = @(
         "/DRelayVersion=$Version", '/DRelayChannel=experimental', "/DRelayPackage=$binary",
+        "/DRelayServerUrlFile=$serverUrlFile",
         "/O$fixturePath", "/F$Name-setup", 'packaging/windows/relay.iss'
     )
     & $compilerPath @compilerArgs
