@@ -14,12 +14,13 @@ use axum::{
         Path, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    http::{HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION},
     response::{IntoResponse, Response},
     routing::get,
 };
 use relay_protocol::v1::{PROTOCOL_MAJOR, ServerHello, VoiceOffer, envelope::Payload};
 use rtc::{
+    peer_connection::configuration::RTCOfferOptions,
     rtp::{header::Header, packet::Packet},
     rtp_transceiver::{
         RTCRtpTransceiverDirection, RTCRtpTransceiverInit, rtp_sender::RtpCodecKind,
@@ -27,9 +28,10 @@ use rtc::{
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    sync::{Semaphore, broadcast, watch},
+    sync::{Semaphore, broadcast, mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
+use uuid::Uuid;
 use webrtc::{
     media_stream::{
         track_local::{TrackLocal, static_rtp::TrackLocalStaticRTP},
@@ -40,7 +42,8 @@ use webrtc::{
 };
 
 use crate::{
-    signaling::{MAX_SIGNAL_BYTES, decode, encode},
+    admission::{AdmissionError, NodeAuthorizer},
+    signaling::{MAX_SIGNAL_BYTES, RESUME_HEADER, decode, encode},
     transport::{
         MediaNetwork, NEGOTIATION_TIMEOUT, OPUS_PAYLOAD, PeerEvents, audio_track, create_peer,
         local_sdp,
@@ -54,7 +57,24 @@ const MAX_UPLINK_PACKETS_PER_SECOND: u32 = 100;
 const MEDIA_QUEUE: usize = 4;
 const MAX_PACKET_AGE: Duration = Duration::from_millis(60);
 
-type Room = HashMap<u64, broadcast::Sender<ForwardedPacket>>;
+type Room = HashMap<u64, Source>;
+
+#[derive(Clone)]
+struct Source {
+    user: Option<Uuid>,
+    packets: broadcast::Sender<ForwardedPacket>,
+    resume: Option<(Uuid, mpsc::Sender<WebSocket>)>,
+}
+
+enum Authority {
+    Development(String),
+    Accounts(NodeAuthorizer),
+}
+
+struct Lease {
+    grant: relay_protocol::control::VoiceGrantCheck,
+    identity: relay_protocol::control::VoiceAuthorization,
+}
 
 #[derive(Clone)]
 struct ForwardedPacket {
@@ -63,7 +83,7 @@ struct ForwardedPacket {
 }
 
 pub struct Sfu {
-    authorization: String,
+    authorization: Authority,
     network: MediaNetwork,
     permits: Arc<Semaphore>,
     rooms: Mutex<HashMap<String, Room>>,
@@ -91,8 +111,19 @@ impl Sfu {
             token.len() >= 24 && token.bytes().all(|b| b.is_ascii_graphic()),
             "RELAY_MEDIA_TOKEN must have at least 24 visible ASCII characters"
         );
-        Ok(Arc::new(Self {
-            authorization: format!("Bearer {token}"),
+        Ok(Self::with_authority(
+            Authority::Development(format!("Bearer {token}")),
+            network,
+        ))
+    }
+
+    pub fn authenticated(authorizer: NodeAuthorizer, network: MediaNetwork) -> Arc<Self> {
+        Self::with_authority(Authority::Accounts(authorizer), network)
+    }
+
+    fn with_authority(authorization: Authority, network: MediaNetwork) -> Arc<Self> {
+        Arc::new(Self {
+            authorization,
             network,
             permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             rooms: Mutex::new(HashMap::new()),
@@ -102,7 +133,7 @@ impl Sfu {
             forwarded: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
-        }))
+        })
     }
 
     pub fn router(self: &Arc<Self>) -> Router {
@@ -129,19 +160,38 @@ impl Sfu {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn join(self: &Arc<Self>, room: String) -> Result<Participant> {
+    fn join(self: &Arc<Self>, room: String, user: Option<Uuid>) -> Result<Participant, StatusCode> {
         let mut rooms = self.rooms();
         let members = rooms.entry(room.clone()).or_default();
-        ensure!(members.len() < MAX_PARTICIPANTS, "voice room is full");
+        if members.len() >= MAX_PARTICIPANTS {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if user.is_some_and(|user| members.values().any(|source| source.user == Some(user))) {
+            return Err(StatusCode::CONFLICT);
+        }
         let id = self.next_id.fetch_add(1, Relaxed);
         let source = broadcast::channel(MEDIA_QUEUE).0;
-        members.insert(id, source.clone());
+        let resume = user.map(|_| {
+            let (sender, receiver) = mpsc::channel(1);
+            (Uuid::new_v4(), sender, receiver)
+        });
+        members.insert(
+            id,
+            Source {
+                user,
+                packets: source.clone(),
+                resume: resume
+                    .as_ref()
+                    .map(|(key, sender, _)| (*key, sender.clone())),
+            },
+        );
         self.membership.send_replace(());
         Ok(Participant {
             sfu: self.clone(),
             room,
             id,
             source,
+            resume: resume.map(|(key, _, receiver)| (key, receiver)),
         })
     }
 }
@@ -151,6 +201,7 @@ struct Participant {
     room: String,
     id: u64,
     source: broadcast::Sender<ForwardedPacket>,
+    resume: Option<(Uuid, mpsc::Receiver<WebSocket>)>,
 }
 
 impl Drop for Participant {
@@ -172,12 +223,6 @@ async fn upgrade(
     headers: HeaderMap,
     socket: WebSocketUpgrade,
 ) -> Response {
-    let authorized = headers
-        .get(AUTHORIZATION)
-        .is_some_and(|value| bool::from(value.as_bytes().ct_eq(sfu.authorization.as_bytes())));
-    if !authorized {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     if room.is_empty()
         || room.len() > 64
         || !room
@@ -186,28 +231,119 @@ async fn upgrade(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if let Some(key) = headers.get(RESUME_HEADER) {
+        return resume_upgrade(&sfu, &room, key, socket);
+    }
     let Ok(permit) = sfu.permits.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let mut credentials = headers.get_all(AUTHORIZATION).iter();
+    let Some(credential) = credentials.next() else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if credentials.next().is_some() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let (room, lease) = match &sfu.authorization {
+        Authority::Development(expected) => {
+            if !bool::from(credential.as_bytes().ct_eq(expected.as_bytes())) {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            (room, None)
+        }
+        Authority::Accounts(authorizer) => {
+            let Ok(room) = room.parse::<Uuid>() else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            let Some((scheme, token)) = credential
+                .to_str()
+                .ok()
+                .and_then(|header| header.split_once(' '))
+            else {
+                return StatusCode::UNAUTHORIZED.into_response();
+            };
+            if !scheme.eq_ignore_ascii_case("bearer") || token.len() != 43 {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            let grant = relay_protocol::control::VoiceGrantCheck {
+                room_id: room,
+                token: token.to_owned(),
+            };
+            let identity = match authorizer.claim(&grant).await {
+                Ok(identity) if identity.room_id == room => identity,
+                Ok(_) | Err(AdmissionError::Denied) => {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                Err(AdmissionError::Unavailable) => {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            };
+            (room.to_string(), Some(Lease { grant, identity }))
+        }
+    };
+    let member = match sfu.join(room, lease.as_ref().map(|lease| lease.identity.user_id)) {
+        Ok(member) => member,
+        Err(status) => return status.into_response(),
+    };
+    let resume_key = member.resume.as_ref().map(|(key, _)| key.to_string());
+    let mut response = socket_limits(socket).on_upgrade(move |mut socket| async move {
+        let _permit = permit;
+        if serve_client(&mut socket, member, lease).await.is_err() {
+            tracing::debug!("voice signaling session closed");
+        }
+    });
+    if let Some(mut value) = resume_key.and_then(|key| HeaderValue::from_str(&key).ok()) {
+        value.set_sensitive(true);
+        response.headers_mut().insert(RESUME_HEADER, value);
+    }
+    response
+}
+
+fn resume_upgrade(sfu: &Sfu, room: &str, key: &HeaderValue, socket: WebSocketUpgrade) -> Response {
+    let Some((room, key)) = room
+        .parse::<Uuid>()
+        .ok()
+        .zip(key.to_str().ok().and_then(|key| key.parse::<Uuid>().ok()))
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let sender = sfu.rooms().get(&room.to_string()).and_then(|members| {
+        members
+            .values()
+            .filter_map(|source| source.resume.as_ref())
+            .find(|(expected, _)| bool::from(expected.as_bytes().ct_eq(key.as_bytes())))
+            .map(|(_, sender)| sender.clone())
+    });
+    let Some(sender) = sender else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(permit) = sender.try_reserve_owned() else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    socket_limits(socket).on_upgrade(move |socket| async move {
+        permit.send(socket);
+    })
+}
+
+fn socket_limits(socket: WebSocketUpgrade) -> WebSocketUpgrade {
     socket
+        .read_buffer_size(8192)
+        .write_buffer_size(0)
         .max_message_size(MAX_SIGNAL_BYTES)
         .max_frame_size(MAX_SIGNAL_BYTES)
         .max_write_buffer_size(MAX_SIGNAL_BYTES * 3)
-        .on_upgrade(move |mut socket| async move {
-            let _permit = permit;
-            if serve_client(&mut socket, sfu, room).await.is_err() {
-                tracing::debug!("voice signaling session closed");
-            }
-        })
 }
 
-async fn serve_client(socket: &mut WebSocket, sfu: Arc<Sfu>, room: String) -> Result<()> {
+async fn serve_client(
+    socket: &mut WebSocket,
+    mut member: Participant,
+    lease: Option<Lease>,
+) -> Result<()> {
     let hello = tokio::time::timeout(NEGOTIATION_TIMEOUT, read_signal(socket)).await??;
     ensure!(
         matches!(hello.payload, Some(Payload::ClientHello(hello)) if hello.supported_protocol_majors.contains(&PROTOCOL_MAJOR)),
         "expected a voice protocol hello"
     );
-    let member = sfu.join(room)?;
     send_signal(
         socket,
         Message::Binary(encode(
@@ -218,11 +354,34 @@ async fn serve_client(socket: &mut WebSocket, sfu: Arc<Sfu>, room: String) -> Re
         )),
     )
     .await?;
-    let (peer, mut events) = create_peer(&sfu.network).await?;
-    let result = run_session(socket, &member, peer.as_ref(), &mut events).await;
+    let (peer, mut events) = create_peer(&member.sfu.network).await?;
+    let resume = member.resume.take().map(|(_, receiver)| receiver);
+    let result = tokio::select! {
+        result = run_session(socket, &member, peer.as_ref(), &mut events, resume) => result,
+        () = lease_expired(&member.sfu.authorization, lease) => {
+            tracing::info!("voice authorization ended");
+            Ok(())
+        }
+    };
     drop(member);
     let _ = tokio::time::timeout(Duration::from_secs(2), peer.close()).await;
     result
+}
+
+async fn lease_expired(authority: &Authority, lease: Option<Lease>) {
+    let (Authority::Accounts(authorizer), Some(lease)) = (authority, lease) else {
+        return std::future::pending().await;
+    };
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        match authorizer.renew(&lease.grant).await {
+            Ok(identity)
+                if identity.user_id == lease.identity.user_id
+                    && identity.session_id == lease.identity.session_id
+                    && identity.room_id == lease.identity.room_id => {}
+            _ => return,
+        }
+    }
 }
 
 async fn send_signal(socket: &mut WebSocket, message: Message) -> Result<()> {
@@ -285,7 +444,11 @@ async fn sync_subscriptions(
             peer.get_transceivers().await.len() < MAX_TRANSCEIVERS_PER_SESSION,
             "voice connection must rejoin after subscription churn"
         );
-        let media = audio_track(format!("participant-{id}"));
+        let stream_id = source.user.map_or_else(
+            || format!("participant-{id}"),
+            |user| format!("{user}/{id}"),
+        );
+        let media = audio_track(stream_id);
         let ssrc = media
             .ssrcs()
             .next()
@@ -304,7 +467,7 @@ async fn sync_subscriptions(
             .sender()
             .await?
             .ok_or_else(|| anyhow!("missing voice downlink sender"))?;
-        let packets = source.subscribe();
+        let packets = source.packets.subscribe();
         let forwarding = tokio::spawn(forward(track, ssrc, packets, member.sfu.clone()));
         subscriptions.insert(id, Subscription { sender, forwarding });
         changed = true;
@@ -317,6 +480,7 @@ async fn run_session(
     member: &Participant,
     peer: &dyn PeerConnection,
     events: &mut PeerEvents,
+    mut resume: Option<mpsc::Receiver<WebSocket>>,
 ) -> Result<()> {
     peer.add_transceiver_from_kind(
         RtpCodecKind::Audio,
@@ -331,23 +495,46 @@ async fn run_session(
     let mut incoming = JoinSet::new();
     let mut publishing = false;
     let mut offer_number = 0_u64;
-    let mut keepalive = tokio::time::interval(Duration::from_secs(10));
-    let mut last_rx = Instant::now();
+    let mut keepalive = tokio::time::interval(Duration::from_secs(20));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ping_id = 0u64;
+    let mut awaiting_pong = None;
+    let mut restart = false;
+    let mut last_restart: Option<Instant> = None;
+    let mut disconnected = None;
+    let mut connection_check = tokio::time::interval(Duration::from_secs(1));
+    connection_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         membership.borrow_and_update();
-        if sync_subscriptions(member, peer, &mut subscriptions).await? || offer_number == 0 {
+        let changed = sync_subscriptions(member, peer, &mut subscriptions).await?;
+        if restart || changed || offer_number == 0 {
+            let options = if restart {
+                last_restart = Some(Instant::now());
+                restart = false;
+                Some(RTCOfferOptions { ice_restart: true })
+            } else {
+                None
+            };
             offer_number += 1;
             let id = offer_number.to_string();
-            let offer = peer.create_offer(None).await?;
+            let offer = peer.create_offer(options).await?;
             let sdp = local_sdp(peer, events, offer).await?;
             send_signal(
                 socket,
                 Message::Binary(encode(id.clone(), Payload::VoiceOffer(VoiceOffer { sdp }))),
             )
             .await?;
-            let response = tokio::time::timeout(NEGOTIATION_TIMEOUT, read_signal(socket)).await??;
-            last_rx = Instant::now();
+            let response = tokio::time::timeout(NEGOTIATION_TIMEOUT, async {
+                loop {
+                    let signal = read_signal(socket).await?;
+                    if !matches!(signal.payload, Some(Payload::VoiceRestart(_))) {
+                        return Ok::<_, anyhow::Error>(signal);
+                    }
+                }
+            })
+            .await??;
+            awaiting_pong = None;
             ensure!(
                 response.message_id == id,
                 "unexpected voice answer identifier"
@@ -362,10 +549,13 @@ async fn run_session(
         loop {
             tokio::select! {
                 update = membership.changed() => { update?; break; }
-                Some(track) = events.tracks.recv(), if !publishing => {
-                    publishing = true;
-                    incoming.spawn(publish(track, member.source.clone(), member.sfu.clone()));
+                Some(track) = events.tracks.recv() => {
+                    if !publishing {
+                        publishing = true;
+                        incoming.spawn(publish(track, member.source.clone(), member.sfu.clone()));
+                    }
                 }
+                _ = incoming.join_next(), if !incoming.is_empty() => publishing = false,
                 changed = events.state.changed() => {
                     changed?;
                     if matches!(*events.state.borrow(), RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) {
@@ -373,16 +563,77 @@ async fn run_session(
                     }
                 }
                 next = socket.recv() => match next {
-                    Some(Ok(Message::Pong(_) | Message::Ping(_))) => last_rx = Instant::now(),
-                    _ => return Ok(()),
+                    Some(Ok(Message::Pong(bytes))) if bytes.as_ref() == ping_id.to_be_bytes() => awaiting_pong = None,
+                    Some(Ok(Message::Pong(_) | Message::Ping(_))) => {}
+                    Some(Ok(Message::Binary(bytes))) if matches!(decode(bytes.clone()).ok().and_then(|signal| signal.payload), Some(Payload::VoiceRestart(_))) => {
+                        if last_restart.is_none_or(|previous| previous.elapsed() >= Duration::from_secs(15)) {
+                            restart = true;
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => return Ok(()),
+                    _ => {
+                        if !resume_socket(socket, resume.as_mut()).await { return Ok(()); }
+                        awaiting_pong = None;
+                        break;
+                    }
                 },
+                _ = connection_check.tick() => {
+                    if *events.state.borrow() == RTCPeerConnectionState::Disconnected {
+                        let elapsed = disconnected.get_or_insert_with(Instant::now).elapsed();
+                        if elapsed >= Duration::from_secs(15) {
+                            return Ok(());
+                        }
+                        if elapsed >= Duration::from_secs(3)
+                            && last_restart.is_none_or(|previous| previous.elapsed() >= Duration::from_secs(15))
+                        {
+                            restart = true;
+                            break;
+                        }
+                    } else {
+                        disconnected = None;
+                    }
+                }
                 _ = keepalive.tick() => {
-                    ensure!(last_rx.elapsed() < Duration::from_secs(30), "voice signaling timed out");
-                    send_signal(socket, Message::Ping(Default::default())).await?;
+                    ping_id = ping_id.wrapping_add(1);
+                    if send_signal(socket, Message::Ping(ping_id.to_be_bytes().to_vec().into())).await.is_err() {
+                        if !resume_socket(socket, resume.as_mut()).await { return Ok(()); }
+                        awaiting_pong = None;
+                        break;
+                    }
+                    awaiting_pong = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                }
+                _ = pong_expiry(awaiting_pong) => {
+                    if !resume_socket(socket, resume.as_mut()).await { return Ok(()); }
+                    awaiting_pong = None;
+                    break;
                 }
             }
         }
     }
+}
+
+async fn pong_expiry(deadline: Option<tokio::time::Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline).await;
+    } else {
+        std::future::pending().await
+    }
+}
+
+async fn resume_socket(
+    socket: &mut WebSocket,
+    resume: Option<&mut mpsc::Receiver<WebSocket>>,
+) -> bool {
+    if let Some(resume) = resume
+        && let Ok(Some(replacement)) =
+            tokio::time::timeout(Duration::from_secs(12), resume.recv()).await
+    {
+        *socket = replacement;
+        tracing::debug!("voice signaling resumed");
+        return true;
+    }
+    false
 }
 
 async fn publish(

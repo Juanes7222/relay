@@ -25,6 +25,7 @@ pub(crate) struct App {
     pub(crate) passwords: Arc<PasswordWork>,
     pub(crate) media_key: Option<[u8; 32]>,
     pub(crate) realtime: Arc<crate::realtime::Hub>,
+    pub(crate) turn: Option<Arc<crate::voice::TurnIssuer>>,
     requests: Arc<Semaphore>,
 }
 
@@ -34,6 +35,7 @@ impl App {
             pool,
             media_key,
             realtime: Arc::new(crate::realtime::Hub::default()),
+            turn: None,
             passwords: Arc::new(PasswordWork::new().await?),
             requests: Arc::new(Semaphore::new(64)),
         })

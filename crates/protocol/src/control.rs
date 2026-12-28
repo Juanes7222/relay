@@ -9,6 +9,17 @@ pub struct VoiceGrant {
     pub room_id: Uuid,
     pub token: String,
     pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<VoiceTurnCredentials>,
+}
+
+/// Temporary credentials for the configured TURN relay.
+#[derive(Deserialize, Serialize)]
+pub struct VoiceTurnCredentials {
+    pub url: String,
+    pub username: String,
+    pub credential: String,
+    pub expires_at: i64,
 }
 
 /// A media node asks the control plane to validate a grant for the requested room.
@@ -20,7 +31,7 @@ pub struct VoiceGrantCheck {
 }
 
 /// The control plane derives this identity from a valid, room-scoped grant.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct VoiceAuthorization {
     pub user_id: Uuid,
     pub session_id: Uuid,

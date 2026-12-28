@@ -62,7 +62,7 @@ The desktop window saves its appearance preference to `relay.sqlite3` in the OS-
 
 ### Group voice
 
-The media service and voice CLI run independently of the desktop and database. See the [voice development guide](docs/voice.md) for joining a room, configuring ICE and TURN, and running the synthetic voice test.
+The SFU and headless voice client run independently of the desktop. Account-based rooms use the control server for admission. See the [voice guide](docs/voice.md) for authenticated setup, devices, ICE and TURN, and the standalone synthetic tests.
 
 ### Text chat
 

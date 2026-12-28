@@ -1,3 +1,4 @@
+mod group_voice;
 mod realtime;
 
 use axum::{

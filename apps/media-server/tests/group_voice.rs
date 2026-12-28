@@ -41,6 +41,10 @@ async fn switch_membership(sfu: &Sfu, expected: usize) {
 }
 
 async fn exercise(clients: &mut [&mut Client], impair: bool) {
+    exercise_for(clients, impair, 75).await;
+}
+
+async fn exercise_for(clients: &mut [&mut Client], impair: bool, frames: usize) {
     let pcm: [f32; FRAME_SAMPLES] =
         std::array::from_fn(|i| (std::f32::consts::TAU * 300.0 * i as f32 / 48_000.0).sin() * 0.15);
     let opus = VoiceEncoder::new().unwrap().encode(&pcm).unwrap();
@@ -49,7 +53,7 @@ async fn exercise(clients: &mut [&mut Client], impair: bool) {
     let mut audible_at = vec![None; clients.len()];
     let mut tick = tokio::time::interval(FRAME_DURATION);
     let start = Instant::now();
-    for frame in 0..75 {
+    for frame in 0..frames {
         tick.tick().await;
         for (client, ((sources, mixer), audible)) in clients.iter_mut().zip(
             sources
@@ -98,6 +102,47 @@ async fn exercise(clients: &mut [&mut Client], impair: bool) {
             clients[index].0.stats().await
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in simultaneous room load probe"]
+async fn concurrent_room_load() {
+    let sfu = Sfu::new(TOKEN, MediaNetwork::from_env().unwrap()).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let base = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, sfu.router()).into_future());
+    let participants = std::env::var("RELAY_VOICE_LOAD_PER_ROOM")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(10);
+    let seconds = std::env::var("RELAY_VOICE_LOAD_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(10);
+    assert!((2..=12).contains(&participants) && (2..=3600).contains(&seconds));
+    let connect_room = async |room: &str| {
+        let mut clients = Vec::new();
+        for _ in 0..participants {
+            clients.push(connect(&base, room).await);
+        }
+        clients
+    };
+    let (mut left, mut right) = tokio::join!(connect_room("left"), connect_room("right"));
+    let mut left_peers = left.iter_mut().collect::<Vec<_>>();
+    let mut right_peers = right.iter_mut().collect::<Vec<_>>();
+    tokio::join!(
+        exercise_for(&mut left_peers, false, seconds * 50),
+        exercise_for(&mut right_peers, false, seconds * 50),
+    );
+    for (session, _) in left.into_iter().chain(right) {
+        session.close().await;
+    }
+    switch_membership(&sfu, 0).await;
+    println!(
+        "concurrent voice load: {participants} per room over {seconds}s; {:?}",
+        sfu.stats()
+    );
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

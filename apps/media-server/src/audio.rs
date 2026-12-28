@@ -39,6 +39,10 @@ impl VoiceEncoder {
         Ok(Bytes::copy_from_slice(&self.scratch[..size]))
     }
 
+    pub fn set_dtx(&mut self, enabled: bool) -> opus::Result<()> {
+        self.encoder.set_dtx(enabled)
+    }
+
     pub fn update_network(&mut self, stats: crate::client::NetworkStats) -> opus::Result<()> {
         if let Some(bps) = stats.estimated_uplink_bps.filter(|bps| bps.is_finite()) {
             self.encoder
@@ -64,11 +68,13 @@ pub struct AudioStats {
     pub concealed_frames: u64,
     pub max_jitter_ms: f64,
     pub max_target_ms: u32,
+    pub current_target_ms: u32,
 }
 
 #[derive(Default)]
 pub struct Mixer {
     tracks: HashMap<Arc<str>, Playout>,
+    gains: HashMap<String, f32>,
     stats: AudioStats,
 }
 
@@ -77,11 +83,14 @@ impl Mixer {
         self.stats
     }
 
+    pub fn active_sources(&self) -> impl Iterator<Item = &str> {
+        self.tracks.keys().map(|id| participant_identity(id))
+    }
+
     pub fn set_gain(&mut self, participant: &str, gain: f32) {
-        if gain.is_finite()
-            && let Some(track) = self.tracks.get_mut(participant)
-        {
-            track.gain = gain.clamp(0.0, 2.0);
+        if gain.is_finite() && (self.gains.len() < 128 || self.gains.contains_key(participant)) {
+            self.gains
+                .insert(participant.to_owned(), gain.clamp(0.0, 2.0));
         }
     }
 
@@ -109,12 +118,17 @@ impl Mixer {
             .retain(|_, track| now.saturating_duration_since(track.last_arrival) < TRACK_IDLE);
         let mut mix = [0.0; FRAME_SAMPLES];
         let mut active = 0_u16;
-        for track in self.tracks.values_mut() {
+        self.stats.current_target_ms = 0;
+        for (id, track) in &mut self.tracks {
+            self.stats.current_target_ms =
+                self.stats.current_target_ms.max(track.target as u32 * 20);
             let mut pcm = [0.0; FRAME_SAMPLES];
-            if track.render(now, &mut pcm, &mut self.stats) {
+            let identity = participant_identity(id);
+            let gain = self.gains.get(identity).copied().unwrap_or(1.0);
+            if track.render(now, &mut pcm, &mut self.stats) && gain > 0.0 {
                 active += 1;
                 for (sum, sample) in mix.iter_mut().zip(pcm) {
-                    *sum += sample * track.gain;
+                    *sum += sample * gain;
                 }
             }
         }
@@ -124,6 +138,10 @@ impl Mixer {
         }
         mix
     }
+}
+
+fn participant_identity(stream: &str) -> &str {
+    stream.split_once('/').map_or(stream, |(user, _)| user)
 }
 
 struct Playout {
@@ -139,7 +157,6 @@ struct Playout {
     active_target: usize,
     ticks_since_trim: usize,
     missing_run: usize,
-    gain: f32,
 }
 
 impl Playout {
@@ -157,7 +174,6 @@ impl Playout {
             active_target: MIN_FRAMES,
             ticks_since_trim: 0,
             missing_run: 0,
-            gain: 1.0,
         })
     }
 
@@ -277,5 +293,60 @@ impl Playout {
         }
         stats.concealed_frames += 1;
         self.decoder.decode_float(&[], pcm, false).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtc::rtp::{header::Header, packet::Packet};
+
+    #[test]
+    fn reordered_frames_stay_ordered_and_gain_survives_new_stream_epochs() {
+        let start = Instant::now();
+        let pcm = std::array::from_fn(|i| (i as f32 * 0.1).sin() * 0.2);
+        let mut encoder = VoiceEncoder::new().unwrap();
+        let payloads = (0..3)
+            .map(|_| encoder.encode(&pcm).unwrap())
+            .collect::<Vec<_>>();
+        let packet = |id: &str, index: usize, ms| VoicePacket {
+            participant: id.into(),
+            received_at: start + Duration::from_millis(ms),
+            rtp: Packet {
+                header: Header {
+                    sequence_number: index as u16,
+                    timestamp: index as u32 * FRAME_SAMPLES as u32,
+                    ..Header::default()
+                },
+                payload: payloads[index].clone(),
+            },
+        };
+        let mut mixer = Mixer::default();
+        mixer.set_gain("alice", 0.0);
+        mixer.push(packet("alice/1", 1, 22)).unwrap();
+        mixer.push(packet("alice/1", 0, 26)).unwrap();
+        mixer.push(packet("alice/1", 1, 28)).unwrap();
+        mixer.push(packet("alice/1", 2, 45)).unwrap();
+        let now = start + Duration::from_millis(110);
+        assert!(mixer.mix(now).iter().all(|sample| *sample == 0.0));
+        assert_eq!(mixer.stats().late_or_duplicate, 1);
+        assert_eq!(mixer.stats().missing_frames, 0);
+        mixer.set_gain("alice", 1.0);
+        assert!(
+            mixer
+                .mix(now + FRAME_DURATION)
+                .iter()
+                .any(|sample| sample.abs() > 0.01)
+        );
+        mixer.set_gain("alice", 0.0);
+        mixer.mix(start + Duration::from_secs(2));
+        mixer.push(packet("alice/2", 0, 2010)).unwrap();
+        mixer.push(packet("alice/2", 1, 2030)).unwrap();
+        assert!(
+            mixer
+                .mix(start + Duration::from_millis(2100))
+                .iter()
+                .all(|sample| *sample == 0.0)
+        );
     }
 }

@@ -13,6 +13,7 @@ message Envelope {
     ServerHello server_hello = 11;
     VoiceOffer voice_offer = 12;
     VoiceAnswer voice_answer = 13;
+    VoiceRestart voice_restart = 14;
     SubscribeText subscribe_text = 20;
     UnsubscribeText unsubscribe_text = 21;
     TextSubscription text_subscription = 22;
@@ -43,6 +44,9 @@ message VoiceOffer {
 message VoiceAnswer {
   string sdp = 1;
 }
+
+// Requests a fresh ICE negotiation from the SFU.
+message VoiceRestart {}
 
 message SubscribeText {
   string channel_id = 1;

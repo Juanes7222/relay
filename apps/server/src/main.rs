@@ -73,9 +73,13 @@ async fn revoke_site_invitation(pool: &PgPool, id: &str) -> Result<()> {
 
 async fn serve(pool: PgPool) -> Result<()> {
     let config::Listeners { public, media } = config::Listeners::from_env().await?;
-    let app = api::App::new(pool.clone(), media.as_ref().map(|(_, key)| *key))
+    let mut app = api::App::new(pool.clone(), media.as_ref().map(|(_, key)| *key))
         .await
         .map_err(|_| anyhow!("could not initialize password hashing"))?;
+    app.turn = voice::TurnIssuer::from_env()?.map(std::sync::Arc::new);
+    if app.turn.is_some() && media.is_none() {
+        bail!("TURN credential issuance requires the media authorization listener");
+    }
     let (stop, wait) = watch::channel(false);
     let realtime = app.realtime.clone();
     let signal = tokio::spawn(async move {

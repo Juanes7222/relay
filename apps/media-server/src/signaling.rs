@@ -4,6 +4,7 @@ use prost::Message;
 use relay_protocol::v1::{Envelope, PROTOCOL_MAJOR, envelope::Payload};
 
 pub const MAX_SIGNAL_BYTES: usize = 64 * 1024;
+pub const RESUME_HEADER: &str = "relay-voice-resume";
 
 pub fn encode(id: String, payload: Payload) -> Bytes {
     Bytes::from(

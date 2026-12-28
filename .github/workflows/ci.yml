@@ -43,7 +43,7 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      - name: Test PostgreSQL migrations and control API
+      - name: Test PostgreSQL, control API, and authenticated voice
         if: runner.os == 'Linux'
         shell: bash
         run: |

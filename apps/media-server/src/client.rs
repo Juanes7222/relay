@@ -9,7 +9,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use relay_protocol::v1::{ClientHello, PROTOCOL_MAJOR, VoiceAnswer, envelope::Payload};
+use relay_protocol::v1::{
+    ClientHello, PROTOCOL_MAJOR, VoiceAnswer, VoiceRestart, envelope::Payload,
+};
 use rtc::{media::Sample, rtp::packet::Packet};
 use tokio::{
     net::TcpStream,
@@ -18,7 +20,9 @@ use tokio::{
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
-    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+    tungstenite::{
+        Message, client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig,
+    },
 };
 use webrtc::{
     media_stream::{
@@ -32,15 +36,21 @@ use webrtc::{
 };
 
 use crate::{
-    signaling::{MAX_SIGNAL_BYTES, decode, encode},
+    admission::GrantProvider,
+    signaling::{MAX_SIGNAL_BYTES, RESUME_HEADER, decode, encode},
     transport::{
         MediaNetwork, NEGOTIATION_TIMEOUT, OPUS_PAYLOAD, PeerEvents, audio_track, create_peer,
-        local_sdp,
+        initialize_tls, local_sdp,
     },
 };
 
 pub const FRAME_DURATION: Duration = Duration::from_millis(20);
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Resume {
+    url: String,
+    key: HeaderValue,
+}
 
 pub struct VoicePacket {
     pub participant: Arc<str>,
@@ -57,6 +67,16 @@ pub struct NetworkStats {
     pub ice_rtt_ms: Option<f64>,
     pub estimated_uplink_bps: Option<f64>,
     pub uplink_loss_fraction: Option<f64>,
+    pub sent_rtp_bytes: u64,
+    pub turn_relay: Option<bool>,
+    pub signaling_resumes: u64,
+    pub negotiations: u64,
+}
+
+#[derive(Default)]
+struct SignalingStats {
+    resumes: AtomicU64,
+    negotiations: AtomicU64,
 }
 
 pub struct VoiceSession {
@@ -67,14 +87,31 @@ pub struct VoiceSession {
     stop: watch::Sender<bool>,
     state: watch::Receiver<RTCPeerConnectionState>,
     estimated_bitrate: Arc<AtomicU64>,
+    restart: mpsc::Sender<()>,
+    signaling: Arc<SignalingStats>,
 }
 
 impl VoiceSession {
+    /// Obtain a fresh control grant and join the assigned voice channel.
+    pub async fn connect_account(
+        url: &str,
+        account: &GrantProvider,
+        network: &MediaNetwork,
+    ) -> Result<(Self, mpsc::Receiver<VoicePacket>)> {
+        let grant = account.issue().await?;
+        let mut network = network.clone();
+        if let Some(turn) = grant.turn {
+            network.use_turn(turn);
+        }
+        Self::connect(url, &grant.token, &network).await
+    }
+
     pub async fn connect(
         url: &str,
         token: &str,
         network: &MediaNetwork,
     ) -> Result<(Self, mpsc::Receiver<VoicePacket>)> {
+        initialize_tls();
         let mut request = url
             .into_client_request()
             .context("invalid voice WebSocket URL")?;
@@ -85,23 +122,29 @@ impl VoiceSession {
                     && matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"))),
             "remote voice signaling requires wss"
         );
-        request.headers_mut().insert(
-            "Authorization",
+        let mut credential: tokio_tungstenite::tungstenite::http::HeaderValue =
             format!("Bearer {token}")
                 .parse()
-                .context("invalid voice credential")?,
-        );
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_SIGNAL_BYTES))
-            .max_frame_size(Some(MAX_SIGNAL_BYTES))
-            .max_write_buffer_size(MAX_SIGNAL_BYTES * 3)
-            .write_buffer_size(0);
-        let (mut socket, _) = tokio::time::timeout(
+                .context("invalid voice credential")?;
+        credential.set_sensitive(true);
+        request.headers_mut().insert("Authorization", credential);
+        let (mut socket, response) = tokio::time::timeout(
             NEGOTIATION_TIMEOUT,
-            connect_async_with_config(request, Some(config), false),
+            connect_async_with_config(request, Some(socket_config()), true),
         )
         .await
         .context("voice signaling connect timed out")??;
+        let resume = response
+            .headers()
+            .get(RESUME_HEADER)
+            .cloned()
+            .map(|mut key| {
+                key.set_sensitive(true);
+                Resume {
+                    url: url.to_owned(),
+                    key,
+                }
+            });
         socket
             .send(Message::Binary(encode(
                 "hello".into(),
@@ -142,12 +185,21 @@ impl VoiceSession {
         let estimated_bitrate = events.estimated_bitrate.clone();
         let (packets, received) = mpsc::channel(128);
         let (stop, mut stopping) = watch::channel(false);
+        let (restart, mut restarts) = mpsc::channel(1);
         let driver_peer = peer.clone();
+        let signaling = Arc::new(SignalingStats::default());
+        signaling.negotiations.store(1, Relaxed);
+        let stats = signaling.clone();
         let supervisor = tokio::spawn(async move {
             let mut inbound = JoinSet::new();
             tokio::select! {
-                _ = stopping.changed() => {}
-                result = run(&mut socket, driver_peer.as_ref(), &mut events, &packets, &mut inbound) => {
+                _ = stopping.changed() => {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
+                }
+                result = run(
+                    &mut socket, driver_peer.as_ref(), &mut events, &packets, &mut inbound,
+                    DriverSignals { restarts: &mut restarts, resume: resume.as_ref(), stats: &stats },
+                ) => {
                     if result.is_err() { tracing::debug!("voice connection ended"); }
                 }
             }
@@ -163,6 +215,8 @@ impl VoiceSession {
                 stop,
                 state,
                 estimated_bitrate,
+                restart,
+                signaling,
             },
             received,
         ))
@@ -170,6 +224,11 @@ impl VoiceSession {
 
     pub fn state(&self) -> RTCPeerConnectionState {
         *self.state.borrow()
+    }
+
+    /// Ask the SFU to restart ICE after a local network change.
+    pub fn request_ice_restart(&self) {
+        let _ = self.restart.try_send(());
     }
 
     pub async fn wait_connected(&mut self) -> Result<()> {
@@ -226,6 +285,8 @@ impl VoiceSession {
         let estimate = self.estimated_bitrate.load(Relaxed);
         let mut stats = NetworkStats {
             estimated_uplink_bps: (estimate != 0).then_some(estimate as f64),
+            signaling_resumes: self.signaling.resumes.load(Relaxed),
+            negotiations: self.signaling.negotiations.load(Relaxed),
             ..Default::default()
         };
         let selected_pair = report.iter().find_map(|entry| match entry {
@@ -237,6 +298,17 @@ impl VoiceSession {
         if let Some(RTCStatsReportEntry::IceCandidatePair(pair)) = selected_pair {
             stats.ice_rtt_ms =
                 (pair.responses_received > 0).then_some(pair.current_round_trip_time * 1000.0);
+            if let (
+                Some(RTCStatsReportEntry::LocalCandidate(local)),
+                Some(RTCStatsReportEntry::RemoteCandidate(remote)),
+            ) = (
+                report.get(&pair.local_candidate_id),
+                report.get(&pair.remote_candidate_id),
+            ) {
+                use rtc::peer_connection::transport::RTCIceCandidateType::Relay;
+                stats.turn_relay =
+                    Some(local.candidate_type == Relay || remote.candidate_type == Relay);
+            }
         }
         for entry in report.iter() {
             match entry {
@@ -252,6 +324,9 @@ impl VoiceSession {
                     if remote.round_trip_time_measurements > 0 =>
                 {
                     stats.uplink_loss_fraction = Some(remote.fraction_lost);
+                }
+                RTCStatsReportEntry::OutboundRtp(outbound) => {
+                    stats.sent_rtp_bytes += outbound.sent_rtp_stream_stats.bytes_sent;
                 }
                 _ => {}
             }
@@ -277,7 +352,10 @@ async fn read_signal(socket: &mut Socket) -> Result<relay_protocol::v1::Envelope
     loop {
         match tokio::time::timeout(Duration::from_secs(30), socket.next()).await? {
             Some(Ok(Message::Binary(bytes))) => return decode(bytes),
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(Message::Ping(_))) => {
+                tokio::time::timeout(Duration::from_secs(2), socket.flush()).await??;
+            }
+            Some(Ok(Message::Pong(_))) => {}
             _ => anyhow::bail!("voice signaling disconnected"),
         }
     }
@@ -309,24 +387,44 @@ async fn answer(
     Ok(())
 }
 
+struct DriverSignals<'a> {
+    restarts: &'a mut mpsc::Receiver<()>,
+    resume: Option<&'a Resume>,
+    stats: &'a SignalingStats,
+}
+
 async fn run(
     socket: &mut Socket,
     peer: &dyn PeerConnection,
     events: &mut PeerEvents,
     packets: &mpsc::Sender<VoicePacket>,
     inbound: &mut JoinSet<()>,
+    signals: DriverSignals<'_>,
 ) -> Result<()> {
     // Keep socket deadlines across track and connection events.
     let activity_deadline = tokio::time::sleep(Duration::from_secs(32));
     tokio::pin!(activity_deadline);
     loop {
         tokio::select! {
+            Some(()) = signals.restarts.recv() => {
+                let frame = Message::Binary(encode("restart".into(), Payload::VoiceRestart(VoiceRestart {})));
+                tokio::time::timeout(Duration::from_secs(2), socket.send(frame)).await??;
+            }
             next = socket.next() => {
                 activity_deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(32));
                 match next {
-                    Some(Ok(Message::Binary(bytes))) => answer(socket, peer, events, decode(bytes)?, None).await?,
+                    Some(Ok(Message::Binary(bytes))) => {
+                        answer(socket, peer, events, decode(bytes)?, None).await?;
+                        signals.stats.negotiations.fetch_add(1, Relaxed);
+                    }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
-                    _ => return Ok(()),
+                    Some(Ok(Message::Close(_))) => return Ok(()),
+                    Some(Ok(_)) => return Ok(()),
+                    _ => {
+                        if !restore(socket, signals.resume).await { return Ok(()); }
+                        signals.stats.resumes.fetch_add(1, Relaxed);
+                        activity_deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(32));
+                    }
                 }
             }
             Some(track) = events.tracks.recv() => {
@@ -341,8 +439,55 @@ async fn run(
                     return Ok(());
                 }
             },
-            _ = &mut activity_deadline => anyhow::bail!("voice signaling timed out"),
+            _ = &mut activity_deadline => {
+                if !restore(socket, signals.resume).await { anyhow::bail!("voice signaling timed out"); }
+                signals.stats.resumes.fetch_add(1, Relaxed);
+                activity_deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(32));
+            }
         }
+    }
+}
+
+fn socket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(8192)
+        .max_message_size(Some(MAX_SIGNAL_BYTES))
+        .max_frame_size(Some(MAX_SIGNAL_BYTES))
+        .max_write_buffer_size(MAX_SIGNAL_BYTES * 3)
+        .write_buffer_size(0)
+}
+
+async fn restore(socket: &mut Socket, resume: Option<&Resume>) -> bool {
+    let Some(resume) = resume else { return false };
+    let restored = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut request = resume.url.as_str().into_client_request().ok()?;
+            request
+                .headers_mut()
+                .insert(RESUME_HEADER, resume.key.clone());
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                connect_async_with_config(request, Some(socket_config()), true),
+            )
+            .await
+            {
+                Ok(Ok((new, _))) => return Some(new),
+                Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response)))
+                    if response.status().as_u16() == 401 =>
+                {
+                    return None;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        }
+    })
+    .await;
+    if let Ok(Some(replacement)) = restored {
+        *socket = replacement;
+        tracing::debug!("voice signaling resumed");
+        true
+    } else {
+        false
     }
 }
 

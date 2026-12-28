@@ -30,6 +30,12 @@ use webrtc::{
 pub const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const OPUS_PAYLOAD: u8 = 111;
 
+pub(crate) fn initialize_tls() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+}
+
 #[derive(Clone)]
 pub struct MediaNetwork {
     pub bind_ip: IpAddr,
@@ -61,22 +67,43 @@ impl MediaNetwork {
             });
         }
         network.relay_only = std::env::var("RELAY_ICE_RELAY_ONLY").as_deref() == Ok("1");
-        anyhow::ensure!(
-            !network.relay_only
-                || network.ice_servers.iter().any(|server| server
-                    .urls
-                    .iter()
-                    .any(|url| url.starts_with("turn:") || url.starts_with("turns:"))),
-            "relay-only ICE requires a TURN URL"
-        );
         Ok(network)
     }
+
+    pub(crate) fn use_turn(&mut self, turn: relay_protocol::control::VoiceTurnCredentials) {
+        self.ice_servers.retain_mut(|server| {
+            server.urls.retain(|url| !is_turn(url));
+            !server.urls.is_empty()
+        });
+        self.ice_servers.push(RTCIceServer {
+            urls: vec![turn.url],
+            username: turn.username,
+            credential: turn.credential,
+        });
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.relay_only
+                || self
+                    .ice_servers
+                    .iter()
+                    .flat_map(|server| &server.urls)
+                    .any(|url| is_turn(url)),
+            "relay-only ICE requires a TURN URL"
+        );
+        Ok(())
+    }
+}
+
+fn is_turn(url: &str) -> bool {
+    url.starts_with("turn:") || url.starts_with("turns:")
 }
 
 pub struct PeerEvents {
     pub tracks: mpsc::Receiver<Arc<dyn TrackRemote>>,
     pub state: watch::Receiver<RTCPeerConnectionState>,
-    pub gathering: watch::Receiver<RTCIceGatheringState>,
+    pub gathering: watch::Receiver<u64>,
     pub estimated_bitrate: Arc<AtomicU64>,
 }
 
@@ -110,7 +137,7 @@ impl BandwidthEstimator for ObservedGcc {
 struct Handler {
     tracks: mpsc::Sender<Arc<dyn TrackRemote>>,
     state: watch::Sender<RTCPeerConnectionState>,
-    gathering: watch::Sender<RTCIceGatheringState>,
+    gathering: watch::Sender<u64>,
 }
 
 #[async_trait::async_trait]
@@ -124,11 +151,15 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
-        self.gathering.send_replace(state);
+        if state == RTCIceGatheringState::Complete {
+            self.gathering.send_modify(|generation| *generation += 1);
+        }
     }
 }
 
 pub async fn create_peer(network: &MediaNetwork) -> Result<(Arc<dyn PeerConnection>, PeerEvents)> {
+    network.validate()?;
+    initialize_tls();
     let mut media = MediaEngine::default();
     media.register_codec(
         rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters {
@@ -150,7 +181,7 @@ pub async fn create_peer(network: &MediaNetwork) -> Result<(Arc<dyn PeerConnecti
     )?;
     let (tracks, track_events) = mpsc::channel(32);
     let (state, state_events) = watch::channel(RTCPeerConnectionState::New);
-    let (gathering, gathering_events) = watch::channel(RTCIceGatheringState::New);
+    let (gathering, gathering_events) = watch::channel(0);
     let config = RTCConfigurationBuilder::default()
         .with_ice_servers(network.ice_servers.clone())
         .with_ice_transport_policy(if network.relay_only {
@@ -159,7 +190,8 @@ pub async fn create_peer(network: &MediaNetwork) -> Result<(Arc<dyn PeerConnecti
             RTCIceTransportPolicy::All
         })
         .build();
-    let mut settings = SettingEngineBuilder::new();
+    let mut settings =
+        SettingEngineBuilder::new().with_discard_local_candidates_during_ice_restart(true);
     if network
         .ice_servers
         .iter()
@@ -227,18 +259,28 @@ pub async fn local_sdp(
     events: &mut PeerEvents,
     sdp: RTCSessionDescription,
 ) -> Result<String> {
+    let previous = peer.current_local_description().await;
+    let gathering = previous
+        .as_ref()
+        .is_none_or(|description| ice_ufrag(&description.sdp) != ice_ufrag(&sdp.sdp));
+    let generation = *events.gathering.borrow();
     peer.set_local_description(sdp).await?;
-    tokio::time::timeout(
-        NEGOTIATION_TIMEOUT,
-        events
-            .gathering
-            .wait_for(|state| *state == RTCIceGatheringState::Complete),
-    )
-    .await
-    .context("ICE candidate gathering timed out")??;
+    if gathering {
+        tokio::time::timeout(
+            NEGOTIATION_TIMEOUT,
+            events.gathering.wait_for(|current| *current != generation),
+        )
+        .await
+        .context("ICE candidate gathering timed out")??;
+    }
     Ok(peer
         .local_description()
         .await
         .context("missing local session description")?
         .sdp)
+}
+
+fn ice_ufrag(sdp: &str) -> Option<&str> {
+    sdp.lines()
+        .find_map(|line| line.strip_prefix("a=ice-ufrag:"))
 }

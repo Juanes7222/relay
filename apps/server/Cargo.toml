@@ -13,6 +13,7 @@ base64.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 prost.workspace = true
 relay-protocol.workspace = true
+ring.workspace = true
 serde.workspace = true
 sha2.workspace = true
 sqlx = { workspace = true, features = ["postgres", "tls-rustls-ring-webpki", "uuid"] }
@@ -26,6 +27,7 @@ serde_json.workspace = true
 [dev-dependencies]
 futures-util.workspace = true
 relay-client-sdk.workspace = true
+relay-media-server.workspace = true
 tokio-tungstenite.workspace = true
 tower = { workspace = true, features = ["util"] }
 
