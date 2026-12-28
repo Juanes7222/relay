@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)] [string] $Fixtures,
     [Parameter(Mandatory)] [string] $Work,
-    [int] $Port = 43926
+    [int] $Port = 43926,
+    [switch] $UseMachineTrust
 )
 
 $ErrorActionPreference = 'Stop'
@@ -134,11 +135,14 @@ extendedKeyUsage = serverAuth
 openssl req -config $config -x509 -newkey rsa:2048 -nodes -days 1 -keyout $privateKey -out $certificate 2> (Join-Path $workPath 'openssl.log')
 openssl x509 -in $certificate -outform der -out $certificateDer
 $leaf = [Security.Cryptography.X509Certificates.X509Certificate2]::new($certificateDer)
-$store = [Security.Cryptography.X509Certificates.X509Store]::new('Root', 'CurrentUser')
+$location = if ($UseMachineTrust) { 'LocalMachine' } else { 'CurrentUser' }
+$store = [Security.Cryptography.X509Certificates.X509Store]::new('Root', $location)
 try {
+    Write-Host "Trusting the disposable loopback certificate in $location."
     $store.Open('ReadWrite')
     $store.Add($leaf)
     $trusted = $true
+    Write-Host 'Starting the loopback HTTPS feed.'
     'offline' | Set-Content -LiteralPath $mode -Encoding ascii
     $pythonArgs = @((Join-Path $PSScriptRoot 'feed.py'), $fixturesPath, $mode, $certificate, $privateKey, $Port)
     $feedOptions = @{
@@ -160,6 +164,7 @@ try {
         $status = curl.exe @probe
         $LASTEXITCODE -eq 0 -and $status -eq '503'
     }
+    Write-Host 'The loopback HTTPS feed is ready.'
 
     Install-Relay 'current-setup.exe' $currentHash
     $app = Start-Relay
