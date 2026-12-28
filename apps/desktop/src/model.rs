@@ -107,6 +107,8 @@ pub enum Message {
     FocusNext,
     FocusPrevious,
     Platform(platform::Action),
+    #[cfg(windows)]
+    UpdateStatus(crate::updates::Status),
     Quit,
     Exit,
 }
@@ -343,21 +345,35 @@ pub struct App {
     prefs_dirty: bool,
     prefs_saving: bool,
     next_sync: Instant,
+    quitting: bool,
+    #[cfg(windows)]
+    updates: Option<crate::updates::Session>,
+    #[cfg(windows)]
+    pub update_status: crate::updates::Status,
 }
 
 impl App {
-    pub fn boot() -> (Self, Task<Message>) {
+    pub fn boot(#[cfg(windows)] updates: Option<crate::updates::Session>) -> (Self, Task<Message>) {
         let (actions, receive) = mpsc::channel(8);
         let action_stream = stream::unfold(receive, |mut receive| async {
             receive.recv().await.map(|action| (action, receive))
         });
-        (
-            Self::new(Some(platform::Platform::new(actions))),
-            Task::batch([
-                Task::run(action_stream, Message::Platform),
-                Task::perform(load(), Message::Boot),
-            ]),
-        )
+        let app = Self::new(Some(platform::Platform::new(actions)));
+        let boot = Task::batch([
+            Task::run(action_stream, Message::Platform),
+            Task::perform(load(), Message::Boot),
+        ]);
+        #[cfg(windows)]
+        let (app, boot) = {
+            let mut app = app;
+            let worker = updates.as_ref().map_or_else(Task::none, |session| {
+                app.update_status = crate::updates::Status::Checking;
+                Task::run(session.statuses(), Message::UpdateStatus)
+            });
+            app.updates = updates;
+            (app, Task::batch([boot, worker]))
+        };
+        (app, boot)
     }
 
     fn new(platform: Option<platform::Platform>) -> Self {
@@ -400,6 +416,11 @@ impl App {
             prefs_dirty: false,
             prefs_saving: false,
             next_sync: Instant::now(),
+            quitting: false,
+            #[cfg(windows)]
+            updates: None,
+            #[cfg(windows)]
+            update_status: crate::updates::Status::Disabled,
         }
     }
 
@@ -433,6 +454,10 @@ impl App {
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         let task = self.update_inner(msg);
+        #[cfg(windows)]
+        if let Some(updates) = &self.updates {
+            updates.set_call_active(self.call.is_some() || self.quitting);
+        }
         if let Some(call) = &mut self.call {
             let visible = self.pane == Pane::Voice && !self.hidden && !self.minimized;
             if call.video.request.visible != visible {
@@ -927,6 +952,8 @@ impl App {
                 });
             }
             Message::Platform(platform::Action::Quit) | Message::Quit => return self.quit(),
+            #[cfg(windows)]
+            Message::UpdateStatus(status) => self.update_status = status,
             Message::Exit => return iced::exit(),
             Message::Tick => {
                 self.flush_pending();
@@ -1704,6 +1731,9 @@ impl App {
     }
 
     fn join(&mut self, channel: Uuid) -> Task<Message> {
+        if self.quitting {
+            return Task::none();
+        }
         if self
             .call
             .as_ref()
@@ -2014,6 +2044,14 @@ impl App {
     }
 
     fn quit(&mut self) -> Task<Message> {
+        if self.quitting {
+            return Task::none();
+        }
+        self.quitting = true;
+        #[cfg(windows)]
+        if let Some(updates) = &self.updates {
+            updates.request_exit(self.call.is_some());
+        }
         let federation = self.cancel_identity_attempt();
         self.end_call();
         if let Some(account) = &mut self.account {

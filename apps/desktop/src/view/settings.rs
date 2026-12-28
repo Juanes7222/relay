@@ -238,7 +238,33 @@ fn appearance(app: &App) -> iced::widget::Column<'_, Message> {
             ),
     ]
     .spacing(11);
-    column![section(appearance.into()), section(desktop.into())].spacing(14)
+    let sections = column![section(appearance.into()), section(desktop.into())].spacing(14);
+    #[cfg(windows)]
+    let sections = {
+        use crate::updates::Status;
+        let status = match &app.update_status {
+            Status::Disabled => return sections,
+            Status::Checking => "Checking for updates…".to_owned(),
+            Status::Current => "Relay is up to date.".to_owned(),
+            Status::Ready(version) if app.call.is_some() => {
+                format!("Relay {version} is ready. Leave the call, then quit Relay to install it.")
+            }
+            Status::Ready(version) => format!("Relay {version} will install when you quit."),
+            Status::Unavailable => {
+                "Could not check for updates. Relay will try again later.".to_owned()
+            }
+        };
+        sections.push(section(
+            column![
+                heading("Updates", 18),
+                text(status),
+                text(concat!("Installed version ", env!("CARGO_PKG_VERSION"))).size(13)
+            ]
+            .spacing(8)
+            .into(),
+        ))
+    };
+    sections
 }
 
 pub(super) fn manage(app: &App) -> View<'_> {

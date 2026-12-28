@@ -11,6 +11,12 @@ Relay Desktop connects to the same control server, real-time text endpoint, and 
 
 Plain HTTP and WS are limited to loopback. Configure public endpoints with trusted TLS certificates. The server's HTTP or media-node credential never belongs in the desktop. A remembered Windows session uses Credential Manager. On other platforms the application requires sign-in after exit.
 
+## Windows updates
+
+Install Relay Desktop with the Windows installer for your release channel. Relay checks for signed updates in the background and shows their status under **Preferences → Appearance & window → Updates**. Relay defers downloads during calls. When an update is ready, leave the call and quit Relay to install it. If **Close to the system tray** is enabled, choose **Quit Relay** from the tray menu. Hiding the window keeps Relay running. Open Relay again to use the new version.
+
+The experimental installer uses its own local profile. Development builds launched with `cargo run` do not manage installed copies. See the [Windows release guide](desktop-release.md) for publishing updates.
+
 ## Sign in and manage connected accounts
 
 - Choose **Continue with** a provider. Relay opens your system browser and displays a pairing code. Enter that code on the Relay page, complete authorization, then return to the desktop. Use **Cancel** to end an unfinished attempt or **Open browser** to reopen it. Registration also requires a Relay username and invitation.

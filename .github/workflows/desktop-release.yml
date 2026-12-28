@@ -1,0 +1,103 @@
+name: Windows desktop release
+
+on:
+  push:
+    tags: ['desktop-v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release
+
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    environment: desktop-release
+    env:
+      RELAY_UPDATE_PUBLIC_KEY: ${{ vars.RELAY_UPDATE_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Configure the release channel
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'relay-desktop').version
+          if ($env:GITHUB_REF_NAME -cne "desktop-v$version" -or $version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            throw 'The release tag must match the desktop Cargo version.'
+          }
+          if ($env:RELAY_UPDATE_PUBLIC_KEY -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'Configure RELAY_UPDATE_PUBLIC_KEY in the release environment.'
+          }
+          $channel = if ($version.Contains('-')) { 'experimental' } else { 'stable' }
+          "RELAY_VERSION=$version" >> $env:GITHUB_ENV
+          "RELAY_UPDATE_CHANNEL=$channel" >> $env:GITHUB_ENV
+          "RELAY_UPDATE_FEED=https://github.com/$env:GITHUB_REPOSITORY/releases/download/desktop-$channel/manifest.json" >> $env:GITHUB_ENV
+
+      - name: Test the desktop and build the Windows package
+        run: |
+          cargo test -p relay-desktop --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build -p relay-desktop --release --locked
+
+      - name: Build the per-user installer
+        shell: pwsh
+        run: |
+          $compilerSource = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_1/innosetup-6.7.1.exe'
+          $compilerSetup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.1.exe'
+          Invoke-WebRequest -Uri $compilerSource -OutFile $compilerSetup -TimeoutSec 90
+          if ((Get-FileHash -LiteralPath $compilerSetup -Algorithm SHA256).Hash -ine '4d11e8050b6185e0d49bd9e8cc661a7a59f44959a621d31d11033124c4e8a7b0') {
+            throw 'Inno Setup installer hash mismatch.'
+          }
+          $compiler = Join-Path $env:RUNNER_TEMP 'relay-inno-setup'
+          $setup = Start-Process -FilePath $compilerSetup -ArgumentList @('/PORTABLE=1', '/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NOICONS', '/SP-', ('/DIR="' + $compiler + '"')) -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { exit $setup.ExitCode }
+          $iscc = Join-Path $compiler 'ISCC.exe'
+          $package = Join-Path $PWD 'target/release/relay-desktop.exe'
+          $output = Join-Path $PWD 'target/desktop-release'
+          & $iscc "/DRelayVersion=$env:RELAY_VERSION" "/DRelayChannel=$env:RELAY_UPDATE_CHANNEL" "/DRelayPackage=$package" "/O$output" packaging/windows/relay.iss
+
+      - name: Sign the Windows update manifest
+        env:
+          RELAY_UPDATE_SIGNING_KEY: ${{ secrets.RELAY_UPDATE_SIGNING_KEY }}
+        shell: pwsh
+        run: |
+          $packageUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/relay-desktop.exe"
+          python packaging/windows/sign_update.py --version $env:RELAY_VERSION --channel $env:RELAY_UPDATE_CHANNEL --package target/release/relay-desktop.exe --url $packageUrl --output target/desktop-release/manifest.json
+
+      - name: Publish package and update the channel feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $release = $env:GITHUB_REF_NAME
+          $feed = "desktop-$env:RELAY_UPDATE_CHANNEL"
+          $manifest = 'target/desktop-release/manifest.json'
+          $options = @('--latest=false')
+          if ($env:RELAY_UPDATE_CHANNEL -eq 'experimental') { $options += '--prerelease' }
+          $published = gh release view $release --json isDraft 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            if (($published | ConvertFrom-Json).isDraft) { throw 'Resolve the incomplete draft release before retrying.' }
+            gh release download $release --pattern manifest.json --dir target/desktop-release --clobber
+          } else {
+            gh release create $release --verify-tag --title "Relay Desktop $env:RELAY_VERSION" --generate-notes @options target/release/relay-desktop.exe target/desktop-release/RelayDesktopSetup.exe $manifest
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release view $feed --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            $current = gh release download $feed --pattern manifest.json --output - 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              $payload = [Convert]::FromHexString(($current | ConvertFrom-Json).signed)
+              $currentVersion = ([Text.Encoding]::UTF8.GetString($payload) | ConvertFrom-Json).version
+              if ([System.Management.Automation.SemanticVersion]$currentVersion -gt [System.Management.Automation.SemanticVersion]$env:RELAY_VERSION) {
+                throw 'The channel already points to a newer release.'
+              }
+            }
+            gh release upload $feed $manifest --clobber
+          } else {
+            gh release create $feed --target $env:GITHUB_SHA --title "Relay Desktop $env:RELAY_UPDATE_CHANNEL updates" --notes 'Machine-readable feed for Relay Desktop.' --prerelease --latest=false $manifest
+          }

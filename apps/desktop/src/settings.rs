@@ -51,8 +51,13 @@ impl SettingsStore {
             anyhow::ensure!(!path.is_empty(), "RELAY_DATA_DIR is empty");
             return Self::open_in(Path::new(&path)).await;
         }
+        let name = if cfg!(windows) && option_env!("RELAY_UPDATE_CHANNEL") == Some("experimental") {
+            "Relay Experimental"
+        } else {
+            "Relay"
+        };
         let dirs =
-            ProjectDirs::from("", "", "Relay").context("could not find the OS data directory")?;
+            ProjectDirs::from("", "", name).context("could not find the OS data directory")?;
         Self::open_in(dirs.data_local_dir()).await
     }
 

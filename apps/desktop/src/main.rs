@@ -7,6 +7,8 @@ mod model;
 mod platform;
 mod remote;
 mod settings;
+#[cfg(windows)]
+mod updates;
 mod vault;
 mod video;
 mod view;
@@ -15,7 +17,42 @@ use iced::{Font, Size, keyboard, window};
 use model::{App, Message};
 
 fn main() -> iced::Result {
-    iced::application(App::boot, App::update, view::view)
+    #[cfg(windows)]
+    {
+        if updates::run_helper() {
+            return Ok(());
+        }
+        match updates::Session::open() {
+            Ok(Some(updates)) => {
+                let result = run(Some(updates.clone()));
+                if result.is_ok() {
+                    updates.apply_on_exit();
+                }
+                result
+            }
+            Ok(None) => run(None),
+            Err(error) => {
+                eprintln!("Relay startup: {error:#}");
+                Ok(())
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    run()
+}
+
+fn run(#[cfg(windows)] updates: Option<updates::Session>) -> iced::Result {
+    let application = iced::application(
+        move || {
+            App::boot(
+                #[cfg(windows)]
+                updates.clone(),
+            )
+        },
+        App::update,
+        view::view,
+    );
+    application
         .font(include_bytes!("../assets/lucide.ttf").as_slice())
         .title("Relay")
         .theme(view::theme)
@@ -34,6 +71,18 @@ fn main() -> iced::Result {
                         ..
                     }) if modifiers.command() && key.eq_ignore_ascii_case("f") => {
                         Some(Message::Find)
+                    }
+                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Character(key),
+                        modifiers,
+                        repeat: false,
+                        ..
+                    }) if modifiers == keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT => {
+                        match key.as_ref() {
+                            "m" | "M" => Some(Message::Mute),
+                            "d" | "D" => Some(Message::Deafen),
+                            _ => None,
+                        }
                     }
                     iced::Event::Keyboard(keyboard::Event::KeyPressed {
                         key: keyboard::Key::Named(keyboard::key::Named::Escape),
