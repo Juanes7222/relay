@@ -1,3 +1,4 @@
+mod discovery;
 mod group_voice;
 mod realtime;
 

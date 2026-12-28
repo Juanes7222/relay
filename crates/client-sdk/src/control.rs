@@ -81,6 +81,23 @@ pub struct Community {
     pub id: Uuid,
     pub name: String,
     pub role: Role,
+    #[serde(default)]
+    pub is_public: bool,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct PublicCommunity {
+    pub id: Uuid,
+    pub name: String,
+    pub joined: bool,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Friend {
+    pub id: Uuid,
+    pub username: String,
+    pub incoming: bool,
+    pub accepted: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,7 +124,7 @@ pub struct Invitation {
     pub token: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Page<T> {
     pub items: Vec<T>,
     pub next: Option<Uuid>,
@@ -236,6 +253,37 @@ impl Control {
         }
         serde_json::from_slice(if bytes.is_empty() { b"null" } else { &bytes })
             .map_err(|_| Error::Response)
+    }
+
+    pub async fn find_user(&self, token: &str, username: &str) -> Result<Option<User>, Error> {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("q", username)
+            .finish();
+        self.send(
+            Method::GET,
+            &format!("directory/users?{query}"),
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn find_communities(
+        &self,
+        token: &str,
+        name: &str,
+        after: Option<Uuid>,
+    ) -> Result<Page<PublicCommunity>, Error> {
+        let query = {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("q", name);
+            if let Some(after) = after {
+                query.append_pair("after", &after.to_string());
+            }
+            query.finish()
+        };
+        let path = format!("directory/communities?{query}");
+        self.send(Method::GET, &path, Some(token), None).await
     }
 
     pub async fn pages<T: DeserializeOwned>(

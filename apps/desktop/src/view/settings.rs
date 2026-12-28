@@ -320,6 +320,24 @@ pub(super) fn manage(app: &App) -> View<'_> {
         ));
     }
     if let Some(community) = app.community {
+        let is_public = app
+            .account
+            .as_ref()
+            .and_then(|account| {
+                account
+                    .catalog
+                    .communities
+                    .iter()
+                    .find(|entry| entry.id == community)
+            })
+            .is_some_and(|entry| entry.is_public);
+        if role == Some(Role::Owner) && app.pane == Pane::Manage {
+            panels = panels.push(section(column![
+                heading("Visibility", 18),
+                quiet("Public communities appear in Discover and any signed-in user can join. Publishing revokes unused invitation codes."),
+                checkbox(is_public).label("Public community").on_toggle_maybe(online.then_some(move |value| Message::Remote(Change::CommunityVisibility(community, value)))),
+            ].spacing(8).into()));
+        }
         if manager && app.pane == Pane::Manage {
             panels = panels.push(section(
                 column![
@@ -488,7 +506,7 @@ pub(super) fn manage(app: &App) -> View<'_> {
                 }
                 members = members.push(actions);
             }
-            if manager {
+            if manager && !is_public {
                 let mut invites = column![
                     heading("Invitations", 18),
                     primary(

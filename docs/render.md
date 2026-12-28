@@ -1,6 +1,6 @@
 # Render pilot for login and text chat
 
-The [Dockerfile](../Dockerfile) builds the Linux control server from `Cargo.lock` and runs it as an unprivileged user. [The Blueprint](../render.yaml) defines a single Free web service in Ohio. Free services can sleep when idle. After a cold start, wait for the readiness endpoint before signing in. Issue the first invitation from your computer. [Render Free plan limits](https://render.com/docs/free).
+The [Dockerfile](../Dockerfile) builds the Linux control server from `Cargo.lock` and runs it as an unprivileged user. [The Blueprint](../render.yaml) defines a single Free web service in Ohio. Free services can sleep when idle. After a cold start, wait for the readiness endpoint before signing in. [Render Free plan limits](https://render.com/docs/free).
 
 Run the backend on Render and use the existing Supabase project as its managed PostgreSQL database. Both desktop clients connect to the HTTPS origin on Render. Relay handles authentication, invitations, and WebSockets. The backend connects to PostgreSQL through SQLx using `RELAY_DATABASE_URL`.
 
@@ -31,7 +31,13 @@ Run the backend on Render and use the existing Supabase project as its managed P
 1. Register the public Render origin with the operator's Google and Discord OAuth applications. Use `https://YOUR-SERVICE.onrender.com/api/v1/auth/federation/callback/google` and `https://YOUR-SERVICE.onrender.com/api/v1/auth/federation/callback/discord`, respectively. Configure Google for external users when the pilot is open to the public. A Google app in testing can only be used by its configured test users. [Google OAuth](https://developers.google.com/identity/protocols/oauth2/web-server) · [Discord OAuth](https://docs.discord.com/developers/topics/oauth2).
 2. In Render, add a secret file named `relay-federation.json` using the Google and Discord entries from the [federated identity guide](federated-identity.md). Replace the client ID placeholders with the IDs from the provider dashboards. Put `RELAY_GOOGLE_CLIENT_SECRET` and `RELAY_DISCORD_CLIENT_SECRET` in the Render service environment.
 3. Set `RELAY_FEDERATION_CONFIG=/etc/secrets/relay-federation.json`, `RELAY_PUBLIC_ORIGIN` to the public HTTPS origin, `RELAY_OPEN_FEDERATED_REGISTRATION=true` and `RELAY_LEGACY_REGISTRATION=false`. Deploy after all the settings are in place. Password sign-in remains available for existing password accounts.
-4. Check `/api/v1/auth/providers` on the public service for `google`, `discord` and `open_federated_registration: true`. Install the updated desktop client, choose **Create an account**, enter a username and use **Continue with Google** or **Continue with Discord**. After both accounts are created, issue a community invitation from **Community settings → Members**. The second person can redeem it from **Community settings → Overview**.
+4. Check `/api/v1/auth/providers` on the public service for the configured providers and `open_federated_registration: true`. Install the updated desktop client, choose **Create an account**, enter a username and use **Continue with Google** or **Continue with Discord**. Follow the pairing prompt to complete sign-in. For a private community, issue an invitation from **Community settings → Members**. The second person can redeem it from **Community settings → Overview**.
+
+## Test discovery with two accounts
+
+1. Deploy the discovery revision after approving its database migration and taking a backup. Startup applies the migration automatically. It keeps existing communities private.
+2. After installing a desktop build from that revision, open **Discover** and enter the other person's exact Relay username. Send a friend request, then have the other person open **Discover** and refresh the friends list to accept.
+3. To test public joining, create a community and have its owner enable **Public community** in **Community settings → Overview**. Have the other person find it in **Discover**, select **Join** and open the community. To test the private path, create a separate community and follow the invitation flow.
 
 ## Invite two users on a password-only instance
 

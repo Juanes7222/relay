@@ -1,6 +1,7 @@
 mod art;
 mod chat;
 mod context;
+mod discovery;
 mod federation;
 mod scenery;
 mod settings;
@@ -44,6 +45,7 @@ pub fn view(app: &App) -> View<'_> {
         Pane::Manage | Pane::Channels | Pane::Members => manage(app),
         Pane::Preferences | Pane::Appearance => preferences(app),
         Pane::Sessions => sessions(app),
+        Pane::Discover => discovery::page(app),
     };
     let mut workspace = column![header(app), divider()].width(Fill).height(Fill);
     if let Some(error) = &app.error {
@@ -569,6 +571,12 @@ fn navigation(app: &App) -> View<'_> {
     let mut tools = row![].spacing(8);
     for (glyph, label, pane, selected) in [
         (
+            SEARCH,
+            "Discover",
+            Pane::Discover,
+            app.pane == Pane::Discover,
+        ),
+        (
             SETTINGS_2,
             "Community settings",
             Pane::Manage,
@@ -684,6 +692,7 @@ fn header(app: &App) -> View<'_> {
         ),
         Pane::Preferences | Pane::Appearance => (SETTINGS, "Preferences"),
         Pane::Sessions => (MONITOR, "Sessions"),
+        Pane::Discover => (SEARCH, "Discover"),
     };
     let mut bar = row![
         icon(glyph).size(20).style(text::primary),

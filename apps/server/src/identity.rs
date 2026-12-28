@@ -52,7 +52,7 @@ impl FromRequestParts<App> for Actor {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, sqlx::FromRow)]
 pub(crate) struct User {
     pub(crate) id: Uuid,
     pub(crate) username: String,

@@ -75,7 +75,7 @@ Desarrollar una aplicación de comunicación de escritorio que permita establece
 | Comunicación en tiempo real | El audio y vídeo tienen prioridad sobre tareas no críticas y no dependen de consultas periódicas a la API. |
 | Simplicidad operativa | Pocos procesos bien delimitados inicialmente; sin microservicios artificiales ni dependencias distribuidas innecesarias. |
 | Escalabilidad evolutiva | Salas y participantes independientes, estado explícito y asignación de sesiones multimedia a nodos. |
-| Privacidad y seguridad | Acceso por invitación, autenticación, autorización, comunicaciones cifradas y políticas de retención. |
+| Privacidad y seguridad | Acceso por invitación a comunidades privadas, autenticación, autorización, comunicaciones cifradas y políticas de retención. |
 | Portabilidad | Protocolos estándar, configuración externa y ausencia de acoplamiento obligatorio a un proveedor. |
 | Modularidad | La interfaz gráfica, el procesamiento multimedia, la red y el dominio no dependen innecesariamente entre sí. |
 
@@ -88,7 +88,8 @@ La primera versión permitirá que un grupo privado se autentique, entre a una c
 | Área | Funcionalidades |
 |---|---|
 | Identidad y acceso | Cuentas, inicio y cierre de sesión, invitaciones restringidas, nombres de usuario y gestión de sesiones. |
-| Comunidades | Creación de comunidades privadas, miembros, canales de texto y salas de voz. |
+| Comunidades | Comunidades privadas por defecto, publicación voluntaria, búsqueda de comunidades públicas, miembros, canales de texto y salas de voz. |
+| Amigos | Búsqueda por nombre de usuario exacto y solicitudes de amistad entre cuentas de la misma instancia. |
 | Permisos | Propietario, administrador y miembro; permisos de acceso a canales y expulsión de participantes. |
 | Chat | Envío de mensajes en tiempo real, historial paginado, confirmación de envío y recuperación tras reconexión. |
 | Voz | Entrada y salida de salas grupales, selección de dispositivos, silenciamiento, control de volumen individual, detección de actividad de voz y Push-to-Talk. |

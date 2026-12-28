@@ -40,6 +40,7 @@ struct Community {
     id: Uuid,
     name: String,
     role: Role,
+    is_public: bool,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -91,7 +92,7 @@ async fn list(
     cursor: Cursor,
 ) -> Result<Json<Page<Community>>> {
     let communities = sqlx::query_as(
-        "SELECT c.id, c.name, m.role FROM relay.memberships m
+        "SELECT c.id, c.name, m.role, c.is_public FROM relay.memberships m
          JOIN relay.communities c ON c.id = m.community_id
          WHERE m.user_id = $1 AND ($2::uuid IS NULL OR c.id > $2) ORDER BY c.id LIMIT 51",
     )
@@ -126,6 +127,7 @@ async fn create(
             id,
             name: name.into(),
             role: Role::Owner,
+            is_public: false,
         }),
     ))
 }
@@ -136,7 +138,7 @@ async fn details(
     Ids(community): Ids<Uuid>,
 ) -> Result<Json<Community>> {
     let community = sqlx::query_as(
-        "SELECT c.id, c.name, m.role FROM relay.communities c
+        "SELECT c.id, c.name, m.role, c.is_public FROM relay.communities c
          JOIN relay.memberships m ON m.community_id = c.id WHERE c.id = $1 AND m.user_id = $2",
     )
     .bind(community)
@@ -157,16 +159,19 @@ async fn rename(
     let mut tx = app.pool.begin().await?;
     let role = lock_role(&mut tx, community, actor.user_id).await?;
     role.require_manager()?;
-    sqlx::query("UPDATE relay.communities SET name = $2 WHERE id = $1")
-        .bind(community)
-        .bind(name)
-        .execute(&mut *tx)
-        .await?;
+    let is_public = sqlx::query_scalar(
+        "UPDATE relay.communities SET name = $2 WHERE id = $1 RETURNING is_public",
+    )
+    .bind(community)
+    .bind(name)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(Community {
         id: community,
         name: name.into(),
         role,
+        is_public,
     }))
 }
 

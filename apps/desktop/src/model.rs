@@ -20,6 +20,7 @@ use relay_protocol::v1::{MAX_TEXT_BYTES, envelope::Payload};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
+pub(crate) mod discovery;
 pub(crate) mod federation;
 
 use crate::{
@@ -45,6 +46,7 @@ pub enum Message {
     Authenticate,
     Authenticated(Result<Box<Login>, String>),
     Federated(federation::Event),
+    Discovery(discovery::Event),
     Verified(u64, Result<User, Error>),
     Catalog(u64, Result<Catalog, Error>),
     LocalLine(u64, Uuid, Result<Timeline, String>),
@@ -130,6 +132,7 @@ pub enum Pane {
     Preferences,
     Appearance,
     Sessions,
+    Discover,
 }
 
 #[derive(Clone, Copy)]
@@ -318,6 +321,7 @@ pub struct App {
     pub error: Option<String>,
     pub form: Form,
     pub federation: federation::Federation,
+    pub discovery: discovery::Discovery,
     pub prefs: Preferences,
     pub account: Option<Account>,
     pub community: Option<Uuid>,
@@ -389,6 +393,7 @@ impl App {
             error: None,
             form: Form::default(),
             federation: federation::Federation::default(),
+            discovery: discovery::Discovery::default(),
             prefs: Preferences::default(),
             account: None,
             community: None,
@@ -614,6 +619,7 @@ impl App {
             Message::Remember(value) => self.form.remember = value,
             Message::Authenticate => return self.authenticate(),
             Message::Federated(event) => return self.federated(event),
+            Message::Discovery(event) => return self.discover(event),
             Message::Authenticated(result) => {
                 self.busy = false;
                 match result {
@@ -698,6 +704,7 @@ impl App {
                 let load = match pane {
                     Pane::Manage | Pane::Channels | Pane::Members => self.manage(),
                     Pane::Sessions => Task::batch([self.sessions(), self.load_external_accounts()]),
+                    Pane::Discover => self.discover(discovery::Event::RefreshFriends),
                     Pane::Preferences => Task::perform(list_devices(), Message::Devices),
                     _ => Task::none(),
                 };
@@ -2014,6 +2021,7 @@ impl App {
         self.channel = None;
         self.community = None;
         self.chat = Chat::default();
+        self.discovery = discovery::Discovery::default();
         self.confirmation = None;
         self.draft = Draft::default();
         self.search = None;

@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::{
-    credentials::PasswordWork,
+    credentials::{PasswordWork, RateLimit},
     error::{ApiError, Result},
 };
 
@@ -29,6 +29,7 @@ pub(crate) struct App {
     pub(crate) federation: Option<Arc<crate::federation::Federation>>,
     pub(crate) legacy_registration: bool,
     pub(crate) open_federated_registration: bool,
+    pub(crate) discovery_attempts: Arc<RateLimit>,
     requests: Arc<Semaphore>,
 }
 
@@ -42,6 +43,7 @@ impl App {
             federation: None,
             legacy_registration: true,
             open_federated_registration: false,
+            discovery_attempts: Arc::default(),
             passwords: Arc::new(PasswordWork::new().await?),
             requests: Arc::new(Semaphore::new(64)),
         })
@@ -54,6 +56,7 @@ pub(crate) fn public(app: App) -> Router {
             "/api/v1",
             crate::identity::routes()
                 .merge(crate::federation::routes())
+                .merge(crate::discovery::routes())
                 .merge(crate::communities::routes())
                 .merge(crate::voice::routes())
                 .merge(crate::realtime::routes()),

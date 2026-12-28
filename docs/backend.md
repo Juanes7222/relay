@@ -48,6 +48,12 @@ The routes below are relative to `/api/v1`. JSON bodies require `Content-Type: a
 | `GET /communities/{community}/invitations`, `POST /communities/{community}/invitations` | Lists invitations or creates a member invitation without a request body. Creation returns `id`, `expires_at`, `status`, and `token`. |
 | `DELETE /communities/{community}/invitations/{invitation}` | Revokes an active invitation scoped to that community. |
 | `POST /invitations/redeem` | Send `token` to join a community with an existing account. Returns the community ID and role. |
+| `GET /directory/users?q={username}` | Exact case-insensitive Relay username lookup. Returns the ID and username or `null`. |
+| `GET /directory/communities?q={name}` | Search public community names. Returns a paginated result with membership status. |
+| `PUT /communities/{community}/visibility` | Owner-only update with `is_public`. Publishing revokes active community invitations. |
+| `POST /communities/{community}/join` | Join a public community as a member. Safe to retry. |
+| `GET /friends` | Lists the caller's friends and pending requests with incoming and accepted flags. |
+| `POST`, `PUT`, `DELETE /friends/{user}` | Request, accept an incoming request, or remove a friendship or request. |
 | `GET /communities/{community}/channels`, `POST /communities/{community}/channels` | Lists visible channels or creates one with `name`, `kind` (`text` or `voice`), and `minimum_role`. |
 | `GET /communities/{community}/channels/{channel}`, `PUT /communities/{community}/channels/{channel}`, `DELETE /communities/{community}/channels/{channel}` | Reads, replaces `name` and `minimum_role`, or deletes a channel. Channel kind remains fixed. |
 | `POST /communities/{community}/channels/{channel}/voice-grants` | Issues a 60-second grant for an accessible voice channel when the private media listener is enabled. |
