@@ -184,40 +184,42 @@ fn login(app: &App) -> View<'_> {
     }
     let sign_up = form.register;
     let open_registration = app.federation.open_registration();
-    let legacy = app.federation.legacy
-        && (!sign_up
-            || app
-                .federation
-                .directory
-                .as_ref()
-                .is_none_or(|directory| directory.legacy_registration));
-    let mut inputs = column![
+    let directory = app.federation.directory.as_ref();
+    let password_allowed = !sign_up || directory.is_none_or(|d| d.legacy_registration);
+    let legacy = app.federation.legacy && password_allowed;
+    let title = if sign_up {
+        "Create your account"
+    } else if open_registration && !legacy {
+        "Continue to Relay"
+    } else {
+        "Welcome back"
+    };
+    let subtitle = if sign_up && legacy {
+        "Enter your username and invitation code."
+    } else if sign_up && !open_registration {
+        "Enter your invitation code, then choose a provider."
+    } else if open_registration && !legacy {
+        "Choose a provider to sign in or create your account."
+    } else {
+        "Sign in to your community server."
+    };
+    let narrow = compact(app);
+    let header = column![
         logo(app),
-        Space::new().height(10),
         column![
-            heading(
-                if sign_up {
-                    "Create your account"
-                } else {
-                    "Welcome back"
-                },
-                32
-            )
-            .font(BOLD),
-            quiet(if sign_up && open_registration && !legacy {
-                "Choose a username and continue with your sign-in provider."
-            } else if sign_up {
-                "Use an invitation from your server or community."
-            } else {
-                "Sign in to your community server."
-            })
-            .size(15),
+            heading(title, if narrow { 30 } else { 34 })
+                .font(BOLD)
+                .center(),
+            quiet(subtitle).size(16).center(),
         ]
-        .spacing(5),
-        Space::new().height(2),
+        .spacing(7)
+        .align_x(Alignment::Center),
     ]
-    .spacing(15);
-    if sign_up || legacy {
+    .align_x(Alignment::Center)
+    .spacing(if narrow { 15 } else { 26 })
+    .width(Fill);
+    let mut inputs = column![].spacing(if narrow { 13 } else { 18 });
+    if legacy {
         inputs = inputs.push(
             column![
                 heading("Username", 14),
@@ -312,15 +314,6 @@ fn login(app: &App) -> View<'_> {
         }
         inputs = inputs.push(servers);
     }
-    if crate::vault::AVAILABLE {
-        inputs = inputs.push(
-            checkbox(form.remember)
-                .label("Remember this session")
-                .size(17)
-                .text_size(14)
-                .on_toggle(Message::Remember),
-        );
-    }
     if let Some(error) = &app.error {
         inputs = inputs.push(
             row![
@@ -356,61 +349,73 @@ fn login(app: &App) -> View<'_> {
     } else {
         inputs = inputs.push(federation::sign_in_options(app));
     }
-    if !sign_up
-        || app
-            .federation
-            .directory
-            .as_ref()
-            .is_none_or(|directory| directory.legacy_registration)
-    {
-        inputs = inputs.push(
-            command(
-                match (legacy, sign_up) {
-                    (true, _) => "Use a provider",
-                    (false, true) => "Use password registration",
-                    (false, false) => "Use an existing password",
-                },
-                Message::Federated(crate::model::federation::Event::ToggleLegacy),
+    if app.federation.waiting.is_none() && !app.federation.starting {
+        let has_providers = directory.is_none_or(|d| !d.providers.is_empty());
+        if password_allowed && has_providers {
+            inputs = inputs.push(
+                row![divider(), quiet("or").size(14), divider()]
+                    .align_y(Alignment::Center)
+                    .spacing(14),
+            );
+        }
+        if password_allowed && (!legacy || has_providers) {
+            inputs = inputs.push(switch_login_method(app));
+        }
+        if crate::vault::AVAILABLE {
+            inputs = inputs.push(
+                container(
+                    checkbox(form.remember)
+                        .label("Keep me signed in")
+                        .size(17)
+                        .spacing(9)
+                        .text_size(14)
+                        .on_toggle_maybe((!app.busy).then_some(Message::Remember))
+                        .style(session_checkbox),
+                )
+                .center_x(Fill),
+            );
+        }
+    }
+    let mut content = column![header, inputs].spacing(if narrow { 19 } else { 30 });
+    if sign_up || !open_registration || legacy || directory.is_some_and(|d| d.legacy_registration) {
+        content = content.push(
+            container(
+                row![
+                    quiet(if sign_up {
+                        "Already registered?"
+                    } else {
+                        "New to Relay?"
+                    })
+                    .size(14),
+                    button(
+                        text(if sign_up {
+                            "Sign in"
+                        } else if open_registration {
+                            "Create an account"
+                        } else {
+                            "Register with invite"
+                        })
+                        .font(BOLD)
+                        .size(14)
+                    )
+                    .padding([5, 6])
+                    .style(paint(Tone::Link))
+                    .on_press_maybe((!app.busy).then_some(Message::ToggleRegister)),
+                ]
+                .align_y(Alignment::Center),
             )
-            .style(paint(Tone::Link))
-            .on_press_maybe((!app.busy).then_some(Message::Federated(
-                crate::model::federation::Event::ToggleLegacy,
-            ))),
+            .center_x(Fill),
         );
     }
-    inputs = inputs.push(
-        container(
-            row![
-                quiet(if sign_up {
-                    "Already registered?"
-                } else {
-                    "New to Relay?"
-                })
-                .size(14),
-                command(
-                    if sign_up {
-                        "Sign in"
-                    } else if open_registration {
-                        "Create an account"
-                    } else {
-                        "Register with invite"
-                    },
-                    Message::ToggleRegister
-                )
-                .padding([5, 7])
-                .style(paint(Tone::Link))
-                .on_press_maybe((!app.busy).then_some(Message::ToggleRegister)),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .center_x(Fill),
-    );
     let form = container(
-        container(scrollable(container(inputs).padding([26, 22])).direction(vertical_scroll()))
-            .max_width(432),
+        container(
+            scrollable(container(content).padding([if narrow { 16 } else { 26 }, 22]))
+                .direction(vertical_scroll()),
+        )
+        .max_width(436),
     )
     .center(Fill);
-    if compact(app) {
+    if narrow {
         return form.into();
     }
     row![
@@ -419,6 +424,28 @@ fn login(app: &App) -> View<'_> {
             .height(Fill),
         container(form).width(Length::FillPortion(54)).height(Fill)
     ]
+    .into()
+}
+
+fn switch_login_method(app: &App) -> View<'static> {
+    let (glyph, label) = match (app.federation.legacy, app.form.register) {
+        (true, _) => (GLOBE, "Use a provider"),
+        (false, true) => (LOCK_KEYHOLE, "Use password registration"),
+        (false, false) => (LOCK_KEYHOLE, "Use an existing password"),
+    };
+    button(
+        container(
+            row![icon(glyph), text(label).size(15).font(MEDIUM)]
+                .align_y(Alignment::Center)
+                .spacing(10),
+        )
+        .center_x(Fill),
+    )
+    .padding(13)
+    .style(paint(Tone::Selected))
+    .on_press_maybe((!app.busy).then_some(Message::Federated(
+        crate::model::federation::Event::ToggleLegacy,
+    )))
     .into()
 }
 

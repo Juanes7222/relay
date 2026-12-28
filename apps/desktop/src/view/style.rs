@@ -1,7 +1,7 @@
 use iced::{
     Background, Border, Color, Font, Theme, color, font,
     theme::Palette,
-    widget::{button, container, text, text_input},
+    widget::{button, checkbox, container, text, text_input},
 };
 
 use super::{App, Message};
@@ -133,6 +133,55 @@ pub fn surface(background: Color, radius: f32) -> container::Style {
 
 pub fn plate(theme: &Theme) -> container::Style {
     surface(colors(theme).raised, 14.0)
+}
+
+pub(super) fn session_checkbox(theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let c = colors(theme);
+    let mut style = checkbox::primary(theme, status);
+    style.border = style.border.rounded(5);
+    style.text_color = Some(c.body);
+    match status {
+        checkbox::Status::Active { is_checked: true }
+        | checkbox::Status::Hovered { is_checked: true } => {
+            let fill = if matches!(status, checkbox::Status::Hovered { .. }) {
+                color!(0xffa668)
+            } else {
+                NIGHT.accent
+            };
+            style.background = fill.into();
+            style.border.color = fill;
+            style.icon_color = color!(0x402030);
+        }
+        checkbox::Status::Active { is_checked: false } => style.border.color = c.muted,
+        _ => {}
+    }
+    style
+}
+
+pub(super) fn provider_button(theme: &Theme, status: button::Status) -> button::Style {
+    let c = colors(theme);
+    let (background, edge) = match status {
+        button::Status::Active if c.base == DAY.base => (Color::WHITE, color!(0xd6d2d7)),
+        button::Status::Active => (c.raised, color!(0x494955)),
+        button::Status::Hovered => (c.raised, c.muted),
+        button::Status::Pressed => (c.hover, c.muted),
+        button::Status::Disabled => (c.raised, c.line),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: if status == button::Status::Disabled {
+            c.muted
+        } else {
+            c.title
+        },
+        border: Border::default().rounded(11).width(1).color(edge),
+        shadow: iced::Shadow {
+            color: Color::BLACK.scale_alpha(0.05),
+            offset: iced::Vector::new(0., 2.),
+            blur_radius: 4.,
+        },
+        ..Default::default()
+    }
 }
 
 pub fn heading(label: impl Into<String>, size: u32) -> text::Text<'static> {

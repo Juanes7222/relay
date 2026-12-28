@@ -5,7 +5,7 @@ use axum::{
     routing::{delete, get, put},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Acquire, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{
@@ -168,6 +168,42 @@ pub(super) async fn register(
     }
     let login = start_session(connection, User { id: user, username }).await?;
     Ok((Completed::SignedIn { login }, user))
+}
+
+pub(super) async fn sign_in_or_register(
+    connection: &mut PgConnection,
+    mut attempt: Completion,
+    subject: &str,
+    open_registration: bool,
+) -> Result<(Completed, Uuid)> {
+    match login(connection, &attempt.authority, subject).await {
+        Err(ApiError::Invalid("external_identity_unlinked")) => {}
+        result => return result,
+    }
+    if !open_registration && attempt.invitation_hash.is_none() {
+        return Err(ApiError::Invalid("invitation_required"));
+    }
+    attempt.username = Some(format!(
+        "relay_{}",
+        &Uuid::new_v4().simple().to_string()[..24]
+    ));
+    let authority = attempt.authority.clone();
+    let mut registration = connection.begin().await?;
+    match register(&mut registration, attempt, subject).await {
+        Err(ApiError::Conflict("external_identity_in_use")) => {
+            // Another attempt registered the same verified identity while this one was in flight.
+            registration.rollback().await?;
+            login(connection, &authority, subject).await
+        }
+        result => {
+            if result.is_ok() {
+                registration.commit().await?;
+            } else {
+                registration.rollback().await?;
+            }
+            result
+        }
+    }
 }
 
 pub(super) async fn link(

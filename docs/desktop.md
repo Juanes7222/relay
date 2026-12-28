@@ -21,7 +21,8 @@ The experimental installer uses its own local profile. Development builds launch
 
 ## Sign in and manage connected accounts
 
-- Choose **Continue with** a provider. Relay opens your system browser and displays a pairing code. Enter that code on the Relay page, complete authorization, then return to the desktop. Use **Cancel** to end an unfinished attempt or **Open browser** to reopen it. Registration also requires a Relay username and invitation.
+- On Windows, clear **Keep me signed in** before continuing if you only want to stay signed in until you quit Relay.
+- Choose **Continue with** Google, Discord, Steam, or another enabled provider. Authorize in the system browser on the same device. Relay signs you in automatically and creates an account on your first sign-in if the server allows open registration. For an invitation-only server, choose **Register with invite** and enter the invitation before continuing. Use **Cancel** to end an unfinished attempt or **Open browser** if the browser did not open.
 - Use **Use an existing password** to sign in to a legacy account. Then open **Sessions** and use **Connect another account** to link another sign-in method while preserving your Relay identity. Relay may ask for recent verification with a linked provider or your existing password before changing authentication methods.
 - Check **Connect for profile integration only** when linking an account that should have no sign-in authority. Use **Import external profile** to collect selected provider-supported fields, and choose explicitly whether to apply them to the Relay profile. Use the visibility checkbox to share the association with people in shared communities.
 - Right-click a member and choose **View profile** to see the external accounts they have shared.
@@ -56,6 +57,8 @@ Text stays local until authentication and channel visibility are revalidated. A 
 The three tilted strokes of the Relay mark represent a voice signal. The sidebar, window icon and notification area share the mark. Dusk uses graphite (`#1B1B24`) and a darker navigation surface (`#14141D`). Dawn pairs warm white (`#FFFEFD`) with stone (`#F5F3F2`). Apricot (`#FFB878`) marks the primary action. Green indicates a live connection or speaking activity, while coral highlights errors and destructive actions. The client generates avatars locally from account IDs. No profile image service is involved.
 
 Iced draws the mark, landscape and avatars with Canvas. The landscape is cached at its current size. Short transitions request frames only while animating. The bundled icon font is a subset of Lucide Static 1.96.0. See the [icon license](../apps/desktop/assets/LICENSE-lucide.txt).
+
+Sign-in buttons use local copies of the [Discord symbol](https://discord.com/branding), [Google G](https://developers.google.com/identity/branding-guidelines) and [Steam icon](https://store.steampowered.com/favicon.ico). These marks belong to their respective owners. Other provider labels use a globe. Relay never downloads icons from the provider directory.
 
 The diagnostics show ICE RTT, route, RTP jitter and loss, current playout delay, local buffer underruns and overruns, and successful signaling resumptions and negotiations. ICE RTT is a transport round trip. Playout delay is the current buffer target.
 

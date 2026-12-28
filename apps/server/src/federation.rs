@@ -1,8 +1,10 @@
+use std::num::NonZeroU16;
+
 use axum::{
     Form, Json, Router,
     extract::{RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use reqwest::Url;
@@ -21,8 +23,10 @@ use crate::{
 };
 
 mod accounts;
+mod browser_page;
 mod providers;
 
+use browser_page::{Page, browser_headers};
 use providers::{Exchange, Failure, Provider, Verified};
 pub(crate) use providers::{Federation, from_env};
 
@@ -32,10 +36,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/auth/federation", post(start_public))
         .route("/auth/federation/{id}/browser", get(browser).post(pair))
         .route("/auth/federation/callback/{provider}", get(callback))
-        .route(
-            "/auth/federation/done",
-            get(|| async { browser_page(StatusCode::OK, FINISHED.into()) }),
-        )
+        .merge(browser_page::routes())
         .route("/auth/federation/{id}/complete", post(complete))
         .route("/auth/federation/{id}/cancel", post(cancel))
         .route("/me/federation", post(start_authenticated))
@@ -85,6 +86,12 @@ enum PublicRequest {
         username: String,
         invitation: Option<String>,
     },
+    Continue {
+        provider: String,
+        invitation: Option<String>,
+        loopback_port: NonZeroU16,
+        loopback_key: Uuid,
+    },
 }
 
 #[derive(Deserialize)]
@@ -112,6 +119,7 @@ const fn enabled() -> bool {
 enum Operation {
     Login,
     Register,
+    Continue,
     Link,
     Verify,
     Profile,
@@ -122,6 +130,7 @@ impl Operation {
         match self {
             Self::Login => "login",
             Self::Register => "register",
+            Self::Continue => "continue",
             Self::Link => "link",
             Self::Verify => "verify",
             Self::Profile => "profile",
@@ -132,6 +141,7 @@ impl Operation {
         match self {
             Self::Login => "Sign in to Relay",
             Self::Register => "Create a Relay account",
+            Self::Continue => "Continue to Relay",
             Self::Link => "Connect an account to Relay",
             Self::Verify => "Verify your Relay account",
             Self::Profile => "Import an external profile into Relay",
@@ -147,13 +157,15 @@ struct Start<'a> {
     sign_in_enabled: bool,
     username: Option<String>,
     invitation: Option<[u8; 32]>,
+    loopback: Option<(NonZeroU16, Uuid)>,
 }
 
 #[derive(Serialize)]
 struct Started {
     id: Uuid,
     browser_url: Url,
-    pairing_code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pairing_code: Option<String>,
     proof: String,
 }
 
@@ -161,8 +173,8 @@ async fn start_public(
     State(app): State<App>,
     Body(input): Body<PublicRequest>,
 ) -> Result<(StatusCode, Json<Started>)> {
-    let (provider, operation, username, invitation) = match &input {
-        PublicRequest::Login { provider } => (provider, Operation::Login, None, None),
+    let (provider, operation, username, invitation, loopback) = match &input {
+        PublicRequest::Login { provider } => (provider, Operation::Login, None, None, None),
         PublicRequest::Register {
             provider,
             username,
@@ -172,6 +184,19 @@ async fn start_public(
             Operation::Register,
             Some(domain::username(username)?),
             registration_invitation(&app, invitation.as_deref())?,
+            None,
+        ),
+        PublicRequest::Continue {
+            provider,
+            invitation,
+            loopback_port,
+            loopback_key,
+        } => (
+            provider,
+            Operation::Continue,
+            None,
+            invitation.as_deref().map(invitations::digest).transpose()?,
+            Some((*loopback_port, *loopback_key)),
         ),
     };
     start(
@@ -184,6 +209,7 @@ async fn start_public(
             sign_in_enabled: true,
             username,
             invitation,
+            loopback,
         },
     )
     .await
@@ -229,6 +255,7 @@ async fn start_authenticated(
             sign_in_enabled,
             username: None,
             invitation: None,
+            loopback: None,
         },
     )
     .await
@@ -258,10 +285,15 @@ async fn start(app: &App, input: Start<'_>) -> Result<(StatusCode, Json<Started>
     {
         return Err(ApiError::Invalid("invalid_invitation"));
     }
-    let (mut pairing_code, _) = new_token()?;
-    pairing_code.truncate(12);
+    let (mut launch_token, mut launch_hash) = new_token()?;
+    let (loopback_port, loopback_key) = input.loopback.map_or((None, None), |(port, key)| {
+        (Some(i32::from(port.get())), Some(key))
+    });
+    if loopback_port.is_none() {
+        launch_token.truncate(12);
+        launch_hash = Sha256::digest(launch_token.as_bytes()).into();
+    }
     let (proof, polling_hash) = new_token()?;
-    let pairing_hash = Sha256::digest(pairing_code.as_bytes());
     let mut tx = app.pool.begin().await?;
     if let Some(actor) = &input.actor {
         confirm_session(
@@ -275,17 +307,24 @@ async fn start(app: &App, input: Start<'_>) -> Result<(StatusCode, Json<Started>
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO relay.federation_attempts
          (provider, authority, operation, user_id, session_id, account_id, username, invitation_hash,
-          polling_hash, pairing_hash, sign_in_enabled)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
+          polling_hash, pairing_hash, sign_in_enabled, loopback_port, loopback_key)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id",
     )
     .bind(input.provider).bind(provider.authority()).bind(input.operation)
     .bind(input.actor.as_ref().map(|actor| actor.user_id)).bind(input.actor.map(|actor| actor.session_id))
     .bind(input.account).bind(input.username).bind(input.invitation.as_ref().map(<[u8; 32]>::as_slice))
-    .bind(polling_hash.as_slice()).bind(pairing_hash.as_slice()).bind(input.sign_in_enabled)
+    .bind(polling_hash.as_slice()).bind(launch_hash.as_slice()).bind(input.sign_in_enabled)
+    .bind(loopback_port).bind(loopback_key)
     .fetch_one(&mut *tx).await?;
     tx.commit().await?;
     let mut browser_url = federation.origin.clone();
     browser_url.set_path(&format!("/api/v1/auth/federation/{id}/browser"));
+    let pairing_code = if loopback_port.is_some() {
+        browser_url.set_fragment(Some(&launch_token));
+        None
+    } else {
+        Some(launch_token)
+    };
     Ok((
         StatusCode::CREATED,
         Json(Started {
@@ -297,38 +336,6 @@ async fn start(app: &App, input: Start<'_>) -> Result<(StatusCode, Json<Started>
     ))
 }
 
-const PAGE: &str = "<!doctype html><html lang=en><meta charset=utf-8>
-<meta name=viewport content='width=device-width,initial-scale=1'>
-<title>Relay</title><main>";
-const FORM: &str = "<p>Enter the pairing code shown in your Relay desktop app.</p>
-<form method=post><label>Pairing code <input name=code required minlength=12 maxlength=12
-autocomplete=off autocapitalize=off spellcheck=false></label> <button>Continue</button></form>";
-const FINISHED: &str =
-    "<h1>Return to Relay</h1><p>Continue in the Relay desktop app. You can close this tab.</p>";
-const EXPIRED: &str =
-    "<h1>This request has ended</h1><p>Start a new request in the Relay desktop app.</p>";
-
-fn browser_page(status: StatusCode, body: String) -> Response {
-    let mut response = (status, Html(format!("{PAGE}{body}</main></html>"))).into_response();
-    browser_headers(response.headers_mut());
-    response
-}
-
-fn browser_headers(headers: &mut HeaderMap) {
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; base-uri 'none'"),
-    );
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-}
-
 async fn browser(State(app): State<App>, Ids(id): Ids<Uuid>) -> Result<Response> {
     let operation = sqlx::query_scalar::<_, Operation>(
         "SELECT operation FROM relay.federation_attempts WHERE id = $1
@@ -338,11 +345,9 @@ async fn browser(State(app): State<App>, Ids(id): Ids<Uuid>) -> Result<Response>
     .fetch_optional(&app.pool)
     .await?;
     Ok(match operation {
-        Some(operation) => browser_page(
-            StatusCode::OK,
-            format!("<h1>{}</h1>{FORM}", operation.browser_title()),
-        ),
-        None => browser_page(StatusCode::GONE, EXPIRED.into()),
+        Some(Operation::Continue) => Page::Launching.response(),
+        Some(operation) => Page::Pairing(operation.browser_title()).response(),
+        None => Page::Expired.response(),
     })
 }
 
@@ -365,14 +370,17 @@ async fn pair(
     Form(input): Form<Pairing>,
 ) -> Result<Response> {
     let code = input.code.trim();
-    if code.len() != 12
-        || !code
+    let manual = code.len() == 12
+        && code
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Ok(bad_pairing());
-    }
-    let pairing_hash = Sha256::digest(code.as_bytes());
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let pairing_hash = if manual {
+        Sha256::digest(code.as_bytes()).into()
+    } else if let Some(hash) = token_hash(code) {
+        hash
+    } else {
+        return Ok(Page::Expired.response());
+    };
     let (state_token, state_hash) = new_token()?;
     let (browser_token, browser_hash) = new_token()?;
     let (verifier, _) = new_token()?;
@@ -380,7 +388,8 @@ async fn pair(
     let Some(paired) = sqlx::query_as::<_, Paired>(
         "UPDATE relay.federation_attempts SET pairing_hash = NULL, state_hash = $3,
          browser_hash = $4, verifier = $5, nonce = $6
-         WHERE id = $1 AND pairing_hash = $2 AND expires_at > clock_timestamp()
+         WHERE id = $1 AND pairing_hash = $2 AND (loopback_port IS NULL) = $7
+           AND expires_at > clock_timestamp()
          RETURNING provider, authority, operation",
     )
     .bind(id)
@@ -389,16 +398,22 @@ async fn pair(
     .bind(browser_hash.as_slice())
     .bind(&verifier)
     .bind(&nonce)
+    .bind(manual)
     .fetch_optional(&app.pool)
     .await?
     else {
-        return Ok(bad_pairing());
+        return Ok(if manual {
+            Page::BadPairing.response()
+        } else {
+            Page::Expired.response()
+        });
     };
     let (federation, provider) = match configured(&app, &paired.provider) {
         Ok((config, provider)) if provider.authority() == paired.authority => (config, provider),
         _ => {
-            set_outcome(&app.pool, id, Outcome::Failed(Failure::Unavailable)).await?;
-            return Ok(browser_page(StatusCode::OK, FINISHED.into()));
+            let page =
+                set_outcome(&app.pool, id, Outcome::Failed(Failure::Unavailable), None).await?;
+            return Ok(page.response());
         }
     };
     let state = format!("{id}.{state_token}");
@@ -427,19 +442,10 @@ async fn pair(
         }
         Err(error) => {
             report_failure(&paired.provider, error);
-            set_outcome(&app.pool, id, Outcome::Failed(error)).await?;
-            Ok(browser_page(StatusCode::OK, FINISHED.into()))
+            let page = set_outcome(&app.pool, id, Outcome::Failed(error), None).await?;
+            Ok(page.response())
         }
     }
-}
-
-fn bad_pairing() -> Response {
-    browser_page(
-        StatusCode::BAD_REQUEST,
-        format!(
-            "<h1>Check the pairing code</h1><p>If your request expired, start again in Relay.</p>{FORM}"
-        ),
-    )
 }
 
 fn callback_url(config: &Federation, provider: &str) -> Url {
@@ -493,6 +499,8 @@ struct Claimed {
     operation: Operation,
     verifier: String,
     nonce: String,
+    loopback_port: Option<i32>,
+    loopback_key: Option<Uuid>,
 }
 
 async fn callback(
@@ -501,7 +509,7 @@ async fn callback(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let expired = || browser_page(StatusCode::GONE, EXPIRED.into());
+    let expired = || Page::Expired.response();
     let Some(query) = query.filter(|query| query.len() <= 8192) else {
         return Ok(expired());
     };
@@ -528,7 +536,8 @@ async fn callback(
          )
          UPDATE relay.federation_attempts attempt
          SET state_hash = NULL, browser_hash = NULL, verifier = NULL, nonce = NULL
-         FROM matched WHERE attempt.id = matched.id RETURNING attempt.operation, matched.verifier, matched.nonce",
+         FROM matched WHERE attempt.id = matched.id
+         RETURNING attempt.operation, matched.verifier, matched.nonce, attempt.loopback_port, attempt.loopback_key",
     ).bind(id).bind(&provider_id).bind(provider.authority()).bind(digest.as_slice()).bind(browser_hash.as_slice())
     .fetch_optional(&app.pool).await? else { return Ok(expired()); };
     let exchange = Exchange {
@@ -544,15 +553,30 @@ async fn callback(
     )
     .await
     .unwrap_or(Err(Failure::Unavailable));
-    let outcome = match result {
-        Ok(verified) => Outcome::Verified(verified),
+    let (outcome, receipt) = match result {
+        Ok(verified) => (
+            Outcome::Verified(verified),
+            attempt.loopback_port.map(|_| new_token()).transpose()?,
+        ),
         Err(error) => {
             report_failure(&provider_id, error);
-            Outcome::Failed(error)
+            (Outcome::Failed(error), None)
         }
     };
-    set_outcome(&app.pool, id, outcome).await?;
-    let mut response = Redirect::to("/api/v1/auth/federation/done").into_response();
+    let page = set_outcome(
+        &app.pool,
+        id,
+        outcome,
+        receipt.as_ref().map(|(_, hash)| hash),
+    )
+    .await?;
+    let destination = match (page, attempt.loopback_port, attempt.loopback_key, receipt) {
+        (Page::Finished, Some(port), Some(key), Some((receipt, _))) => {
+            format!("http://127.0.0.1:{port}/relay/federation/{key}/{receipt}")
+        }
+        _ => page.destination().into(),
+    };
+    let mut response = Redirect::to(&destination).into_response();
     browser_headers(response.headers_mut());
     response
         .headers_mut()
@@ -570,7 +594,12 @@ enum Outcome {
     Failed(Failure),
 }
 
-async fn set_outcome(pool: &PgPool, id: Uuid, mut outcome: Outcome) -> Result<()> {
+async fn set_outcome(
+    pool: &PgPool,
+    id: Uuid,
+    mut outcome: Outcome,
+    receipt_hash: Option<&[u8; 32]>,
+) -> Result<Page> {
     let mut tx = pool.begin().await?;
     if let Outcome::Verified(verified) = &mut outcome
         && let Some(nonce) = verified.steam_nonce.take()
@@ -586,22 +615,34 @@ async fn set_outcome(pool: &PgPool, id: Uuid, mut outcome: Outcome) -> Result<()
             outcome = Outcome::Failed(Failure::Replay);
         }
     }
-    sqlx::query(
+    let (page, receipt_hash) = match &outcome {
+        Outcome::Verified(_) => (Page::Finished, receipt_hash),
+        Outcome::Failed(Failure::Denied) => (Page::Canceled, None),
+        Outcome::Failed(_) => (Page::Failed, None),
+    };
+    let updated = sqlx::query(
         "UPDATE relay.federation_attempts SET outcome = $2, state_hash = NULL, browser_hash = NULL,
-        verifier = NULL, nonce = NULL WHERE id = $1 AND expires_at > clock_timestamp()",
+        verifier = NULL, nonce = NULL, receipt_hash = $3
+        WHERE id = $1 AND expires_at > clock_timestamp()",
     )
     .bind(id)
     .bind(DbJson(outcome))
+    .bind(receipt_hash.map(<[u8; 32]>::as_slice))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(if updated.rows_affected() == 1 {
+        page
+    } else {
+        Page::Expired
+    })
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Proof {
     proof: String,
+    receipt: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -616,6 +657,7 @@ struct Completion {
     username: Option<String>,
     invitation_hash: Option<Vec<u8>>,
     outcome: Option<DbJson<Outcome>>,
+    receipt_hash: Option<Vec<u8>>,
 }
 
 #[derive(Serialize)]
@@ -645,7 +687,7 @@ async fn complete(
     let mut tx = app.pool.begin().await?;
     let attempt: Completion = sqlx::query_as(
         "SELECT provider, authority, operation, user_id, session_id, account_id,
-                username, invitation_hash, outcome, sign_in_enabled FROM relay.federation_attempts attempt
+                username, invitation_hash, outcome, sign_in_enabled, receipt_hash FROM relay.federation_attempts attempt
          WHERE id = $1 AND polling_hash = $2 AND expires_at > clock_timestamp()
            AND (session_id IS NULL OR EXISTS (SELECT 1 FROM relay.sessions WHERE id = attempt.session_id
                 AND user_id = attempt.user_id AND token_hash = $3 AND expires_at > clock_timestamp()))
@@ -654,6 +696,15 @@ async fn complete(
         .fetch_optional(&mut *tx).await?.ok_or(ApiError::Invalid("authentication_attempt_ended"))?;
     if attempt.outcome.is_none() {
         return Ok(Json(Completed::Pending));
+    }
+    if attempt.operation == Operation::Continue
+        && matches!(attempt.outcome, Some(DbJson(Outcome::Verified(_))))
+    {
+        let expected = attempt.receipt_hash.as_deref().ok_or(ApiError::Internal)?;
+        let receipt = input.receipt.as_deref().and_then(token_hash);
+        if receipt.as_ref().map(<[u8; 32]>::as_slice) != Some(expected) {
+            return Ok(Json(Completed::Pending));
+        }
     }
     let provider = attempt.provider.clone();
     let operation = attempt.operation.name();
@@ -720,6 +771,15 @@ async fn apply_outcome(
                 return Err(ApiError::Invalid("invitation_required"));
             }
             accounts::register(connection, attempt, &verified.subject).await
+        }
+        Operation::Continue => {
+            accounts::sign_in_or_register(
+                connection,
+                attempt,
+                &verified.subject,
+                app.open_federated_registration,
+            )
+            .await
         }
         Operation::Link | Operation::Verify | Operation::Profile => {
             let (Some(user), Some(session)) = (attempt.user_id, attempt.session_id) else {

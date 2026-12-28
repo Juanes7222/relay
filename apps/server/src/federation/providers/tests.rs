@@ -368,11 +368,17 @@ impl Fixture {
         let started = self.api("POST", path, token, body, 201).await;
         let browser = Url::parse(str_field(&started, "browser_url")).unwrap();
         assert!(browser.query().is_none());
+        let pairing = if let Some(fragment) = browser.fragment() {
+            assert!(started.get("pairing_code").is_none());
+            fragment.into()
+        } else {
+            str_field(&started, "pairing_code").into()
+        };
         Attempt {
             id: str_field(&started, "id").into(),
             browser,
             proof: str_field(&started, "proof").into(),
-            pairing: str_field(&started, "pairing_code").into(),
+            pairing,
         }
     }
 
@@ -397,7 +403,7 @@ impl Fixture {
         (url, cookie)
     }
 
-    async fn callback(&self, url: &Url, cookie: Option<&str>) -> StatusCode {
+    async fn callback_response(&self, url: &Url, cookie: Option<&str>) -> axum::response::Response {
         let mut request = Request::get(&url[url::Position::BeforePath..]);
         if let Some(cookie) = cookie {
             request = request.header(header::COOKIE, cookie);
@@ -409,10 +415,6 @@ impl Fixture {
             .await
             .unwrap();
         if response.status() == StatusCode::SEE_OTHER {
-            assert_eq!(
-                response.headers()[header::LOCATION],
-                "/api/v1/auth/federation/done"
-            );
             assert!(
                 response.headers()[header::SET_COOKIE]
                     .to_str()
@@ -420,13 +422,23 @@ impl Fixture {
                     .contains("Max-Age=0")
             );
         }
-        response.status()
+        response
     }
 
-    async fn proof(&self, attempt: &Attempt, subject: &str, provider: &str, mode: &str) -> Url {
+    async fn callback(&self, url: &Url, cookie: Option<&str>) -> StatusCode {
+        self.callback_response(url, cookie).await.status()
+    }
+
+    async fn provider_callback(
+        &self,
+        attempt: &Attempt,
+        subject: &str,
+        provider: &str,
+        mode: &str,
+    ) -> (Url, String) {
         let (authorization, cookie) = self.pair(attempt).await;
         let params: BTreeMap<_, _> = authorization.query_pairs().into_owned().collect();
-        let mut callback = if provider == "steam" {
+        let callback = if provider == "steam" {
             let mut url = Url::parse(&params["openid.return_to"]).unwrap();
             let claimed = format!("https://steamcommunity.com/openid/id/{subject}");
             let timestamp = OffsetDateTime::now_utc()
@@ -468,6 +480,13 @@ impl Fixture {
             }
             url
         };
+        (callback, cookie)
+    }
+
+    async fn proof(&self, attempt: &Attempt, subject: &str, provider: &str, mode: &str) -> Url {
+        let (mut callback, cookie) = self
+            .provider_callback(attempt, subject, provider, mode)
+            .await;
         assert_eq!(self.callback(&callback, None).await, StatusCode::GONE);
         if mode == "malformed" {
             callback.query_pairs_mut().append_pair("state", "duplicate");
@@ -524,6 +543,167 @@ impl Fixture {
         assert_eq!(status, StatusCode::OK, "{result}");
         result["login"].clone()
     }
+}
+
+async fn browser_sign_in(
+    fixture: &Fixture,
+    provider: &str,
+    subject: &str,
+    invitation: Option<&str>,
+) -> (Attempt, String) {
+    let key = uuid::Uuid::new_v4();
+    let attempt = fixture
+        .start(
+            None,
+            json!({
+                "operation": "continue",
+                "provider": provider,
+                "invitation": invitation,
+                "loopback_port": 49152,
+                "loopback_key": key
+            }),
+        )
+        .await;
+    assert!(attempt.browser.fragment().is_some());
+    let entry = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::get(attempt.browser.path())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entry.status(), StatusCode::OK);
+    let entry = to_bytes(entry.into_body(), 16384).await.unwrap();
+    let html = std::str::from_utf8(&entry).unwrap();
+    assert!(html.contains("browser.js"));
+    assert!(!html.contains("Pairing code"));
+    let (callback, cookie) = fixture
+        .provider_callback(&attempt, subject, provider, "valid")
+        .await;
+    assert_eq!(fixture.callback(&callback, None).await, StatusCode::GONE);
+    let response = fixture.callback_response(&callback, Some(&cookie)).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()[header::LOCATION].to_str().unwrap();
+    let prefix = format!("http://127.0.0.1:49152/relay/federation/{key}/");
+    let receipt = location.strip_prefix(&prefix).unwrap().to_owned();
+    assert_eq!(receipt.len(), 43);
+    assert_eq!(
+        fixture.callback(&callback, Some(&cookie)).await,
+        StatusCode::GONE
+    );
+    (attempt, receipt)
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn browser_handoff_registers_and_signs_in_google_discord_and_steam() {
+    let fixture = Fixture::with_registration(Url::parse(SITE).unwrap(), true).await;
+    for provider in ["google", "discord", "steam"] {
+        let subject = subject();
+        let (attempt, receipt) = browser_sign_in(&fixture, provider, &subject, None).await;
+        assert_eq!(
+            fixture.complete(&attempt, None).await.1["status"],
+            "pending"
+        );
+        assert_eq!(
+            fixture
+                .api(
+                    "POST",
+                    &attempt.path("complete"),
+                    None,
+                    json!({"proof": attempt.proof, "receipt": new_token().unwrap().0}),
+                    200
+                )
+                .await["status"],
+            "pending"
+        );
+        let created = fixture
+            .api(
+                "POST",
+                &attempt.path("complete"),
+                None,
+                json!({"proof": attempt.proof, "receipt": receipt}),
+                200,
+            )
+            .await;
+        assert_eq!(created["status"], "signed_in");
+        assert!(str_field(&created["login"]["user"], "username").starts_with("relay_"));
+
+        let (attempt, receipt) = browser_sign_in(&fixture, provider, &subject, None).await;
+        let signed_in = fixture
+            .api(
+                "POST",
+                &attempt.path("complete"),
+                None,
+                json!({"proof": attempt.proof, "receipt": receipt}),
+                200,
+            )
+            .await;
+        assert_eq!(
+            signed_in["login"]["user"]["id"],
+            created["login"]["user"]["id"]
+        );
+        assert_ne!(
+            signed_in["login"]["session"]["id"],
+            created["login"]["session"]["id"]
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn browser_handoff_respects_invitation_only_registration() {
+    let fixture = Fixture::new().await;
+    let subject = subject();
+    let provider = "steam";
+    let (attempt, receipt) = browser_sign_in(&fixture, provider, &subject, None).await;
+    let rejected = fixture
+        .api(
+            "POST",
+            &attempt.path("complete"),
+            None,
+            json!({"proof": attempt.proof, "receipt": receipt}),
+            400,
+        )
+        .await;
+    assert_eq!(rejected["error"], "invitation_required");
+
+    let invitation = fixture.invite().await;
+    let (attempt, receipt) = browser_sign_in(&fixture, provider, &subject, Some(&invitation)).await;
+    let created = fixture
+        .api(
+            "POST",
+            &attempt.path("complete"),
+            None,
+            json!({"proof": attempt.proof, "receipt": receipt}),
+            200,
+        )
+        .await;
+    assert_eq!(created["status"], "signed_in");
+    let digest = invitations::digest(&invitation).unwrap();
+    assert!(
+        !invitations::is_available(&fixture.pool, &digest)
+            .await
+            .unwrap()
+    );
+
+    let (attempt, receipt) = browser_sign_in(&fixture, provider, &subject, None).await;
+    let signed_in = fixture
+        .api(
+            "POST",
+            &attempt.path("complete"),
+            None,
+            json!({"proof": attempt.proof, "receipt": receipt}),
+            200,
+        )
+        .await;
+    assert_eq!(
+        signed_in["login"]["user"]["id"],
+        created["login"]["user"]["id"]
+    );
 }
 
 #[tokio::test]

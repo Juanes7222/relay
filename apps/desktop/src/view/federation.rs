@@ -1,4 +1,6 @@
-use iced::widget::column;
+use std::sync::LazyLock;
+
+use iced::widget::{column, image};
 use relay_client_sdk::federation::{
     AccountChange, AccountVerification, ExternalAccount, PublicProfile,
 };
@@ -53,20 +55,45 @@ pub(super) fn peer_profile(profile: Option<&PublicProfile>) -> View<'static> {
     .into()
 }
 
+fn provider_icon(label: &str) -> View<'static> {
+    static DISCORD: LazyLock<image::Handle> = LazyLock::new(|| {
+        image::Handle::from_bytes(include_bytes!("../../assets/discord.png").as_slice())
+    });
+    static GOOGLE: LazyLock<image::Handle> = LazyLock::new(|| {
+        image::Handle::from_bytes(include_bytes!("../../assets/google.png").as_slice())
+    });
+    static STEAM: LazyLock<image::Handle> = LazyLock::new(|| {
+        image::Handle::from_bytes(include_bytes!("../../assets/steam.png").as_slice())
+    });
+    let handle = match label {
+        "Discord" => &*DISCORD,
+        "Google" => &*GOOGLE,
+        "Steam" => &*STEAM,
+        _ => return icon(GLOBE).size(19).width(22).height(20).into(),
+    };
+    image(handle.clone()).width(22).height(20).into()
+}
+
 pub(super) fn sign_in_options(app: &App) -> View<'_> {
-    let mut options = column![].spacing(7);
+    let mut options = column![].spacing(12);
     if let Some(directory) = &app.federation.directory {
         for provider in &directory.providers {
             options = options.push(
                 button(
-                    text(format!("Continue with {}", provider.label))
-                        .size(15)
-                        .font(BOLD)
-                        .width(Fill)
-                        .center(),
+                    container(
+                        row![
+                            provider_icon(&provider.label),
+                            text(format!("Continue with {}", provider.label))
+                                .size(15)
+                                .font(MEDIUM),
+                        ]
+                        .spacing(11)
+                        .align_y(Alignment::Center),
+                    )
+                    .center_x(Fill),
                 )
-                .style(paint(Tone::Primary))
-                .padding(11)
+                .style(provider_button)
+                .padding(14)
                 .width(Fill)
                 .on_press_maybe((!app.busy).then(|| action(Event::SignIn(provider.id.clone())))),
             );
@@ -74,47 +101,51 @@ pub(super) fn sign_in_options(app: &App) -> View<'_> {
         if directory.providers.is_empty() {
             options = options.push(quiet("This server has no external sign-in providers."));
         }
-    }
-    if app.federation.directory.is_none() {
+    } else {
         let load =
             (!app.federation.loading_directory && !app.busy).then(|| action(Event::LoadProviders));
-        options = options.push(primary(
-            if app.federation.loading_directory {
-                "Checking server…"
-            } else {
-                "Load sign-in options"
-            },
-            load,
-        ));
+        options = options.push(
+            primary(
+                if app.federation.loading_directory {
+                    "Checking server…"
+                } else {
+                    "Load sign-in options"
+                },
+                load,
+            )
+            .width(Fill)
+            .padding(14),
+        );
     }
     options.into()
 }
 
 pub(super) fn browser_attempt(waiting: &Waiting, notice: Option<&str>) -> View<'static> {
-    let mut content = column![
-        heading(waiting.title, 16),
-        quiet(
-            "Enter this pairing code on the Relay page opened in your browser, then return here."
-        ),
-        row![
-            text(waiting.attempt.pairing_code.clone())
-                .size(20)
-                .font(BOLD),
-            command(
-                "Copy code",
-                Message::Copy(waiting.attempt.pairing_code.clone())
-            ),
-        ]
-        .spacing(9)
-        .align_y(Alignment::Center),
+    let mut content = column![heading(waiting.title, 16)].spacing(8);
+    if waiting.attempt.pairing_code.is_empty() {
+        content = content.push(quiet(
+            "Authorize the request there to sign in here automatically.",
+        ));
+    } else {
+        content = content
+            .push(quiet("Enter this pairing code on the Relay page opened in your browser, then return here."))
+            .push(
+                row![
+                    text(waiting.attempt.pairing_code.clone()).size(20).font(BOLD),
+                    command("Copy code", Message::Copy(waiting.attempt.pairing_code.clone())),
+                ]
+                .spacing(9)
+                .align_y(Alignment::Center),
+            );
+    }
+    content = content.push(
         row![
             command("Open browser", action(Event::OpenBrowser)),
             command("Cancel", action(Event::Cancel))
                 .on_press_maybe((!waiting.checking).then(|| action(Event::Cancel))),
         ]
         .spacing(7),
-    ]
-    .spacing(8);
+    );
     if let Some(notice) = notice {
         content = content.push(quiet(notice));
     }

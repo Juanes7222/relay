@@ -1,5 +1,7 @@
 //! Browser-based identity and external account management for the Relay control API.
 
+use std::num::NonZeroU16;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
@@ -33,6 +35,13 @@ pub enum SignIn {
         #[serde(skip_serializing_if = "String::is_empty")]
         invitation: String,
     },
+    Continue {
+        provider: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        invitation: Option<String>,
+        loopback_port: NonZeroU16,
+        loopback_key: Uuid,
+    },
 }
 
 #[derive(Clone, Serialize)]
@@ -54,6 +63,7 @@ pub enum AccountVerification {
 pub struct Attempt {
     pub id: Uuid,
     pub browser_url: Url,
+    #[serde(default)]
     pub pairing_code: String,
     proof: String,
 }
@@ -125,13 +135,27 @@ pub enum AccountChange {
     ClearRelayProfile,
 }
 
+fn valid_browser_token(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 impl Control {
     pub async fn identity_providers(&self) -> Result<Directory, Error> {
         self.send(Method::GET, "auth/providers", None, None).await
     }
 
     pub async fn start_sign_in(&self, input: SignIn) -> Result<Attempt, Error> {
-        self.start_federation("auth/federation", None, input).await
+        let automatic = matches!(&input, SignIn::Continue { .. });
+        let attempt = self
+            .start_federation("auth/federation", None, input)
+            .await?;
+        if automatic != attempt.pairing_code.is_empty() {
+            return Err(Error::Response);
+        }
+        Ok(attempt)
     }
 
     pub async fn start_account_verification(
@@ -152,16 +176,17 @@ impl Control {
         let body = serde_json::to_value(input).map_err(|_| Error::Response)?;
         let attempt: Attempt = self.send(Method::POST, route, token, Some(body)).await?;
         let base = Url::parse(self.origin()).map_err(|_| Error::Origin)?;
-        let expected = base
+        let mut expected = base
             .join(&format!("/api/v1/auth/federation/{}/browser", attempt.id))
             .map_err(|_| Error::Origin)?;
-        if attempt.browser_url != expected
-            || attempt.pairing_code.len() != 12
-            || !attempt
-                .pairing_code
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
+        let valid_code = match attempt.browser_url.fragment() {
+            Some(fragment) => {
+                expected.set_fragment(Some(fragment));
+                attempt.pairing_code.is_empty() && valid_browser_token(fragment, 43)
+            }
+            None => valid_browser_token(&attempt.pairing_code, 12),
+        };
+        if attempt.browser_url != expected || !valid_code {
             return Err(Error::Response);
         }
         Ok(attempt)
@@ -172,7 +197,17 @@ impl Control {
         attempt: &Attempt,
         token: Option<&str>,
     ) -> Result<Completion, Error> {
-        self.submit_federation(attempt, token, "complete").await
+        self.submit_federation(attempt, token, "complete", None)
+            .await
+    }
+
+    pub async fn complete_browser_sign_in(
+        &self,
+        attempt: &Attempt,
+        receipt: Option<&str>,
+    ) -> Result<Completion, Error> {
+        self.submit_federation(attempt, None, "complete", receipt)
+            .await
     }
 
     pub async fn cancel_federation(
@@ -180,7 +215,7 @@ impl Control {
         attempt: &Attempt,
         token: Option<&str>,
     ) -> Result<(), Error> {
-        self.submit_federation(attempt, token, "cancel").await
+        self.submit_federation(attempt, token, "cancel", None).await
     }
 
     async fn submit_federation<T: serde::de::DeserializeOwned>(
@@ -188,12 +223,17 @@ impl Control {
         attempt: &Attempt,
         token: Option<&str>,
         operation: &str,
+        receipt: Option<&str>,
     ) -> Result<T, Error> {
+        let proof = receipt.map_or_else(
+            || json!({"proof": attempt.proof}),
+            |receipt| json!({"proof": attempt.proof, "receipt": receipt}),
+        );
         self.send(
             Method::POST,
             &format!("auth/federation/{}/{operation}", attempt.id),
             token,
-            Some(json!({"proof": attempt.proof})),
+            Some(proof),
         )
         .await
     }

@@ -7,10 +7,12 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 bytes.workspace = true
 directories.workspace = true
 futures-util.workspace = true
 iced = { workspace = true, features = ["canvas", "image-without-codecs"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 rand.workspace = true
 relay-client-sdk.workspace = true
 relay-media-server = { workspace = true, features = ["hardware-video"] }
@@ -19,7 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["sqlite-bundled"] }
 time = { version = "0.3", features = ["local-offset"] }
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "sync", "time"] }
 uuid.workspace = true
 webbrowser = "1"
 
@@ -40,7 +42,7 @@ wasapi = "0.29"
 windows-core = "0.101"
 
 [dev-dependencies]
-axum.workspace = true
+iced = { workspace = true, features = ["advanced"] }
 opus.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
