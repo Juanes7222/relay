@@ -1,0 +1,278 @@
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use iced::Task;
+use relay_media_server::{
+    MediaNetwork,
+    admission::{AdmissionError, GrantProvider},
+    client::{NetworkStats, VoiceSession},
+    devices::{self, AudioControls, AudioState},
+};
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+use crate::{Message, cache::Profile, video};
+
+#[derive(Clone)]
+pub enum Event {
+    Joining,
+    Connected,
+    Recovering,
+    Stats(Box<AudioState>, NetworkStats),
+    Roster(Vec<String>),
+    Video(video::Event),
+    Ended(&'static str),
+}
+
+pub struct Call {
+    pub id: u64,
+    pub channel: Uuid,
+    pub controls: Arc<AudioControls>,
+    pub video: watch::Sender<video::Request>,
+    state: watch::Sender<CallState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallState {
+    Visible,
+    Background,
+    Stopped,
+}
+
+impl Call {
+    pub fn set_visible(&self, visible: bool) {
+        self.state.send_replace(if visible {
+            CallState::Visible
+        } else {
+            CallState::Background
+        });
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        self.controls.set_connected(false);
+        self.state.send_replace(CallState::Stopped);
+    }
+}
+
+pub fn start(
+    id: u64,
+    profile: &Profile,
+    secret: String,
+    community: Uuid,
+    channel: Uuid,
+    controls: Arc<AudioControls>,
+) -> anyhow::Result<(Call, Task<Message>)> {
+    let url = relay_client_sdk::control::voice_room_url(&profile.voice_origin, channel)?;
+    let provider = GrantProvider::new(&profile.origin, secret, community, channel)?;
+    let (state, stopping) = watch::channel(CallState::Visible);
+    let (video, _) = watch::channel(video::Request::default());
+    let (events, incoming) = mpsc::channel(12);
+    let stream = futures_util::stream::unfold(incoming, |mut incoming| async {
+        incoming.recv().await.map(|event| (event, incoming))
+    });
+    let task = Task::batch([
+        Task::run(stream, move |event| Message::Call(id, event)),
+        Task::perform(
+            run(url, provider, controls.clone(), stopping, events, video.clone()),
+            move |()| Message::CallStopped(id),
+        ),
+    ]);
+    Ok((
+        Call {
+            id,
+            channel,
+            controls,
+            state,
+            video,
+        },
+        task,
+    ))
+}
+
+async fn stopped(stop: &mut watch::Receiver<CallState>) {
+    let _ = stop.wait_for(|value| *value == CallState::Stopped).await;
+}
+
+async fn run(
+    url: String,
+    provider: GrantProvider,
+    controls: Arc<AudioControls>,
+    mut stopping: watch::Receiver<CallState>,
+    events: mpsc::Sender<Event>,
+    video: watch::Sender<video::Request>,
+) {
+    let Ok(mut network) = MediaNetwork::from_env() else {
+        let _ = events
+            .send(Event::Ended("Check the local voice network settings."))
+            .await;
+        return;
+    };
+    if !url.starts_with("ws://127.0.0.1")
+        && !url.starts_with("ws://localhost")
+        && !url.starts_with("ws://[::1]")
+        && std::env::var_os("RELAY_MEDIA_IP").is_none()
+    {
+        network.bind_ip = std::net::Ipv4Addr::UNSPECIFIED.into();
+    }
+    let mut attempt = 0;
+    loop {
+        let _ = events
+            .send(if attempt == 0 {
+                Event::Joining
+            } else {
+                Event::Recovering
+            })
+            .await;
+        let result = tokio::select! {
+            _ = stopped(&mut stopping) => return,
+            result = VoiceSession::connect_account_with_video(&url, &provider, &network) => result,
+        };
+        match result {
+            Ok((mut session, packets)) => {
+                let ready = tokio::select! {
+                    _ = stopped(&mut stopping) => { session.close().await; return; }
+                    result = session.wait_connected() => result.is_ok(),
+                };
+                if ready {
+                    let started = Instant::now();
+                    let keep = active(session, packets, &controls, &mut stopping, &events, video.subscribe()).await;
+                    video.send_modify(|request| {
+                        request.capture = [None, None];
+                        request.watching.clear();
+                    });
+                    let _ = events.send(Event::Video(video::Event::Available(false))).await;
+                    if !keep {
+                        return;
+                    }
+                    if started.elapsed() > Duration::from_secs(10) {
+                        attempt = 0;
+                    }
+                } else {
+                    session.close().await;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<AdmissionError>(),
+                    Some(AdmissionError::Denied)
+                ) =>
+            {
+                let _ = events
+                    .send(Event::Ended(
+                        "Voice access ended. Check your session and channel permissions.",
+                    ))
+                    .await;
+                return;
+            }
+            Err(_) => {}
+        }
+        let ceiling = (500_u64 << attempt.min(6)).min(30_000);
+        attempt = (attempt + 1).min(6);
+        tokio::select! {
+            _ = stopped(&mut stopping) => return,
+            _ = tokio::time::sleep(Duration::from_millis(rand::random_range(0..=ceiling))) => {}
+        }
+    }
+}
+
+async fn active(
+    mut session: VoiceSession,
+    packets: mpsc::Receiver<relay_media_server::client::VoicePacket>,
+    controls: &Arc<AudioControls>,
+    stopping: &mut watch::Receiver<CallState>,
+    events: &mpsc::Sender<Event>,
+    video_request: watch::Receiver<video::Request>,
+) -> bool {
+    controls.set_connected(true);
+    let _ = events.send(Event::Connected).await;
+    let stop_audio = Arc::new(AtomicBool::new(false));
+    let (output, mut encoded) = mpsc::channel::<devices::CapturedVoice>(3);
+    let (quality, receiver) = watch::channel(NetworkStats::default());
+    let (stop_video, video_stopping) = watch::channel(false);
+    let video_worker = session.take_video().map(|video| tokio::spawn(video::run(
+        video, video_request, quality.subscribe(), events.clone(), video_stopping,
+    )));
+    let stop = stop_audio.clone();
+    let controls_for_audio = controls.clone();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        devices::run(controls_for_audio, packets, output, receiver, stop)
+    });
+    let audio = controls.state();
+    let mut roster = session.roster();
+    let initial_roster = roster.borrow_and_update().clone();
+    let _ = events.try_send(Event::Roster(initial_roster));
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut network = NetworkStats::default();
+    let mut refresh = Instant::now();
+    let mut last_frame: Option<u64> = None;
+    let mut degraded = None;
+    let mut joined = false;
+    let retry = loop {
+        tokio::select! {
+            _ = stopped(stopping) => break false,
+            changed = roster.changed() => {
+                if changed.is_err() {
+                    break true;
+                }
+                let current = roster.borrow_and_update().clone();
+                let _ = events.try_send(Event::Roster(current));
+            }
+            outcome = &mut worker => {
+                joined = true;
+                if !matches!(outcome, Ok(Ok(()))) {
+                    let _ = events.send(Event::Ended("The audio worker stopped. Check your selected devices.")).await;
+                    break false;
+                }
+                break true;
+            }
+            Some(frame) = encoded.recv() => {
+                if controls.transmit_revision() == Some(frame.permission) && session.media_connected() {
+                    let missed = last_frame.map_or(0, |last| frame.frame_number.saturating_sub(last + 1).min(500) as u16);
+                    let sent = tokio::time::timeout(Duration::from_millis(20), session.publish_after_gap(frame.opus, missed)).await;
+                    if matches!(sent, Ok(Ok(()))) { last_frame = Some(frame.frame_number); }
+                }
+            }
+            _ = tick.tick() => {
+                if session.media_connected() {
+                    if degraded.take().is_some() {
+                        controls.set_connected(true);
+                        let _ = events.try_send(Event::Connected);
+                    }
+                    if Instant::now() >= refresh {
+                        if let Ok(stats) = tokio::time::timeout(Duration::from_millis(250), session.stats()).await {
+                            quality.send_replace(stats);
+                            network = stats;
+                        }
+                        refresh = Instant::now() + Duration::from_secs(3);
+                    }
+                    if *stopping.borrow() == CallState::Visible {
+                        let _ = events.try_send(Event::Stats(Box::new(audio.borrow().clone()), network));
+                    }
+                } else {
+                    controls.set_connected(false);
+                    if degraded.is_none() { let _ = events.try_send(Event::Recovering); }
+                    if degraded.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(18) { break true; }
+                }
+            }
+        }
+    };
+    controls.set_connected(false);
+    stop_audio.store(true, Ordering::Relaxed);
+    stop_video.send_replace(true);
+    if let Some(worker) = video_worker {
+        let _ = worker.await;
+    }
+    session.close().await;
+    if !joined {
+        let _ = worker.await;
+    }
+    retry
+}

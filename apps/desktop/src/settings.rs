@@ -2,13 +2,48 @@ use std::{env, path::Path};
 
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
 use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 
 #[derive(Debug, Clone)]
-pub struct SettingsStore(SqlitePool);
+pub struct SettingsStore(pub(crate) SqlitePool);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub dark: bool,
+    pub reduce_motion: bool,
+    pub scale: u16,
+    pub close_to_tray: bool,
+    pub notifications: bool,
+    pub push_to_talk: bool,
+    pub shortcut: String,
+    pub input: String,
+    pub output: String,
+    pub noise: bool,
+    pub echo: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            reduce_motion: false,
+            scale: 100,
+            close_to_tray: false,
+            notifications: false,
+            push_to_talk: false,
+            shortcut: "F8".into(),
+            input: "System microphone".into(),
+            output: "Current system output".into(),
+            noise: true,
+            echo: false,
+        }
+    }
+}
 
 impl SettingsStore {
     pub async fn open() -> Result<Self> {
@@ -21,7 +56,7 @@ impl SettingsStore {
         Self::open_in(dirs.data_local_dir()).await
     }
 
-    async fn open_in(dir: &Path) -> Result<Self> {
+    pub(crate) async fn open_in(dir: &Path) -> Result<Self> {
         tokio::fs::create_dir_all(dir)
             .await
             .with_context(|| format!("could not create {}", dir.display()))?;
@@ -49,6 +84,27 @@ impl SettingsStore {
             .context("could not load the theme")
     }
 
+    pub async fn preferences(&self) -> Result<Preferences> {
+        let data: String = sqlx::query_scalar("SELECT preferences FROM desktop_state WHERE id=1")
+            .fetch_one(&self.0)
+            .await?;
+        let mut preferences: Preferences = serde_json::from_str(&data)?;
+        if data == "{}" {
+            // The original desktop stored the theme in its own table.
+            preferences.dark = self.dark_mode().await?;
+        }
+        Ok(preferences)
+    }
+
+    pub async fn save_preferences(&self, preferences: &Preferences) -> Result<()> {
+        sqlx::query("UPDATE desktop_state SET preferences=? WHERE id=1")
+            .bind(serde_json::to_string(preferences)?)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub async fn save_dark_mode(&self, enabled: bool) -> Result<()> {
         let result = sqlx::query("UPDATE preferences SET dark_mode = ? WHERE id = 1")
             .bind(enabled)
@@ -75,6 +131,22 @@ mod tests {
         let reopened = SettingsStore::open_in(dir.path()).await.unwrap();
         assert!(reopened.dark_mode().await.unwrap());
         reopened.0.close().await;
+    }
+
+    #[tokio::test]
+    async fn reduce_motion_defaults_off_and_persists_with_the_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open_in(dir.path()).await.unwrap();
+        let mut preferences: Preferences =
+            serde_json::from_str(r#"{"dark":true,"scale":115}"#).unwrap();
+        assert!(!preferences.reduce_motion);
+        preferences.reduce_motion = true;
+        store.save_preferences(&preferences).await.unwrap();
+        let saved = store.preferences().await.unwrap();
+        assert!(saved.reduce_motion);
+        assert!(saved.dark);
+        assert_eq!(saved.scale, 115);
+        store.0.close().await;
     }
 
     #[tokio::test]

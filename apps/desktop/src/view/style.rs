@@ -1,0 +1,267 @@
+use iced::{
+    Background, Border, Color, Font, Theme, color, font,
+    theme::Palette,
+    widget::{button, container, text, text_input},
+};
+
+use super::{App, Message};
+
+pub const BOLD: Font = Font {
+    weight: font::Weight::Bold,
+    ..Font::DEFAULT
+};
+pub const MEDIUM: Font = Font {
+    weight: font::Weight::Semibold,
+    ..Font::DEFAULT
+};
+pub const ICONS: Font = Font::with_name("lucide");
+pub const COPY: char = '\u{e09e}';
+pub const PENCIL: char = '\u{e1f9}';
+pub const TRASH: char = '\u{e18e}';
+pub const VOLUME_X: char = '\u{e1ac}';
+pub const PHONE: char = '\u{e133}';
+pub const HASH: char = '\u{e0ef}';
+pub const VOLUME_2: char = '\u{e1ab}';
+pub const USERS: char = '\u{e1a4}';
+pub const SETTINGS_2: char = '\u{e245}';
+pub const SETTINGS: char = '\u{e154}';
+pub const PLUS: char = '\u{e13d}';
+pub const SEARCH: char = '\u{e151}';
+pub const X: char = '\u{e1b2}';
+pub const MIC: char = '\u{e118}';
+pub const MIC_OFF: char = '\u{e119}';
+pub const HEADPHONES: char = '\u{e0f1}';
+pub const HEADPHONE_OFF: char = '\u{e629}';
+pub const PHONE_OFF: char = '\u{e138}';
+pub const ARROW_UP: char = '\u{e04a}';
+pub const CHEVRON_DOWN: char = '\u{e06d}';
+pub const AUDIO_LINES: char = '\u{e55a}';
+pub const LOG_OUT: char = '\u{e10e}';
+pub const MONITOR: char = '\u{e11d}';
+pub const ACTIVITY: char = '\u{e038}';
+pub const CLOUD_OFF: char = '\u{e08d}';
+pub const CHECK: char = '\u{e06c}';
+pub const PALETTE: char = '\u{e1dd}';
+pub const USER_ROUND: char = '\u{e468}';
+pub const LOCK_KEYHOLE: char = '\u{e531}';
+pub const TICKET: char = '\u{e20f}';
+pub const SERVER: char = '\u{e153}';
+pub const GLOBE: char = '\u{e0e8}';
+pub const KEYBOARD: char = '\u{e284}';
+pub const CIRCLE_ALERT: char = '\u{e077}';
+
+#[derive(Clone, Copy)]
+pub struct Colors {
+    pub base: Color,
+    pub sidebar: Color,
+    pub raised: Color,
+    pub hover: Color,
+    pub line: Color,
+    pub title: Color,
+    pub body: Color,
+    pub muted: Color,
+    pub accent: Color,
+    pub selected: Color,
+    pub live: Color,
+    pub danger: Color,
+}
+
+pub(super) const NIGHT: Colors = Colors {
+    base: color!(0x1b1b24),
+    sidebar: color!(0x14141d),
+    raised: color!(0x242430),
+    hover: color!(0x30303e),
+    line: color!(0x373743),
+    title: color!(0xf8f6f4),
+    body: color!(0xdcdbe2),
+    muted: color!(0xa5a4b3),
+    accent: color!(0xffb878),
+    selected: color!(0x40302c),
+    live: color!(0x79dbac),
+    danger: color!(0xff9394),
+};
+
+pub(super) const DAY: Colors = Colors {
+    base: color!(0xfffefd),
+    sidebar: color!(0xf5f3f2),
+    raised: color!(0xf7f6f4),
+    hover: color!(0xeae7e4),
+    line: color!(0xe5e1e1),
+    title: color!(0x22212a),
+    body: color!(0x383842),
+    muted: color!(0x64616c),
+    accent: color!(0x994512),
+    selected: color!(0xffe7cf),
+    live: color!(0x15754b),
+    danger: color!(0xb82547),
+};
+
+pub fn colors(theme: &Theme) -> Colors {
+    if theme.palette().background == NIGHT.base {
+        NIGHT
+    } else {
+        DAY
+    }
+}
+
+pub fn theme(app: &App) -> Theme {
+    let c = if app.prefs.dark { NIGHT } else { DAY };
+    Theme::custom(
+        if app.prefs.dark {
+            "Relay Dusk"
+        } else {
+            "Relay Dawn"
+        },
+        Palette {
+            background: c.base,
+            text: c.body,
+            primary: c.accent,
+            success: c.live,
+            warning: c.accent,
+            danger: c.danger,
+        },
+    )
+}
+
+pub fn surface(background: Color, radius: f32) -> container::Style {
+    container::Style {
+        background: Some(background.into()),
+        border: Border::default().rounded(radius),
+        ..Default::default()
+    }
+}
+
+pub fn plate(theme: &Theme) -> container::Style {
+    surface(colors(theme).raised, 14.0)
+}
+
+pub fn heading(label: impl Into<String>, size: u32) -> text::Text<'static> {
+    text(label.into())
+        .font(MEDIUM)
+        .size(size)
+        .style(|theme| text::Style {
+            color: Some(colors(theme).title),
+        })
+}
+
+pub fn quiet<'a>(label: impl Into<String>) -> text::Text<'a> {
+    text(label.into()).size(13).style(|theme| text::Style {
+        color: Some(colors(theme).muted),
+    })
+}
+
+pub fn icon(glyph: char) -> text::Text<'static> {
+    text(glyph.to_string()).font(ICONS).size(17).center()
+}
+
+pub fn field_icon(code_point: char) -> text_input::Icon<Font> {
+    text_input::Icon {
+        font: ICONS,
+        code_point,
+        size: Some(16.into()),
+        spacing: 10.,
+        side: text_input::Side::Left,
+    }
+}
+
+pub fn field<'a>(placeholder: &str, value: &str) -> text_input::TextInput<'a, Message> {
+    text_input(placeholder, value)
+        .size(15)
+        .padding(12)
+        .style(|theme, status| {
+            let c = colors(theme);
+            let edge = match status {
+                text_input::Status::Focused { .. } => c.accent,
+                text_input::Status::Hovered => c.muted,
+                _ => c.line,
+            };
+            text_input::Style {
+                background: Background::Color(c.raised),
+                border: Border::default()
+                    .rounded(10)
+                    .width(if matches!(status, text_input::Status::Focused { .. }) {
+                        1.6
+                    } else {
+                        1.
+                    })
+                    .color(edge),
+                placeholder: c.muted,
+                value: c.title,
+                icon: c.muted,
+                selection: c.accent.scale_alpha(0.35),
+            }
+        })
+}
+
+#[derive(Clone, Copy)]
+pub enum Tone {
+    Subtle,
+    Link,
+    Quiet,
+    Menu,
+    Selected,
+    Primary,
+    Danger,
+    Live,
+}
+
+pub fn paint(tone: Tone) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, state| {
+        let c = colors(theme);
+        let (mut bg, mut fg) = match tone {
+            Tone::Subtle => (c.hover, c.title),
+            Tone::Link => (Color::TRANSPARENT, c.accent),
+            Tone::Quiet => (Color::TRANSPARENT, c.muted),
+            Tone::Menu => (Color::TRANSPARENT, c.body),
+            Tone::Selected => (c.selected, c.accent),
+            Tone::Primary => (color!(0xffb878), color!(0x291b11)),
+            Tone::Danger => (c.danger.scale_alpha(0.14), c.danger),
+            Tone::Live => (c.live.scale_alpha(0.11), c.live),
+        };
+        match state {
+            button::Status::Disabled => {
+                bg = c.hover;
+                fg = c.muted;
+            }
+            button::Status::Pressed => {
+                bg = if matches!(tone, Tone::Primary) {
+                    color!(0xf59e62)
+                } else {
+                    fg.scale_alpha(0.27)
+                };
+            }
+            button::Status::Hovered => match tone {
+                Tone::Primary => bg = color!(0xffcc99),
+                Tone::Menu | Tone::Quiet | Tone::Subtle => {
+                    bg = c.muted.scale_alpha(0.17);
+                    fg = c.title;
+                }
+                _ => bg = fg.scale_alpha(0.22),
+            },
+            _ => {}
+        }
+        button::Style {
+            background: Some(bg.into()),
+            text_color: fg,
+            border: Border::default().rounded(9),
+            ..Default::default()
+        }
+    }
+}
+
+pub fn command<'a>(label: impl Into<String>, action: Message) -> button::Button<'a, Message> {
+    button(text(label.into()).font(MEDIUM).size(14))
+        .padding([9, 13])
+        .on_press(action)
+        .style(paint(Tone::Subtle))
+}
+
+pub fn primary<'a>(
+    label: impl Into<String>,
+    action: Option<Message>,
+) -> button::Button<'a, Message> {
+    button(text(label.into()).font(MEDIUM).size(14).center())
+        .padding([10, 15])
+        .on_press_maybe(action)
+        .style(paint(Tone::Primary))
+}

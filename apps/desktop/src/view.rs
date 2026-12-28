@@ -1,0 +1,696 @@
+mod art;
+mod chat;
+mod context;
+mod scenery;
+mod settings;
+mod style;
+mod voice;
+
+use iced::{
+    Alignment, Border, Element, Fill, Length,
+    widget::{
+        Space, button, checkbox, column, container, pick_list, row, scrollable, slider, text,
+        tooltip,
+    },
+};
+use relay_client_sdk::{
+    Status,
+    control::{Kind, Role},
+};
+
+use crate::{
+    model::{AdminField, App, Field, MenuTarget, Message, Pane, Pref, device_label, scroll_id},
+    remote::Change,
+};
+use art::{avatar, mark};
+use scenery::landscape;
+use settings::{manage, preferences, sessions};
+pub use style::theme;
+use style::*;
+
+type View<'a> = Element<'a, Message>;
+
+pub fn view(app: &App) -> View<'_> {
+    if app.initializing {
+        return container(quiet("Opening Relay…")).center(Fill).into();
+    }
+    if app.account.is_none() {
+        return login(app);
+    }
+    let body = match app.pane {
+        Pane::Chat => chat::conversation(app),
+        Pane::Voice => voice::room(app),
+        Pane::Manage | Pane::Channels | Pane::Members => manage(app),
+        Pane::Preferences | Pane::Appearance => preferences(app),
+        Pane::Sessions => sessions(app),
+    };
+    let mut workspace = column![header(app), divider()].width(Fill).height(Fill);
+    if let Some(error) = &app.error {
+        workspace = workspace.push(banner(error.clone(), None));
+    } else if !app.online() {
+        let status = match app.account.as_ref().map(|a| a.status) {
+            Some(Status::UnsupportedProtocol) => "Incompatible server. Check for a Relay update.",
+            Some(Status::Reconnecting) => "Reconnecting · Cached messages may be out of date.",
+            _ => "Connecting · Cached messages may be out of date.",
+        };
+        workspace = workspace.push(
+            container(
+                row![icon(CLOUD_OFF), text(status).size(13)]
+                    .spacing(9)
+                    .align_y(Alignment::Center),
+            )
+            .padding([8, 20])
+            .width(Fill)
+            .style(|theme| surface(colors(theme).selected, 0.)),
+        );
+    }
+    if let Some(change) = &app.confirmation {
+        let prompt = match change {
+            Change::DeleteChannel(_, id) => app
+                .account
+                .as_ref()
+                .and_then(|a| a.catalog.channel(*id))
+                .map(|c| format!("Delete the channel “{}”?", c.name)),
+            Change::RemoveMember(_, id) => app
+                .members
+                .iter()
+                .find(|m| m.user_id == *id)
+                .map(|m| format!("Remove {} from this community?", m.username)),
+            Change::RevokeSession(id) => Some(format!("Revoke session {}?", &id.to_string()[..8])),
+            _ => None,
+        };
+        if let Some(prompt) = prompt {
+            workspace = workspace.push(banner(prompt, Some(Message::Confirm)));
+        }
+    }
+    workspace = workspace.push(body);
+    let mut page = column![row![navigation(app), workspace].height(Fill)];
+    if let Some(call) = &app.call {
+        page = page.push(divider()).push(voice::controls(app, call));
+    }
+    context::layer(app, page.height(Fill).into())
+}
+
+fn banner(label: String, confirm: Option<Message>) -> View<'static> {
+    let mut content = row![icon(CIRCLE_ALERT), text(label).size(14).width(Fill)]
+        .spacing(10)
+        .align_y(Alignment::Center);
+    if let Some(action) = confirm {
+        content = content.push(command("Confirm", action).style(paint(Tone::Danger)));
+    }
+    container(content.push(tool(X, "Dismiss", Message::Dismiss, Tone::Quiet)))
+        .padding([6, 18])
+        .width(Fill)
+        .style(|theme| surface(colors(theme).danger.scale_alpha(0.10), 0.))
+        .into()
+}
+
+fn presence() -> View<'static> {
+    container(Space::new())
+        .width(8)
+        .height(8)
+        .style(|theme| surface(colors(theme).live, 4.))
+        .into()
+}
+
+fn divider() -> View<'static> {
+    container(Space::new())
+        .height(1)
+        .width(Fill)
+        .style(|theme| surface(colors(theme).line, 0.))
+        .into()
+}
+
+fn vertical_scroll() -> scrollable::Direction {
+    scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(4)
+            .scroller_width(4)
+            .margin(2),
+    )
+}
+
+fn tool(glyph: char, hint: &'static str, action: Message, tone: Tone) -> View<'static> {
+    tooltip(
+        button(icon(glyph).width(20).height(20))
+            .padding(7)
+            .on_press(action)
+            .style(paint(tone)),
+        text(hint).size(13),
+        tooltip::Position::FollowCursor,
+    )
+    .gap(9)
+    .padding(8)
+    .style(plate)
+    .into()
+}
+
+fn logo(app: &App) -> View<'static> {
+    row![
+        mark(29., app.prefs.reduce_motion),
+        heading("Relay", 23).font(BOLD)
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn login(app: &App) -> View<'_> {
+    let form = &app.form;
+    let sign_up = form.register;
+    let mut inputs = column![
+        logo(app),
+        Space::new().height(10),
+        column![
+            heading(
+                if sign_up {
+                    "Create your account"
+                } else {
+                    "Welcome back"
+                },
+                32
+            )
+            .font(BOLD),
+            quiet(if sign_up {
+                "Use an invitation from your server or community."
+            } else {
+                "Sign in to your community server."
+            })
+            .size(15),
+        ]
+        .spacing(5),
+        Space::new().height(2),
+        column![
+            heading("Username", 14),
+            field("Your username", &form.username)
+                .icon(field_icon(USER_ROUND))
+                .on_input(|v| Message::AuthField(Field::Username, v))
+                .on_submit(Message::FocusNext),
+        ]
+        .spacing(7),
+        column![
+            heading("Password", 14),
+            field("Your password", &form.password)
+                .icon(field_icon(LOCK_KEYHOLE))
+                .secure(true)
+                .on_input(|v| Message::AuthField(Field::Password, v))
+                .on_submit(if sign_up {
+                    Message::FocusNext
+                } else {
+                    Message::Authenticate
+                }),
+        ]
+        .spacing(7),
+    ]
+    .spacing(15);
+    if sign_up {
+        inputs = inputs.push(
+            column![
+                heading("Invitation code", 14),
+                field("Paste your code", &form.invite)
+                    .icon(field_icon(TICKET))
+                    .secure(true)
+                    .on_input(|v| Message::AuthField(Field::Invite, v))
+                    .on_submit(Message::Authenticate),
+            ]
+            .spacing(7),
+        );
+    }
+    let mut servers = column![
+        row![
+            heading("Server address", 14).width(Fill),
+            button(
+                row![
+                    icon(if form.show_voice { X } else { PLUS }).size(14),
+                    text(if form.show_voice {
+                        "Hide voice server"
+                    } else if form.voice.is_empty() {
+                        "Voice server"
+                    } else {
+                        "Custom voice server"
+                    })
+                    .font(MEDIUM)
+                    .size(13)
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
+            )
+            .style(paint(Tone::Link))
+            .padding([2, 4])
+            .on_press(Message::ToggleVoiceServer)
+        ]
+        .align_y(Alignment::Center),
+        field("https://relay.example.com", &form.origin)
+            .icon(field_icon(SERVER))
+            .on_input(|v| Message::AuthField(Field::Origin, v))
+            .on_submit(Message::Authenticate),
+    ]
+    .spacing(7);
+    if form.show_voice {
+        servers = servers
+            .push(
+                field("Voice server (optional)", &form.voice)
+                    .icon(field_icon(HEADPHONES))
+                    .on_input(|v| Message::AuthField(Field::Voice, v))
+                    .on_submit(Message::Authenticate),
+            )
+            .push(quiet("Leave blank to use the server default."));
+    }
+    inputs = inputs.push(servers);
+    if crate::vault::AVAILABLE {
+        inputs = inputs.push(
+            checkbox(form.remember)
+                .label("Remember this session")
+                .size(17)
+                .text_size(14)
+                .on_toggle(Message::Remember),
+        );
+    }
+    if let Some(error) = &app.error {
+        inputs = inputs.push(
+            row![
+                icon(CIRCLE_ALERT).style(text::danger),
+                text(error).size(14).style(text::danger).width(Fill)
+            ]
+            .spacing(9)
+            .align_y(Alignment::Center),
+        );
+    }
+    let submit = if app.busy {
+        "Connecting…"
+    } else if sign_up {
+        "Create account"
+    } else {
+        "Sign in"
+    };
+    inputs = inputs
+        .push(
+            button(text(submit).size(15).font(BOLD).width(Fill).center())
+                .style(paint(Tone::Primary))
+                .on_press_maybe((!app.busy).then_some(Message::Authenticate))
+                .padding(13)
+                .width(Fill),
+        )
+        .push(
+            container(
+                row![
+                    quiet(if sign_up {
+                        "Already registered?"
+                    } else {
+                        "New to Relay?"
+                    })
+                    .size(14),
+                    command(
+                        if sign_up {
+                            "Sign in"
+                        } else {
+                            "Register with invite"
+                        },
+                        Message::ToggleRegister
+                    )
+                    .padding([5, 7])
+                    .style(paint(Tone::Link))
+                    .on_press_maybe((!app.busy).then_some(Message::ToggleRegister)),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .center_x(Fill),
+        );
+    let form = container(
+        container(scrollable(container(inputs).padding([26, 22])).direction(vertical_scroll()))
+            .max_width(432),
+    )
+    .center(Fill);
+    if compact(app) {
+        return form.into();
+    }
+    row![
+        container(landscape())
+            .width(Length::FillPortion(46))
+            .height(Fill),
+        container(form).width(Length::FillPortion(54)).height(Fill)
+    ]
+    .into()
+}
+
+fn compact(app: &App) -> bool {
+    app.width * 100. / f32::from(app.prefs.scale) < 830.
+}
+
+fn navigation(app: &App) -> View<'_> {
+    let Some(account) = &app.account else {
+        return Space::new().into();
+    };
+    let selected = account
+        .catalog
+        .communities
+        .iter()
+        .find(|c| Some(c.id) == app.community);
+    let name = selected.map_or("Communities", |c| c.name.as_str());
+    let top = row![
+        logo(app),
+        Space::new().width(Fill),
+        tool(
+            PLUS,
+            "Create or join a community",
+            Message::Pane(Pane::Manage),
+            Tone::Quiet
+        )
+    ]
+    .align_y(Alignment::Center);
+    let selector = button(
+        row![
+            icon(GLOBE).size(17),
+            heading(name, 16).width(Fill),
+            icon(if app.show_communities {
+                X
+            } else {
+                CHEVRON_DOWN
+            })
+            .size(15)
+        ]
+        .align_y(Alignment::Center)
+        .spacing(7),
+    )
+    .padding([11, 12])
+    .width(Fill)
+    .style(paint(if app.show_communities {
+        Tone::Selected
+    } else {
+        Tone::Quiet
+    }))
+    .on_press(Message::ToggleCommunities);
+    let mut items = column![].spacing(3);
+    if !compact(app) && selected.is_some() {
+        items = items.push(container(landscape()).height(76).width(Fill));
+    }
+    items = items.push(container(selector).style(plate));
+    if app.show_communities {
+        for community in &account.catalog.communities {
+            let active = Some(community.id) == app.community;
+            items = items.push(nav_item(
+                if active { CHECK } else { GLOBE },
+                &community.name,
+                if active { Tone::Selected } else { Tone::Quiet },
+                Message::Community(community.id),
+            ));
+        }
+        items = items
+            .push(nav_item(
+                PLUS,
+                "Create or join",
+                Tone::Quiet,
+                Message::Pane(Pane::Manage),
+            ))
+            .push(divider());
+    }
+    let channels = app
+        .community
+        .and_then(|id| account.catalog.channels.get(&id));
+    for kind in [Kind::Text, Kind::Voice] {
+        let label = if kind == Kind::Text {
+            "Text channels"
+        } else {
+            "Voice rooms"
+        };
+        items = items.push(
+            container(quiet(label.to_uppercase()).font(BOLD).size(11))
+                .padding(iced::Padding::new(9.).top(18.).bottom(4.)),
+        );
+        let mut empty = true;
+        for channel in channels.into_iter().flatten().filter(|ch| ch.kind == kind) {
+            empty = false;
+            let joined = app
+                .call
+                .as_ref()
+                .is_some_and(|call| call.handle.channel == channel.id);
+            let (glyph, tone, action) = if kind == Kind::Text {
+                let active = app.channel == Some(channel.id) && app.pane == Pane::Chat;
+                (
+                    HASH,
+                    if active { Tone::Selected } else { Tone::Quiet },
+                    Message::Channel(channel.id),
+                )
+            } else {
+                (
+                    if joined { AUDIO_LINES } else { VOLUME_2 },
+                    if joined { Tone::Live } else { Tone::Quiet },
+                    Message::Join(channel.id),
+                )
+            };
+            let item = context::area(
+                nav_item(glyph, &channel.name, tone, action),
+                MenuTarget::Channel(channel.id),
+            );
+            if matches!(tone, Tone::Selected) {
+                items = items.push(iced::widget::stack![
+                    item,
+                    container(art::selection(app.prefs.reduce_motion)).center_y(Fill)
+                ]);
+            } else {
+                items = items.push(item);
+            }
+            if joined && let Some(call) = &app.call {
+                for id in &call.roster {
+                    if let Some(member) = app.members.iter().find(|m| m.user_id.to_string() == *id)
+                    {
+                        let mut participant = row![avatar(id, 21.), quiet(&member.username)]
+                            .spacing(8)
+                            .align_y(Alignment::Center);
+                        if call.gains.get(id) == Some(&0.) {
+                            participant =
+                                participant.push(icon(VOLUME_X).size(14).style(text::danger));
+                        } else if call.audio.audible.contains(id)
+                            || (member.user_id == account.profile.user.id && call.audio.talking)
+                        {
+                            participant =
+                                participant.push(icon(AUDIO_LINES).size(14).style(text::success));
+                        }
+                        items = items.push(context::area(
+                            container(participant).padding([2, 20]).width(Fill),
+                            MenuTarget::Member(member.user_id),
+                        ));
+                    }
+                }
+            }
+        }
+        if empty {
+            items = items.push(container(quiet("None yet")).padding([5, 10]));
+        }
+    }
+    let mut menu = column![].spacing(3);
+    let mut tools = row![].spacing(8);
+    for (glyph, label, pane, selected) in [
+        (
+            SETTINGS_2,
+            "Community settings",
+            Pane::Manage,
+            matches!(app.pane, Pane::Manage | Pane::Channels | Pane::Members),
+        ),
+        (
+            MONITOR,
+            "Sessions",
+            Pane::Sessions,
+            app.pane == Pane::Sessions,
+        ),
+    ] {
+        let tone = if selected {
+            Tone::Selected
+        } else {
+            Tone::Quiet
+        };
+        if compact(app) {
+            tools = tools.push(tool(glyph, label, Message::Pane(pane), tone));
+        } else {
+            menu = menu.push(nav_item(glyph, label, tone, Message::Pane(pane)));
+        }
+    }
+    let menu: View = if compact(app) {
+        tools.into()
+    } else {
+        menu.into()
+    };
+    let user = &account.profile.user;
+    let profile = row![
+        avatar(&user.id.to_string(), 35.),
+        column![
+            heading(&user.username, 14),
+            quiet(if app.online() { "Online" } else { "Offline" })
+                .size(12)
+                .style(if app.online() {
+                    text::success
+                } else {
+                    text::secondary
+                })
+        ]
+        .spacing(2)
+        .width(Fill),
+        tool(
+            SETTINGS,
+            "Preferences",
+            Message::Pane(Pane::Preferences),
+            if matches!(app.pane, Pane::Preferences | Pane::Appearance) {
+                Tone::Selected
+            } else {
+                Tone::Quiet
+            }
+        )
+    ]
+    .spacing(9)
+    .align_y(Alignment::Center);
+    container(
+        column![
+            container(top).padding([0, 5]).center_y(42),
+            scrollable(items.padding(iced::Padding::default().right(8.)))
+                .direction(vertical_scroll())
+                .height(Fill),
+            menu,
+            divider(),
+            container(profile).padding([5, 5]),
+        ]
+        .spacing(if compact(app) { 4 } else { 9 }),
+    )
+    .padding(iced::Padding::from([10, 14]).right(6.))
+    .width(if compact(app) { 194 } else { 250 })
+    .height(Fill)
+    .style(|theme| surface(colors(theme).sidebar, 0.))
+    .into()
+}
+
+fn nav_item(glyph: char, label: &str, tone: Tone, action: Message) -> View<'static> {
+    button(
+        row![
+            icon(glyph).width(20),
+            text(label.to_owned()).size(15).font(MEDIUM).width(Fill)
+        ]
+        .spacing(11)
+        .align_y(Alignment::Center),
+    )
+    .width(Fill)
+    .padding([7, 10])
+    .on_press(action)
+    .style(paint(tone))
+    .into()
+}
+
+fn header(app: &App) -> View<'_> {
+    let (glyph, title) = match app.pane {
+        Pane::Chat => (
+            HASH,
+            app.current_channel()
+                .map_or("Conversations", |c| c.name.as_str()),
+        ),
+        Pane::Voice => (
+            AUDIO_LINES,
+            app.call
+                .as_ref()
+                .and_then(|call| app.account.as_ref()?.catalog.channel(call.handle.channel))
+                .map_or("Voice", |c| c.name.as_str()),
+        ),
+        Pane::Manage | Pane::Channels | Pane::Members => (
+            SETTINGS_2,
+            if compact(app) {
+                "Community"
+            } else {
+                "Community settings"
+            },
+        ),
+        Pane::Preferences | Pane::Appearance => (SETTINGS, "Preferences"),
+        Pane::Sessions => (MONITOR, "Sessions"),
+    };
+    let mut bar = row![
+        icon(glyph).size(20).style(text::primary),
+        heading(title, 20).font(BOLD).width(Fill)
+    ]
+    .align_y(Alignment::Center)
+    .spacing(10);
+    if app.pane == Pane::Chat && app.channel.is_some() {
+        if app.online() {
+            bar = bar.push(
+                row![
+                    presence(),
+                    quiet(format!("{} here", app.chat.online.len())).font(MEDIUM)
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        if !compact(app) && app.search.is_none() {
+            bar = bar.push(
+                button(
+                    row![
+                        icon(SEARCH).size(15),
+                        text("Search").size(14),
+                        Space::new().width(20),
+                        quiet("Ctrl F").size(12)
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .style(paint(Tone::Subtle))
+                .padding([8, 12])
+                .on_press(Message::Find),
+            );
+        } else {
+            bar = bar.push(tool(
+                SEARCH,
+                "Find in loaded messages",
+                Message::ToggleSearch,
+                if app.search.is_some() {
+                    Tone::Selected
+                } else {
+                    Tone::Quiet
+                },
+            ));
+        }
+        if !compact(app) {
+            bar = bar.push(tool(
+                USERS,
+                "Toggle members",
+                Message::TogglePeople,
+                if app.people_visible() {
+                    Tone::Selected
+                } else {
+                    Tone::Quiet
+                },
+            ));
+        }
+    } else if app.pane == Pane::Sessions {
+        bar = bar.push(
+            button(
+                row![icon(LOG_OUT), text("Sign out").size(14)]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+            )
+            .padding([9, 14])
+            .on_press(Message::Logout)
+            .style(paint(Tone::Danger)),
+        );
+    } else if matches!(app.pane, Pane::Preferences | Pane::Appearance) {
+        bar = bar.push(command("Quit Relay", Message::Quit));
+    } else if app.pane == Pane::Voice {
+        bar = bar.push(tool(
+            ACTIVITY,
+            "Connection diagnostics",
+            Message::Diagnostics,
+            if app.diagnostics {
+                Tone::Selected
+            } else {
+                Tone::Quiet
+            },
+        ));
+    }
+    container(bar)
+        .padding([12, 22])
+        .center_y(62)
+        .width(Fill)
+        .into()
+}
+
+fn section(content: View<'_>) -> View<'_> {
+    container(content)
+        .padding(20)
+        .width(Fill)
+        .style(plate)
+        .into()
+}

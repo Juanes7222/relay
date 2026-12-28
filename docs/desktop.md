@@ -1,0 +1,45 @@
+# Desktop client
+
+Relay Desktop connects to the same control server, real-time text endpoint, and SFU as the headless clients. The server operator must issue the first registration invitation. Community owners and administrators can issue subsequent community invitations from the application.
+
+## Start and connect
+
+1. Start PostgreSQL and the control server using the [local setup](../README.md#control-server). For voice, enable the private authorizer and start the SFU using the [voice setup](voice.md#join-an-authenticated-room).
+2. Run `cargo run --locked -p relay-desktop` from the workspace root. For longer sessions and performance measurements, run `cargo run --release --locked -p relay-desktop`.
+3. Enter the control server origin, for example `http://127.0.0.1:8080` for local development or `https://relay.example.com` for a remote server. Use **Register with invite** if you have an invitation. Use **Sign in** if you already have an account.
+4. For standard loopback ports, the desktop defaults to `ws://127.0.0.1:8081` for voice. For a remote origin, it defaults to WSS on the control origin. Select **+ Voice server** beside **Server address** to enter a separate WebSocket origin if your SFU uses a different host or port. Hiding this field preserves its value. Clear it to restore automatic selection. Enter origins without endpoint paths. A same-origin reverse proxy must route `/api/v1/` (including `/api/v1/realtime`) to control and `/voice/` to the SFU. Follow the [voice guide](voice.md#network-configuration) for proxy headers, ICE and TURN.
+
+Plain HTTP and WS are limited to loopback. Configure public endpoints with trusted TLS certificates. The server's HTTP or media-node credential never belongs in the desktop. A remembered Windows session uses Credential Manager. On other platforms the application requires sign-in after exit.
+
+## Community and chat
+
+- Choose a community in the sidebar to switch its text and voice channels.
+- In **Community settings**, use **Overview** to create or join a community. Managers can also rename the selected community here. **Channels** lets managers edit channel access. **Members** contains the directory and invitation controls for managers. Owners can change member and administrator roles. The backend checks every mutation.
+- Open a text channel to see recent messages. Use **Load older messages** for previous pages. Messages by the same author within five minutes are grouped together. Times use the local UTC offset at application startup.
+- Press **Ctrl+F** or select the magnifier to filter loaded history by author or message text. Use `from:username` for an exact author match. Press **Escape** to close search and return to the composer at the latest message. While reading earlier messages, select **Jump to latest** to resume following the conversation. Use the people icon to toggle the member list. **In this channel** counts users with an active text subscription. Other members can be active elsewhere.
+- Right-click a message to copy its text or username or find messages from that author. Right-click a channel to open it, copy its name or edit it if your role permits. Right-click a member to copy their name or find their messages in the open channel. Press **Escape** or click outside a menu to dismiss it.
+- If a connection drops, the client labels the view as offline and shows previously cached messages. **Queue** saves a draft for delivery when the connection and channel access are restored. Pending sends have a stable idempotency key. Failed items can be retried or discarded. If a channel disappears, its failed drafts can be discarded in **Preferences**.
+- Open **Sessions** to see the current session and revoke other sessions. **Sign out** removes the local saved session and its cache and pending messages, then attempts server revocation. If the server was unreachable, use another signed-in session to revoke the old one.
+
+Text stays local until authentication and channel visibility are revalidated. A restored catalog can be stale while offline. The cache keeps at most 180 messages per channel and 3,000 per account. The application renders a bounded window of 160 message rows and limits the durable outbox to 100 messages. SQLite stores message and draft text in the OS-local application data directory. Use an OS account with appropriate file permissions and storage protection. Set `RELAY_DATA_DIR` to a separate absolute directory for testing. The directory also scopes the Windows credential target.
+
+## Calls and preferences
+
+- Click a voice channel to join. The call starts with the microphone closed. Use **Enable mic** to start capture for the current call. **Mic off** closes capture. **Mute** blocks transmission, and **Deafen** silences playback and blocks transmission. The red phone icon ends the call. Hover over an icon for its label.
+- The call controls stay available while you read or send text. Selecting a different voice channel switches the call. Click the room name in the call bar to return to the participants. A speaking indicator follows audible sources. Each remote participant has a separate volume slider. Right-click a participant in the room or either sidebar to adjust their volume or mute them locally. Right-click the audio controls for microphone, Push-to-Talk and device settings. The activity icon toggles connection diagnostics.
+- In **Preferences → Audio & shortcuts**, select a microphone and playback device, or choose **Off** for either direction. **Current system output** pins the initially selected device. **Follow system output** opts into following system changes. A missing pinned device is retried without opening another device. Noise suppression is on by default and acoustic echo cancellation is opt-in.
+- Windows Push-to-Talk registers the chosen shortcut globally. The default is F8. A conflicting shortcut produces an error and microphone transmission remains gated while Push-to-Talk is enabled. Reconnect resets the held-key state.
+- In **Preferences → Appearance & window**, enable **Close to the system tray** to keep connections open when closing the window. Use the Relay tray icon to restore it or its menu to quit. Windows notifications are opt-in, rate-limited, and report new activity in the open channel while Relay is hidden. They omit sender and message content.
+- Use the gear beside your profile to open **Preferences**. Under **Appearance & window**, preview the Dawn and Dusk palettes or enable **Reduce motion** to skip the logo, channel selection, menu and speaking transitions. The two palettes, an interface scale of 85% to 135%, keyboard traversal through text fields, and explicit status labels support different display and input preferences. At narrower widths the chat view keeps a presence count and hides the people column. The keyboard icon in the call bar toggles Push-to-Talk.
+
+## Visual identity
+
+The three tilted strokes of the Relay mark represent a voice signal. The sidebar, window icon and notification area share the mark. Dusk uses graphite (`#1B1B24`) and a darker navigation surface (`#14141D`). Dawn pairs warm white (`#FFFEFD`) with stone (`#F5F3F2`). Apricot (`#FFB878`) marks the primary action. Green indicates a live connection or speaking activity, while coral highlights errors and destructive actions. The client generates avatars locally from account IDs. No profile image service is involved.
+
+Iced draws the mark, landscape and avatars with Canvas. The landscape is cached at its current size. Short transitions request frames only while animating. The bundled icon font is a subset of Lucide Static 1.96.0. See the [icon license](../apps/desktop/assets/LICENSE-lucide.txt).
+
+The diagnostics show ICE RTT, route, RTP jitter and loss, current playout delay, local buffer underruns and overruns, and successful signaling resumptions and negotiations. ICE RTT is a transport round trip. Playout delay is the current buffer target.
+
+## Current platform coverage
+
+Windows provides the full tray, global shortcut, toast, and saved session integrations. Linux can build and run under X11 or XWayland with the required native libraries. The Iced release used here has limited native accessibility exposure. Full keyboard control traversal and screen-reader support require follow-up. Background notifications cover the subscribed text channel. The call view uses the SFU roster when available and falls back to known audio sources with older SFUs.

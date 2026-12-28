@@ -8,9 +8,27 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 directories.workspace = true
-iced.workspace = true
+futures-util.workspace = true
+iced = { workspace = true, features = ["canvas", "image-without-codecs"] }
+rand.workspace = true
+relay-client-sdk.workspace = true
+relay-media-server.workspace = true
+relay-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sqlx = { workspace = true, features = ["sqlite-bundled"] }
-tokio = { workspace = true, features = ["fs"] }
+time = { version = "0.3", features = ["local-offset"] }
+tokio = { workspace = true, features = ["fs", "macros", "sync", "time"] }
+uuid.workspace = true
+webbrowser = "1"
+
+[target.'cfg(windows)'.dependencies]
+global-hotkey = "0.11"
+keyring = { version = "3.6", features = ["windows-native"] }
+notify-rust = { version = "4.19", default-features = false }
+tray-icon = { version = "0.29", default-features = false }
+windows-capture = "2.0.1"
+nokhwa = { version = "0.10.11", features = ["input-msmf"] }
 
 [dev-dependencies]
 tempfile.workspace = true

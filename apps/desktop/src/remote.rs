@@ -1,0 +1,140 @@
+use futures_util::{StreamExt, TryStreamExt, stream};
+use relay_client_sdk::control::Method;
+use relay_client_sdk::control::{
+    Channel, Community, Control, Error, Invitation, Kind, Member, Role, Sessions,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::cache::Catalog;
+
+pub async fn catalog(api: Control, token: String) -> Result<Catalog, Error> {
+    let communities: Vec<Community> = api.pages("communities", &token).await?;
+    let community_ids: Vec<_> = communities.iter().map(|community| community.id).collect();
+    let channels = stream::iter(community_ids)
+        .map(|id| {
+            let api = api.clone();
+            let secret = token.clone();
+            async move {
+                let collection: Vec<Channel> = api
+                    .pages(&format!("communities/{id}/channels"), &secret)
+                    .await?;
+                Ok((id, collection))
+            }
+        })
+        .buffer_unordered(4)
+        .try_collect()
+        .await?;
+    Ok(Catalog {
+        communities,
+        channels,
+    })
+}
+
+#[derive(Clone)]
+pub enum ViewData {
+    Manage(Uuid, Vec<Member>, Vec<Invitation>),
+    Sessions(Sessions),
+    Updated,
+    Invitation(Invitation),
+}
+
+#[derive(Clone, Debug)]
+pub enum Change {
+    CreateCommunity(String),
+    Redeem(String),
+    RenameCommunity(Uuid, String),
+    SaveChannel(Uuid, Option<Uuid>, String, Kind, Role),
+    DeleteChannel(Uuid, Uuid),
+    Role(Uuid, Uuid, Role),
+    RemoveMember(Uuid, Uuid),
+    IssueInvitation(Uuid),
+    RevokeInvitation(Uuid, Uuid),
+    RevokeSession(Uuid),
+}
+
+pub async fn manage(
+    api: Control,
+    token: String,
+    id: Uuid,
+    manager: bool,
+) -> Result<ViewData, Error> {
+    let route = format!("communities/{id}");
+    let members = api.pages(&format!("{route}/members"), &token).await?;
+    let invitations = if manager {
+        api.pages(&format!("{route}/invitations"), &token).await?
+    } else {
+        Vec::new()
+    };
+    Ok(ViewData::Manage(id, members, invitations))
+}
+
+pub async fn sessions(api: Control, token: String) -> Result<ViewData, Error> {
+    Ok(ViewData::Sessions(
+        api.send(Method::GET, "sessions", Some(&token), None)
+            .await?,
+    ))
+}
+
+pub async fn change(api: Control, token: String, change: Change) -> Result<ViewData, Error> {
+    use Method as M;
+    let (method, path, body) = match change {
+        Change::CreateCommunity(name) => {
+            (M::POST, "communities".into(), Some(json!({"name": name})))
+        }
+        Change::Redeem(token) => (
+            M::POST,
+            "invitations/redeem".into(),
+            Some(json!({"token": token})),
+        ),
+        Change::RenameCommunity(id, name) => (
+            M::PUT,
+            format!("communities/{id}"),
+            Some(json!({"name": name})),
+        ),
+        Change::SaveChannel(community, Some(channel), name, _, role) => (
+            M::PUT,
+            format!("communities/{community}/channels/{channel}"),
+            Some(json!({"name": name, "minimum_role": role})),
+        ),
+        Change::SaveChannel(community, None, name, kind, role) => (
+            M::POST,
+            format!("communities/{community}/channels"),
+            Some(json!({"name": name, "kind": kind, "minimum_role": role})),
+        ),
+        Change::DeleteChannel(community, channel) => (
+            M::DELETE,
+            format!("communities/{community}/channels/{channel}"),
+            None,
+        ),
+        Change::Role(community, user, role) => (
+            M::PUT,
+            format!("communities/{community}/members/{user}"),
+            Some(json!({"role": role})),
+        ),
+        Change::RemoveMember(community, user) => (
+            M::DELETE,
+            format!("communities/{community}/members/{user}"),
+            None,
+        ),
+        Change::IssueInvitation(community) => {
+            let invitation = api
+                .send(
+                    M::POST,
+                    &format!("communities/{community}/invitations"),
+                    Some(&token),
+                    None,
+                )
+                .await?;
+            return Ok(ViewData::Invitation(invitation));
+        }
+        Change::RevokeInvitation(community, invitation) => (
+            M::DELETE,
+            format!("communities/{community}/invitations/{invitation}"),
+            None,
+        ),
+        Change::RevokeSession(session) => (M::DELETE, format!("sessions/{session}"), None),
+    };
+    api.send::<Value>(method, &path, Some(&token), body).await?;
+    Ok(ViewData::Updated)
+}
