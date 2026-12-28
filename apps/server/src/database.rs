@@ -11,6 +11,16 @@ pub async fn connect(url: &str) -> Result<PgPool> {
     let pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_secs(5))
         .max_connections(5)
+        // Session poolers can discard startup options. Initialize each connection before use.
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                // Keep SQLx's migration history in public even when the role has its own schema.
+                sqlx::raw_sql("SET search_path TO public; SET statement_timeout TO '5s'")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
         .connect_with(options)
         .await
         .context("could not connect to PostgreSQL")?;
@@ -30,10 +40,7 @@ fn connection_options(url: &str) -> Result<PgConnectOptions> {
     if host != "localhost" && !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
         options = options.ssl_mode(PgSslMode::VerifyFull);
     }
-    // Keep SQLx's migration history in public when the role's matching schema appears.
-    Ok(options
-        .options([("search_path", "public"), ("statement_timeout", "5000")])
-        .disable_statement_logging())
+    Ok(options.disable_statement_logging())
 }
 
 pub async fn maintenance(pool: PgPool) {
@@ -58,6 +65,24 @@ pub async fn maintenance(pool: PgPool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database via RELAY_DATABASE_URL"]
+    async fn every_pooled_connection_uses_relay_session_settings() {
+        let url = std::env::var("RELAY_DATABASE_URL").unwrap();
+        let pool = connect(&url).await.unwrap();
+        let mut first = pool.acquire().await.unwrap();
+        let mut second = pool.acquire().await.unwrap();
+        for connection in [&mut first, &mut second] {
+            let settings: (String, String) = sqlx::query_as(
+                "SELECT current_setting('search_path'), current_setting('statement_timeout')",
+            )
+            .fetch_one(&mut **connection)
+            .await
+            .unwrap();
+            assert_eq!(settings, ("public".into(), "5s".into()));
+        }
+    }
 
     #[test]
     fn non_loopback_database_connections_require_certificate_verification() {

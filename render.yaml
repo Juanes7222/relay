@@ -10,5 +10,7 @@ services:
     envVars:
       - key: RELAY_DATABASE_URL
         sync: false
+      - key: PGSSLROOTCERT
+        value: /etc/secrets/supabase-ca.crt
       - key: RELAY_LEGACY_REGISTRATION
         value: "true"

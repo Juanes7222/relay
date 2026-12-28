@@ -21,7 +21,7 @@ The Linux CI build uses a C toolchain, CMake, `libasound2-dev`, `libxkbcommon-de
 ## Run locally
 
 For deployment, monitoring, backups and upgrades, see the [self-hosting runbook](docs/operations.md).
-For a two-user login and text chat trial, see the [Render pilot runbook](docs/render.md).
+For a two-user login and text chat trial with a Render backend and Supabase PostgreSQL, see the [pilot runbook](docs/render.md).
 The [Phase 6 validation report](docs/phase-6.md) lists the tested paths and remaining release gates.
 
 ### Control server
