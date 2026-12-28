@@ -21,6 +21,7 @@ The Linux CI build uses a C toolchain, CMake, `libasound2-dev`, `libxkbcommon-de
 ## Run locally
 
 For deployment, monitoring, backups and upgrades, see the [self-hosting runbook](docs/operations.md).
+For a two-user login and text chat trial, see the [Render pilot runbook](docs/render.md).
 The [Phase 6 validation report](docs/phase-6.md) lists the tested paths and remaining release gates.
 
 ### Control server
@@ -51,7 +52,7 @@ curl.exe -i http://127.0.0.1:8080/health/live
 curl.exe -i http://127.0.0.1:8080/health/ready
 ```
 
-The server applies embedded migrations before serving requests. Readiness returns HTTP 503 if PostgreSQL becomes unavailable. Set `RELAY_SERVER_PORT` if port 8080 is in use, and `RUST_LOG` to change tracing filters. Connections to PostgreSQL outside loopback require full certificate verification. The HTTP service binds to loopback. See the [control backend guide](docs/backend.md) to issue an invitation, create an account and community, and configure HTTPS and media authorization.
+The server applies embedded migrations before serving requests. Readiness returns HTTP 503 if PostgreSQL becomes unavailable. The HTTP service defaults to `127.0.0.1:8080`. Set `RELAY_SERVER_PORT` to override `PORT` and the default port, and `RUST_LOG` to change tracing filters. Connections to PostgreSQL outside loopback require full certificate verification. See the [control backend guide](docs/backend.md) to issue an invitation, create an account and community, and configure HTTPS and media authorization.
 
 Use the [federated identity guide](docs/federated-identity.md) to configure Discord, Google, Steam or OpenID Connect per instance and migrate existing accounts to passwordless sign-in.
 

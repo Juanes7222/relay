@@ -6,7 +6,7 @@ The control server manages users, sessions, communities, memberships, invitation
 
 ## Run and register
 
-Start PostgreSQL and configure `RELAY_DATABASE_URL` as shown in the [root README](../README.md). Run the control server with `cargo run --locked -p relay-server`. The HTTP listener is restricted to loopback. For remote clients, terminate HTTPS at a reverse proxy and forward the public API to the loopback listener. Configure proxy timeouts, request rate limits, and connection limits. Keep authorization headers, request bodies, and credential responses out of proxy logs.
+Start PostgreSQL and configure `RELAY_DATABASE_URL` as shown in the [root README](../README.md). Run the control server with `cargo run --locked -p relay-server`. The public HTTP listener defaults to loopback. Set `RELAY_SERVER_BIND` to a specific IP address when a reverse proxy or platform ingress needs to reach it across a container boundary. The private media authorization listener always binds to loopback. Terminate HTTPS at the ingress for remote clients, configure proxy timeouts and limits, and keep authorization headers, request bodies, and credential responses out of proxy logs. The [Render pilot runbook](render.md) covers a container deployment for login and text chat.
 
 In another terminal set the same database environment, then issue a server invitation. The command returns JSON with the invitation ID and its plaintext token. Pass the token privately and use the ID to revoke it.
 

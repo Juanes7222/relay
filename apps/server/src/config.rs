@@ -1,4 +1,7 @@
-use std::{env, net::Ipv4Addr};
+use std::{
+    env,
+    net::{IpAddr, Ipv4Addr},
+};
 
 use anyhow::{Context, Result, bail};
 use tokio::net::TcpListener;
@@ -16,7 +19,16 @@ pub(crate) struct Listeners {
 
 impl Listeners {
     pub(crate) async fn from_env() -> Result<Self> {
-        let public = bind(port("RELAY_SERVER_PORT")?.unwrap_or(8080))
+        let public_address = optional("RELAY_SERVER_BIND")?
+            .map(|value| value.parse::<IpAddr>())
+            .transpose()
+            .context("RELAY_SERVER_BIND must be a valid IP address")?
+            .unwrap_or(Ipv4Addr::LOCALHOST.into());
+        let public_port = match port("RELAY_SERVER_PORT")? {
+            Some(port) => port,
+            None => port("PORT")?.unwrap_or(8080),
+        };
+        let public = TcpListener::bind((public_address, public_port))
             .await
             .context("control listener")?;
         let media_key = optional("RELAY_MEDIA_NODE_TOKEN")?;
@@ -26,7 +38,9 @@ impl Listeners {
                     "RELAY_MEDIA_NODE_TOKEN must be 32 random bytes encoded as unpadded base64url",
                 )?;
                 Some((
-                    bind(port).await.context("media authorization listener")?,
+                    TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+                        .await
+                        .context("media authorization listener")?,
                     key,
                 ))
             }
@@ -53,8 +67,4 @@ fn port(name: &str) -> Result<Option<u16>> {
                 .with_context(|| format!("{name} must be a valid TCP port"))
         })
         .transpose()
-}
-
-async fn bind(port: u16) -> std::io::Result<TcpListener> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await
 }

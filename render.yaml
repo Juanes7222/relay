@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: relay-pilot
+    runtime: docker
+    plan: starter
+    region: ohio
+    numInstances: 1
+    healthCheckPath: /health/ready
+    autoDeployTrigger: "off"
+    envVars:
+      - key: RELAY_DATABASE_URL
+        sync: false
+      - key: RELAY_LEGACY_REGISTRATION
+        value: "true"
