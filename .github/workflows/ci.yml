@@ -57,6 +57,17 @@ jobs:
           docker compose up -d --wait postgres
           cargo test --locked -p relay-server -- --ignored
 
+          backup_dir="$(mktemp -d)"
+          trap 'rm -f "$backup_dir/relay.pgcustom" "$backup_dir/source" "$backup_dir/restored"; rmdir "$backup_dir"' EXIT
+          container="$(docker compose ps -q postgres)"
+          pwsh -NoProfile -File ops/postgres-recovery.ps1 -Action Backup -Container "$container" -Database relay -Archive "$backup_dir/relay.pgcustom"
+          pwsh -NoProfile -File ops/postgres-recovery.ps1 -Action Restore -Container "$container" -Database relay_restored -Archive "$backup_dir/relay.pgcustom"
+          docker compose exec -T postgres psql -XAt -U relay -d relay < ops/verify-recovery.sql > "$backup_dir/source"
+          docker compose exec -T postgres psql -XAt -U relay -d relay_restored < ops/verify-recovery.sql > "$backup_dir/restored"
+          cmp "$backup_dir/source" "$backup_dir/restored"
+          RELAY_DATABASE_URL="postgres://relay@127.0.0.1:$RELAY_POSTGRES_PORT/relay_restored?sslmode=disable" \
+            cargo test --locked -p relay-server migrated_postgres_is_ready -- --ignored
+
       - name: Stop PostgreSQL
         if: always() && runner.os == 'Linux'
         run: docker compose down

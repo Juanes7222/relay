@@ -15,6 +15,18 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tower::ServiceExt;
 
 use super::*;
+
+#[test]
+fn configured_federation_requires_an_enabled_provider() {
+    let input = br#"[{"id":"steam","kind":"steam","enabled":false}]"#;
+    assert!(load("https://relay.example", input.as_slice()).is_err());
+}
+
+#[test]
+fn provider_file_must_fit_the_configuration_limit() {
+    let oversized = vec![b' '; MAX_CONFIG_BYTES + 1];
+    assert!(load("https://relay.example", oversized.as_slice()).is_err());
+}
 use crate::{api, credentials::new_token, database, invitations};
 
 const SITE: &str = "http://127.0.0.1:8080";

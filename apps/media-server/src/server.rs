@@ -60,7 +60,19 @@ const MAX_UPLINK_PACKETS_PER_SECOND: u32 = 100;
 const MEDIA_QUEUE: usize = 4;
 const MAX_PACKET_AGE: Duration = Duration::from_millis(60);
 
-type Room = HashMap<u64, Source>;
+struct Room {
+    members: HashMap<u64, Source>,
+    changes: watch::Sender<()>,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self {
+            members: HashMap::new(),
+            changes: watch::channel(()).0,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Source {
@@ -91,7 +103,7 @@ pub struct Sfu {
     network: MediaNetwork,
     permits: Arc<Semaphore>,
     rooms: Mutex<HashMap<String, Room>>,
-    membership: watch::Sender<()>,
+    stopping: watch::Sender<bool>,
     next_id: AtomicU64,
     received: AtomicU64,
     forwarded: AtomicU64,
@@ -131,7 +143,7 @@ impl Sfu {
             network,
             permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             rooms: Mutex::new(HashMap::new()),
-            membership: watch::channel(()).0,
+            stopping: watch::channel(false).0,
             next_id: AtomicU64::new(1),
             received: AtomicU64::new(0),
             forwarded: AtomicU64::new(0),
@@ -142,15 +154,30 @@ impl Sfu {
 
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new()
+            .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
+            .route("/health/ready", get(ready))
             .route("/voice/{room}", get(upgrade))
             .with_state(self.clone())
+    }
+
+    pub fn shutdown(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    pub async fn stopping(&self) {
+        let mut signal = self.stopping.subscribe();
+        let _ = signal.wait_for(|stopping| *stopping).await;
+    }
+
+    pub async fn drain(&self) {
+        drop(self.permits.acquire_many(MAX_CONNECTIONS as u32).await);
     }
 
     pub fn stats(&self) -> SfuStats {
         let rooms = self.rooms();
         SfuStats {
             rooms: rooms.len(),
-            participants: rooms.values().map(HashMap::len).sum(),
+            participants: rooms.values().map(|room| room.members.len()).sum(),
             received_packets: self.received.load(Relaxed),
             forwarded_packets: self.forwarded.load(Relaxed),
             egress_drops: self.dropped.load(Relaxed),
@@ -166,11 +193,19 @@ impl Sfu {
 
     fn join(self: &Arc<Self>, room: String, user: Option<Uuid>) -> Result<Participant, StatusCode> {
         let mut rooms = self.rooms();
-        let members = rooms.entry(room.clone()).or_default();
-        if members.len() >= MAX_PARTICIPANTS {
+        if *self.stopping.borrow() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        if user.is_some_and(|user| members.values().any(|source| source.user == Some(user))) {
+        let state = rooms.entry(room.clone()).or_default();
+        if state.members.len() >= MAX_PARTICIPANTS {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if user.is_some_and(|user| {
+            state
+                .members
+                .values()
+                .any(|source| source.user == Some(user))
+        }) {
             return Err(StatusCode::CONFLICT);
         }
         let id = self.next_id.fetch_add(1, Relaxed);
@@ -179,7 +214,7 @@ impl Sfu {
             let (sender, receiver) = mpsc::channel(1);
             (Uuid::new_v4(), sender, receiver)
         });
-        members.insert(
+        state.members.insert(
             id,
             Source {
                 user,
@@ -190,14 +225,23 @@ impl Sfu {
                 video: video::MemberVideo::default(),
             },
         );
-        self.membership.send_replace(());
+        state.changes.send_replace(());
         Ok(Participant {
             sfu: self.clone(),
             room,
             id,
             source,
             resume: resume.map(|(key, _, receiver)| (key, receiver)),
+            changes: state.changes.subscribe(),
         })
+    }
+}
+
+async fn ready(State(sfu): State<Arc<Sfu>>) -> StatusCode {
+    if *sfu.stopping.borrow() {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::NO_CONTENT
     }
 }
 
@@ -207,20 +251,21 @@ struct Participant {
     id: u64,
     source: broadcast::Sender<ForwardedPacket>,
     resume: Option<(Uuid, mpsc::Receiver<WebSocket>)>,
+    changes: watch::Receiver<()>,
 }
 
 impl Drop for Participant {
     fn drop(&mut self) {
         let mut rooms = self.sfu.rooms();
-        if let Some(members) = rooms.get_mut(&self.room) {
-            if let Some(source) = members.remove(&self.id) {
+        if let Some(room) = rooms.get_mut(&self.room) {
+            if let Some(source) = room.members.remove(&self.id) {
                 source.video.stop();
             }
-            if members.is_empty() {
+            room.changes.send_replace(());
+            if room.members.is_empty() {
                 rooms.remove(&self.room);
             }
         }
-        self.sfu.membership.send_replace(());
     }
 }
 
@@ -230,6 +275,9 @@ async fn upgrade(
     headers: HeaderMap,
     socket: WebSocketUpgrade,
 ) -> Response {
+    if *sfu.stopping.borrow() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if room.is_empty()
         || room.len() > 64
         || !room
@@ -324,8 +372,8 @@ fn resume_upgrade(sfu: &Sfu, room: &str, key: &HeaderValue, socket: WebSocketUpg
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let sender = sfu.rooms().get(&room.to_string()).and_then(|members| {
-        members
+    let sender = sfu.rooms().get(&room.to_string()).and_then(|room| {
+        room.members
             .values()
             .filter_map(|source| source.resume.as_ref())
             .find(|(expected, _)| bool::from(expected.as_bytes().ct_eq(key.as_bytes())))
@@ -358,7 +406,10 @@ async fn serve_client(
     roster: bool,
     video: bool,
 ) -> Result<()> {
-    let hello = tokio::time::timeout(NEGOTIATION_TIMEOUT, read_signal(socket)).await??;
+    let hello = tokio::select! {
+        () = member.sfu.stopping() => return Ok(()),
+        hello = tokio::time::timeout(NEGOTIATION_TIMEOUT, read_signal(socket)) => hello??,
+    };
     ensure!(
         matches!(hello.payload, Some(Payload::ClientHello(hello)) if hello.supported_protocol_majors.contains(&PROTOCOL_MAJOR)),
         "expected a voice protocol hello"
@@ -376,6 +427,7 @@ async fn serve_client(
     let (peer, mut events) = create_peer(&member.sfu.network, video).await?;
     let resume = member.resume.take().map(|(_, receiver)| receiver);
     let result = tokio::select! {
+        () = member.sfu.stopping() => Ok(()),
         result = run_session(socket, &member, peer.as_ref(), &mut events, resume, (roster, video)) => result,
         () = lease_expired(&member.sfu.authorization, lease) => {
             tracing::info!("voice authorization ended");
@@ -442,7 +494,7 @@ async fn sync_subscriptions(
         .sfu
         .rooms()
         .get(&member.room)
-        .cloned()
+        .map(|room| room.members.clone())
         .unwrap_or_default();
     let removed: Vec<_> = subscriptions
         .keys()
@@ -534,7 +586,7 @@ async fn run_session(
     let mut video_subscriptions = HashMap::new();
     let mut audio_subscriptions = HashMap::new();
     let video_count = Arc::new(AtomicU64::new(1));
-    let mut membership = member.sfu.membership.subscribe();
+    let mut membership = member.changes.clone();
     let mut incoming = JoinSet::new();
     let mut publishing = false;
     let mut sharing_audio = false;
@@ -634,7 +686,7 @@ async fn run_session(
                 .rooms()
                 .get(&member.room)
                 .into_iter()
-                .flat_map(|room| room.values())
+                .flat_map(|room| room.members.values())
                 .filter_map(|source| source.user)
                 .map(|id| id.to_string())
                 .collect::<Vec<_>>();
@@ -868,5 +920,28 @@ async fn forward(
             }
             Err(broadcast::error::RecvError::Closed) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    #[test]
+    fn room_changes_wake_only_members_of_that_room() {
+        let sfu = Sfu::new("relay-test-only-room-access-key", MediaNetwork::default()).unwrap();
+        let left = sfu.join("left".into(), None).unwrap();
+        let right = sfu.join("right".into(), None).unwrap();
+        let mut left_changes = left.changes.clone();
+        let right_changes = right.changes.clone();
+
+        let joined = sfu.join("left".into(), None).unwrap();
+        assert!(left_changes.has_changed().unwrap());
+        assert!(!right_changes.has_changed().unwrap());
+        left_changes.borrow_and_update();
+
+        drop(joined);
+        assert!(left_changes.has_changed().unwrap());
+        assert!(!right_changes.has_changed().unwrap());
     }
 }

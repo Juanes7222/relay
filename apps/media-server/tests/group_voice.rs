@@ -202,3 +202,31 @@ async fn three_way_voice_churn_isolation_and_rejoin() {
     eprintln!("SFU {stats:?}");
     server.abort();
 }
+
+#[tokio::test]
+async fn sfu_shutdown_releases_connected_peers_and_stops_admission() {
+    let sfu = Sfu::new(TOKEN, MediaNetwork::default()).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let base = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, sfu.router()).into_future());
+    let (session, _packets) = connect(&base, "shutdown").await;
+    assert_eq!(sfu.stats().participants, 1);
+
+    sfu.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), sfu.drain())
+        .await
+        .expect("SFU should release admission permits after peers close");
+    assert_eq!(sfu.stats().participants, 0);
+    assert_eq!(sfu.stats().rooms, 0);
+    assert!(
+        VoiceSession::connect(
+            &format!("{base}/voice/shutdown"),
+            TOKEN,
+            &MediaNetwork::default()
+        )
+        .await
+        .is_err()
+    );
+    session.close().await;
+    server.abort();
+}

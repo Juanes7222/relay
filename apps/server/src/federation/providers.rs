@@ -1,4 +1,6 @@
-use std::{collections::BTreeMap, env, future::Future, net::IpAddr, pin::Pin, time::Duration};
+use std::{
+    collections::BTreeMap, env, future::Future, io::Read, net::IpAddr, pin::Pin, time::Duration,
+};
 
 use oauth2::{
     AccessToken, AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
@@ -20,6 +22,7 @@ const DISCORD: &str = "https://discord.com";
 const GOOGLE: &str = "https://accounts.google.com";
 const STEAM: &str = "https://steamcommunity.com/openid";
 const MAX_RESPONSE: usize = 256 * 1024;
+const MAX_CONFIG_BYTES: usize = 32 * 1024;
 
 type OAuthClient =
     BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
@@ -83,23 +86,34 @@ const fn enabled() -> bool {
     true
 }
 
-pub(crate) fn from_env() -> Option<Federation> {
-    let path = env::var_os("RELAY_FEDERATION_CONFIG")?;
-    let Some((origin, entries)) = std::fs::read(path)
-        .ok()
-        .filter(|bytes| bytes.len() <= 32 * 1024)
-        .and_then(|bytes| serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).ok())
-        .zip(
-            env::var("RELAY_PUBLIC_ORIGIN")
-                .ok()
-                .and_then(|value| public_origin(&value)),
-        )
-        .map(|(entries, origin)| (origin, entries))
-        .filter(|(_, entries)| entries.len() <= 16)
-    else {
-        tracing::warn!("federation disabled: invalid provider configuration or public origin");
-        return None;
+pub(crate) fn from_env() -> anyhow::Result<Option<Federation>> {
+    let Some(path) = env::var_os("RELAY_FEDERATION_CONFIG") else {
+        return Ok(None);
     };
+    let origin = env::var("RELAY_PUBLIC_ORIGIN").unwrap_or_default();
+    let file = std::fs::File::open(path)
+        .map_err(|_| anyhow::anyhow!("could not open RELAY_FEDERATION_CONFIG"))?;
+    load(&origin, file).map(Some)
+}
+
+fn load(origin: &str, input: impl Read) -> anyhow::Result<Federation> {
+    let origin = public_origin(origin)
+        .ok_or_else(|| anyhow::anyhow!("federation requires a valid RELAY_PUBLIC_ORIGIN"))?;
+    let mut bytes = Vec::new();
+    input
+        .take(MAX_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("could not read RELAY_FEDERATION_CONFIG"))?;
+    anyhow::ensure!(
+        bytes.len() <= MAX_CONFIG_BYTES,
+        "federation configuration exceeds 32 KiB"
+    );
+    let entries: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("federation configuration must be a JSON array"))?;
+    anyhow::ensure!(
+        entries.len() <= 16,
+        "federation configuration exceeds 16 entries"
+    );
     let mut providers = BTreeMap::new();
     for (index, entry) in entries.into_iter().enumerate() {
         match serde_json::from_value::<Entry>(entry) {
@@ -121,13 +135,12 @@ pub(crate) fn from_env() -> Option<Federation> {
             Err(_) => tracing::warn!(index, "ignoring malformed federation provider"),
         }
     }
-    if providers.is_empty() {
-        return None;
-    }
-    Federation::new(origin, providers).or_else(|| {
-        tracing::warn!("federation disabled: could not initialize provider HTTPS client");
-        None
-    })
+    anyhow::ensure!(
+        !providers.is_empty(),
+        "federation requires at least one valid enabled provider"
+    );
+    Federation::new(origin, providers)
+        .ok_or_else(|| anyhow::anyhow!("could not initialize provider HTTPS client"))
 }
 
 impl Entry {

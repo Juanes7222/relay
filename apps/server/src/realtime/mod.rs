@@ -178,6 +178,10 @@ async fn run(
                         let reply = client.command(request.payload).await;
                         match reply {
                             Ok(payload) => send(socket, &request.message_id, None, payload).await?,
+                            Err(ApiError::Busy | ApiError::Internal) => {
+                                send_error(socket, "", "unavailable", true, None).await?;
+                                break;
+                            }
                             Err(error) => send_error(socket, &request.message_id, error_code(&error), false, None).await?,
                         }
                     }

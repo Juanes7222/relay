@@ -72,12 +72,12 @@ pub(super) fn apply_intent(member: &Participant, intent: VideoIntent) {
         .into_iter()
         .take(MAX_VIDEO_SUBSCRIPTIONS)
         .filter(|id| {
-            room.iter().any(|(&owner, source)| {
+            room.members.iter().any(|(&owner, source)| {
                 owner != member.id && source.video.sources.iter().flatten().any(|s| s.id == *id)
             })
         })
         .collect();
-    let Some(source) = room.get_mut(&member.id) else {
+    let Some(source) = room.members.get_mut(&member.id) else {
         return;
     };
     let mut changed = source.video.viewing != viewing;
@@ -112,7 +112,7 @@ pub(super) fn apply_intent(member: &Participant, intent: VideoIntent) {
         }
     }
     if changed {
-        member.sfu.membership.send_replace(());
+        room.changes.send_replace(());
     }
 }
 
@@ -122,7 +122,7 @@ pub(super) fn catalog(member: &Participant) -> VideoCatalog {
         return VideoCatalog::default();
     };
     let mut publications = Vec::new();
-    for (&owner, source) in room {
+    for (&owner, source) in &room.members {
         for (kind, publication) in [VideoSourceKind::Camera, VideoSourceKind::Screen]
             .into_iter()
             .zip(&source.video.sources)
@@ -139,7 +139,8 @@ pub(super) fn catalog(member: &Participant) -> VideoCatalog {
                 kind: kind.into(),
                 local,
                 viewers: if local {
-                    room.values()
+                    room.members
+                        .values()
                         .filter(|source| source.video.viewing.contains(&publication.id))
                         .count() as u32
                 } else {
@@ -165,11 +166,13 @@ pub(super) async fn sync(
         let rooms = member.sfu.rooms();
         let room = rooms.get(&member.room).context("video room ended")?;
         let viewing = &room
+            .members
             .get(&member.id)
             .context("video participant ended")?
             .video
             .viewing;
         let available = room
+            .members
             .values()
             .flat_map(|source| source.video.sources.iter().flatten())
             .map(|source| (source.id, source.clone()))
@@ -356,7 +359,7 @@ pub(super) async fn publish(
                 let publication = sfu
                     .rooms()
                     .get(&room)
-                    .and_then(|room| room.get(&member))
+                    .and_then(|room| room.members.get(&member))
                     .and_then(|owner| owner.video.sources[kind.index()].clone());
                 let Some(source) = publication else { continue };
                 let output = if shared_audio {

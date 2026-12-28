@@ -67,7 +67,11 @@ pub(super) fn controls<'a>(app: &'a App, call: &'a ActiveCall) -> View<'a> {
         })),
         tool(
             if call.muted { MIC_OFF } else { MIC },
-            if call.muted { "Unmute" } else { "Mute" },
+            if call.muted {
+                "Unmute (Ctrl+Shift+M)"
+            } else {
+                "Mute (Ctrl+Shift+M)"
+            },
             Message::Mute,
             if call.muted {
                 Tone::Danger
@@ -81,7 +85,11 @@ pub(super) fn controls<'a>(app: &'a App, call: &'a ActiveCall) -> View<'a> {
             } else {
                 HEADPHONES
             },
-            if call.deafened { "Undeafen" } else { "Deafen" },
+            if call.deafened {
+                "Undeafen (Ctrl+Shift+D)"
+            } else {
+                "Deafen (Ctrl+Shift+D)"
+            },
             Message::Deafen,
             if call.deafened {
                 Tone::Danger

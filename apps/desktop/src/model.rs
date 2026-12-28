@@ -1569,6 +1569,10 @@ impl App {
                 }
             }
             Some(Payload::RealtimeError(error)) => {
+                if error.fatal {
+                    // The SDK retains pending commands across transport recovery.
+                    return Task::none();
+                }
                 if let Some(key) = self.chat.requests.remove(&event.message_id) {
                     self.chat.queued.remove(&key);
                     if let Some(pending) = self

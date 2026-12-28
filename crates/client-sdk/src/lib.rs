@@ -437,7 +437,47 @@ async fn send(socket: &mut Socket, request: &Envelope) -> Result<(), Motion> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use relay_protocol::v1::{TextCreated, TextMessage};
+    use relay_protocol::v1::{RealtimeError, TextCreated, TextMessage};
+
+    #[tokio::test]
+    async fn temporary_server_failure_keeps_an_unacknowledged_message_for_replay() {
+        let (_, outgoing) = mpsc::channel(1);
+        let (incoming, mut events) = mpsc::channel(1);
+        let (state, _) = watch::channel(Status::Ready);
+        let request = envelope(
+            Uuid::new_v4(),
+            Payload::CreateText(CreateText {
+                channel_id: Uuid::new_v4().to_string(),
+                client_message_id: Uuid::new_v4().to_string(),
+                text: "One draft".into(),
+            }),
+        );
+        let mut worker = Worker {
+            endpoint: String::new(),
+            authorization: http::HeaderValue::from_static("Bearer test"),
+            outgoing,
+            incoming,
+            state,
+            pending: VecDeque::from([request.clone()]),
+            subscriptions: HashMap::new(),
+        };
+        let error = Envelope {
+            message_id: request.message_id.clone(),
+            protocol_major: PROTOCOL_MAJOR,
+            cursor: None,
+            payload: Some(Payload::RealtimeError(RealtimeError {
+                code: "unavailable".into(),
+                fatal: true,
+                channel_id: None,
+            })),
+        };
+        assert!(matches!(
+            worker.event(error.clone(), &mut HashMap::new()).await,
+            Err(Motion::Retry)
+        ));
+        assert_eq!(events.try_recv(), Ok(error));
+        assert_eq!(worker.pending.pop_front(), Some(request));
+    }
 
     #[tokio::test]
     async fn duplicate_delivery_and_gaps_preserve_the_last_applied_cursor() {
