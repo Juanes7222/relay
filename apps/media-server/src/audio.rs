@@ -23,8 +23,16 @@ pub struct VoiceEncoder {
 
 impl VoiceEncoder {
     pub fn new() -> opus::Result<Self> {
-        let mut encoder = Encoder::new(RATE, Channels::Mono, Application::Voip)?;
-        encoder.set_bitrate(Bitrate::Bits(40_000))?;
+        Self::configured(Application::Voip, 40_000)
+    }
+
+    pub fn shared_audio() -> opus::Result<Self> {
+        Self::configured(Application::Audio, 64_000)
+    }
+
+    fn configured(application: Application, bitrate: i32) -> opus::Result<Self> {
+        let mut encoder = Encoder::new(RATE, Channels::Mono, application)?;
+        encoder.set_bitrate(Bitrate::Bits(bitrate))?;
         encoder.set_vbr(true)?;
         encoder.set_inband_fec(true)?;
         encoder.set_packet_loss_perc(10)?;
@@ -84,7 +92,23 @@ impl Mixer {
     }
 
     pub fn active_sources(&self) -> impl Iterator<Item = &str> {
-        self.tracks.keys().map(|id| participant_identity(id))
+        self.tracks
+            .keys()
+            .filter(|id| !is_shared_audio(id))
+            .map(|id| participant_identity(id))
+    }
+
+    /// Sources with recently decoded non-silent audio, before local gain is applied.
+    pub fn audible_sources(&self, now: Instant) -> impl Iterator<Item = &str> {
+        self.tracks.iter().filter_map(move |(id, track)| {
+            if is_shared_audio(id) {
+                return None;
+            }
+            track
+                .audible_at
+                .filter(|at| now.saturating_duration_since(*at) <= Duration::from_millis(200))
+                .map(|_| participant_identity(id))
+        })
     }
 
     pub fn set_gain(&mut self, participant: &str, gain: f32) {
@@ -125,10 +149,17 @@ impl Mixer {
             let mut pcm = [0.0; FRAME_SAMPLES];
             let identity = participant_identity(id);
             let gain = self.gains.get(identity).copied().unwrap_or(1.0);
-            if track.render(now, &mut pcm, &mut self.stats) && gain > 0.0 {
-                active += 1;
-                for (sum, sample) in mix.iter_mut().zip(pcm) {
-                    *sum += sample * gain;
+            if track.render(now, &mut pcm, &mut self.stats) {
+                if pcm.iter().map(|sample| sample * sample).sum::<f32>()
+                    > FRAME_SAMPLES as f32 * 0.0001
+                {
+                    track.audible_at = Some(now);
+                }
+                if gain > 0.0 {
+                    active += 1;
+                    for (sum, sample) in mix.iter_mut().zip(pcm) {
+                        *sum += sample * gain;
+                    }
                 }
             }
         }
@@ -144,6 +175,10 @@ fn participant_identity(stream: &str) -> &str {
     stream.split_once('/').map_or(stream, |(user, _)| user)
 }
 
+fn is_shared_audio(stream: &str) -> bool {
+    stream.starts_with(crate::video::SHARE_AUDIO_PREFIX)
+}
+
 struct Playout {
     decoder: Decoder,
     pending: HashMap<u16, Bytes>,
@@ -157,6 +192,7 @@ struct Playout {
     active_target: usize,
     ticks_since_trim: usize,
     missing_run: usize,
+    audible_at: Option<Instant>,
 }
 
 impl Playout {
@@ -174,6 +210,7 @@ impl Playout {
             active_target: MIN_FRAMES,
             ticks_since_trim: 0,
             missing_run: 0,
+            audible_at: None,
         })
     }
 

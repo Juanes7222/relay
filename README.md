@@ -1,6 +1,6 @@
 # Relay
 
-Relay is a self-hosted desktop communication project. The workspace includes an invitation-based control server with real-time text, a desktop window backed by local SQLite preferences, shared Protobuf contracts, and a headless group voice engine. The [product specification](Proyecto_Relay.md) defines the full application. The [foundation ADR](docs/adr/0001-development-foundation.md) records the initial boundaries.
+Relay is a self-hosted desktop communication project. It includes a native Iced client for communities, real-time text, group voice, camera video, and screen sharing, with an invitation-based control server and a WebRTC SFU. The [product specification](Proyecto_Relay.md) defines the full application. The [foundation ADR](docs/adr/0001-development-foundation.md) records the initial boundaries.
 
 ## Prerequisites
 
@@ -50,6 +50,8 @@ curl.exe -i http://127.0.0.1:8080/health/ready
 
 The server applies embedded migrations before serving requests. Readiness returns HTTP 503 if PostgreSQL becomes unavailable. Set `RELAY_SERVER_PORT` if port 8080 is in use, and `RUST_LOG` to change tracing filters. Connections to PostgreSQL outside loopback require full certificate verification. The HTTP service binds to loopback. See the [control backend guide](docs/backend.md) to issue an invitation, create an account and community, and configure HTTPS and media authorization.
 
+Use the [federated identity guide](docs/federated-identity.md) to configure Discord, Google, Steam or OpenID Connect per instance and migrate existing accounts to passwordless sign-in.
+
 Stop the server with Ctrl+C and the database with `docker compose down`. The named PostgreSQL volume persists across restarts. PostgreSQL reads its password file when it initializes the volume. If the password file is lost, restore the matching password or recreate the disposable database after backing up any data you need. Clear `PGPASSWORD` from the shell with `Remove-Item Env:PGPASSWORD` when finished.
 
 ### Desktop
@@ -58,11 +60,15 @@ Stop the server with Ctrl+C and the database with `docker compose down`. The nam
 cargo run --locked -p relay-desktop
 ```
 
-The desktop window saves its appearance preference to `relay.sqlite3` in the OS-local application data directory. Set `RELAY_DATA_DIR` to use an isolated directory, such as `.relay-data`.
+Start the control server first and enable the SFU if you plan to use voice. See the [desktop guide](docs/desktop.md) for sign-in, private communities, offline text, group calls, Windows integrations, and local data.
 
 ### Group voice
 
 The SFU and headless voice client run independently of the desktop. Account-based rooms use the control server for admission. See the [voice guide](docs/voice.md) for authenticated setup, devices, ICE and TURN, and the standalone synthetic tests.
+
+### Video and screen sharing
+
+Join an authorized voice room and open **Capture sources**. The desktop offers local camera, display, and window previews on Windows, with optional system or application sound for screen shares. See the [video guide](docs/video.md) for setup, hardware compatibility, and verification.
 
 ### Text chat
 

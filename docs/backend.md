@@ -1,5 +1,7 @@
 # Control backend
 
+For passwordless onboarding, provider callbacks, and connecting external identities to existing users, see the [federated identity guide](federated-identity.md). Federated sign-in issues the same Relay session credentials used by the API examples below.
+
 The control server manages users, sessions, communities, memberships, invitations, and text and voice channel metadata. PostgreSQL preserves this state across control server restarts. The [identity and access ADR](adr/0003-control-identity-and-access.md) explains the decisions behind the implementation.
 
 ## Run and register

@@ -14,6 +14,8 @@ rand = { workspace = true, features = ["sys_rng"] }
 prost.workspace = true
 relay-protocol.workspace = true
 ring.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 sha2.workspace = true
 sqlx = { workspace = true, features = ["postgres", "tls-rustls-ring-webpki", "uuid"] }
@@ -21,8 +23,13 @@ subtle.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 serde_json.workspace = true
+serde_urlencoded = "0.7"
+url = { version = "2.5", features = ["serde"] }
+time = { version = "0.3", features = ["parsing"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+oauth2 = { version = "5", default-features = false }
 
 [dev-dependencies]
 futures-util.workspace = true

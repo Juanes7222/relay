@@ -1,0 +1,389 @@
+//! Bounded H.264 encoding and decoding outside the transport executor.
+
+use std::time::Duration;
+
+use anyhow::{Result, ensure};
+use bytes::Bytes;
+use openh264::{
+    OpenH264API,
+    decoder::Decoder,
+    encoder::{
+        BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Level, Profile,
+        RateControlMode, UsageType,
+    },
+    formats::{RgbaSliceU8, YUVBuffer, YUVSource},
+};
+
+use super::{SourceKind, VOICE_RESERVE_BPS};
+
+#[cfg(all(windows, feature = "hardware-video"))]
+mod hardware;
+
+fn check_stream_format(annex_b: &[u8]) -> Result<()> {
+    use h264_reader::nal::{Nal, RefNal, sps::SeqParameterSet};
+
+    for nal in openh264::nal_units(annex_b) {
+        let first = nal.iter().position(|byte| *byte != 0).unwrap_or(nal.len());
+        let Some(payload) = nal.get(first + 1..) else {
+            continue;
+        };
+        if payload.first().is_some_and(|header| header & 31 == 7) {
+            let sps = SeqParameterSet::from_bits(RefNal::new(payload, &[], true).rbsp_bits())
+                .map_err(|_| anyhow::anyhow!("invalid H.264 sequence parameters"))?;
+            // Cap coded dimensions as well as the visible crop before a decoder allocates.
+            let (width, height) = sps
+                .pixel_dimensions()
+                .map_err(|_| anyhow::anyhow!("invalid H.264 dimensions"))?;
+            ensure!(
+                (2..=1920).contains(&width)
+                    && (2..=1080).contains(&height)
+                    && sps.pic_width_in_mbs_minus1 < 120
+                    && sps.pic_height_in_map_units_minus1 < 68,
+                "H.264 resolution exceeds the receive budget"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProfilePreset {
+    Documents,
+    Games,
+    #[default]
+    Video,
+    Economy,
+}
+
+impl ProfilePreset {
+    pub const ALL: [Self; 4] = [Self::Documents, Self::Games, Self::Video, Self::Economy];
+
+    pub fn quality(self) -> Quality {
+        match self {
+            Self::Documents => Quality {
+                width: 1920,
+                height: 1080,
+                fps: 15,
+                bps: 2_000_000,
+            },
+            Self::Games => Quality {
+                width: 1280,
+                height: 720,
+                fps: 30,
+                bps: 3_500_000,
+            },
+            Self::Video => Quality {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                bps: 4_500_000,
+            },
+            Self::Economy => Quality {
+                width: 1280,
+                height: 720,
+                fps: 15,
+                bps: 1_000_000,
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for ProfilePreset {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str(match self {
+            Self::Documents => "Documents",
+            Self::Games => "Games",
+            Self::Video => "Video playback",
+            Self::Economy => "Economy",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quality {
+    pub width: usize,
+    pub height: usize,
+    pub fps: u32,
+    pub bps: u32,
+}
+
+impl Quality {
+    pub fn interval(self) -> Duration {
+        Duration::from_secs_f64(1.0 / f64::from(self.fps))
+    }
+
+    pub fn fit(self, width: usize, height: usize) -> (usize, usize) {
+        if width <= self.width && height <= self.height {
+            return (width & !1, height & !1);
+        }
+        if width * self.height > height * self.width {
+            (self.width & !1, (height * self.width / width) & !1)
+        } else {
+            ((width * self.height / height) & !1, self.height & !1)
+        }
+    }
+}
+
+/// Quantize the GCC allocation so that minor estimate changes do not restart encoders.
+pub fn allocation(
+    preset: ProfilePreset,
+    uplink: Option<u64>,
+    publishers: u64,
+    pressured: bool,
+) -> Option<Quality> {
+    let mut quality = preset.quality();
+    let budget = uplink.map_or(800_000, |rate| {
+        rate.saturating_sub(VOICE_RESERVE_BPS) / publishers.max(1)
+    });
+    if budget < 240_000 {
+        return None;
+    }
+    if budget < 650_000 || pressured {
+        quality.width = 640;
+        quality.height = 360;
+        quality.fps = 10;
+    } else if budget < 1_800_000 {
+        quality.width = quality.width.min(1280);
+        quality.height = quality.height.min(720);
+        quality.fps = quality.fps.min(20);
+    }
+    quality.bps = quality
+        .bps
+        .min((budget.min(10_000_000) as u32 / 100_000) * 100_000);
+    Some(quality)
+}
+
+pub struct SoftwareEncoder {
+    encoder: Encoder,
+    yuv: Option<YUVBuffer>,
+}
+
+impl SoftwareEncoder {
+    pub fn new(quality: Quality, kind: SourceKind) -> Result<Self> {
+        let config = EncoderConfig::new()
+            .bitrate(BitRate::from_bps(quality.bps))
+            .max_frame_rate(FrameRate::from_hz(quality.fps as f32))
+            .intra_frame_period(IntraFramePeriod::from_num_frames(quality.fps))
+            .num_threads(1)
+            .complexity(Complexity::Low)
+            .adaptive_quantization(kind != SourceKind::Screen)
+            .background_detection(kind != SourceKind::Screen)
+            .profile(Profile::Baseline)
+            .level(Level::Level_4_0)
+            .rate_control_mode(RateControlMode::Bitrate)
+            .usage_type(match kind {
+                SourceKind::Screen => UsageType::ScreenContentRealTime,
+                SourceKind::Camera => UsageType::CameraVideoRealTime,
+            });
+        Ok(Self {
+            encoder: Encoder::with_api_config(OpenH264API::from_source(), config)?,
+            yuv: None,
+        })
+    }
+
+    pub fn encode_rgba(
+        &mut self,
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        force_keyframe: bool,
+    ) -> Result<Bytes> {
+        ensure!(
+            (2..=1920).contains(&width)
+                && (2..=1080).contains(&height)
+                && width.is_multiple_of(2)
+                && height.is_multiple_of(2)
+                && rgba.len() == width * height * 4,
+            "unsupported video frame geometry"
+        );
+        if self
+            .yuv
+            .as_ref()
+            .is_none_or(|yuv| yuv.dimensions() != (width, height))
+        {
+            self.yuv = Some(YUVBuffer::new(width, height));
+        }
+        let yuv = self
+            .yuv
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing video buffer"))?;
+        yuv.read_rgba8(RgbaSliceU8::new(rgba, (width, height)));
+        if force_keyframe {
+            self.encoder.force_intra_frame();
+        }
+        Ok(Bytes::from(self.encoder.encode(yuv)?.to_vec()))
+    }
+}
+
+pub struct RgbaFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+pub struct SoftwareDecoder(Decoder);
+
+impl SoftwareDecoder {
+    pub fn new() -> Result<Self> {
+        Ok(Self(Decoder::new()?))
+    }
+
+    pub fn decode(&mut self, annex_b: &[u8]) -> Result<Option<RgbaFrame>> {
+        check_stream_format(annex_b)?;
+        self.decode_checked(annex_b, true)
+    }
+
+    fn decode_checked(&mut self, annex_b: &[u8], present: bool) -> Result<Option<RgbaFrame>> {
+        let Some(frame) = self.0.decode(annex_b)? else {
+            return Ok(None);
+        };
+        if !present {
+            return Ok(None);
+        }
+        let (width, height) = frame.dimensions();
+        ensure!(
+            (2..=1920).contains(&width) && (2..=1080).contains(&height),
+            "unsupported decoded resolution"
+        );
+        let mut pixels = vec![0; width * height * 4];
+        frame.write_rgba8(&mut pixels);
+        Ok(Some(RgbaFrame {
+            width: width as u32,
+            height: height as u32,
+            pixels,
+        }))
+    }
+}
+
+pub struct PreferredEncoder {
+    quality: Quality,
+    kind: SourceKind,
+    software: Option<SoftwareEncoder>,
+    #[cfg(all(windows, feature = "hardware-video"))]
+    hardware: Option<hardware::HardwareEncoder>,
+}
+
+impl PreferredEncoder {
+    pub fn new(quality: Quality, kind: SourceKind) -> Self {
+        Self {
+            quality,
+            kind,
+            software: None,
+            #[cfg(all(windows, feature = "hardware-video"))]
+            hardware: None,
+        }
+    }
+
+    pub fn backend(&self) -> &'static str {
+        #[cfg(all(windows, feature = "hardware-video"))]
+        if self.hardware.is_some() {
+            return "Vulkan Video";
+        }
+        "OpenH264 software"
+    }
+
+    pub fn encode(&mut self, frame: &RgbaFrame, keyframe: bool) -> Result<Bytes> {
+        let (width, height) = (frame.width as usize, frame.height as usize);
+        ensure!(
+            (2..=1920).contains(&width)
+                && (2..=1080).contains(&height)
+                && width.is_multiple_of(2)
+                && height.is_multiple_of(2)
+                && frame.pixels.len() == width * height * 4,
+            "unsupported video frame geometry"
+        );
+        #[cfg(all(windows, feature = "hardware-video"))]
+        if self.software.is_none() {
+            let dimensions = (frame.width, frame.height);
+            let result = (|| {
+                if self
+                    .hardware
+                    .as_ref()
+                    .is_none_or(|encoder| encoder.dimensions() != dimensions)
+                {
+                    self.hardware = Some(hardware::HardwareEncoder::new(
+                        self.quality,
+                        dimensions.0,
+                        dimensions.1,
+                    )?);
+                }
+                self.hardware
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("missing hardware encoder"))?
+                    .encode(&frame.pixels, keyframe)
+            })();
+            match result {
+                Ok(output) => return Ok(output),
+                Err(error) => {
+                    tracing::debug!(%error, "using software video encoding");
+                    self.hardware = None;
+                }
+            }
+        }
+        if self.software.is_none() {
+            self.software = Some(SoftwareEncoder::new(self.quality, self.kind)?);
+        }
+        self.software
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing software encoder"))?
+            .encode_rgba(&frame.pixels, width, height, keyframe)
+    }
+}
+
+#[derive(Default)]
+pub struct PreferredDecoder {
+    software: Option<SoftwareDecoder>,
+    #[cfg(all(windows, feature = "hardware-video"))]
+    hardware: Option<hardware::HardwareDecoder>,
+    waiting_for_keyframe: bool,
+}
+
+impl PreferredDecoder {
+    pub fn backend(&self) -> &'static str {
+        #[cfg(all(windows, feature = "hardware-video"))]
+        if self.hardware.is_some() {
+            return "Vulkan Video";
+        }
+        "OpenH264 software"
+    }
+
+    pub fn decode(
+        &mut self,
+        annex_b: &[u8],
+        keyframe: bool,
+        present: bool,
+    ) -> Result<Option<RgbaFrame>> {
+        check_stream_format(annex_b)?;
+        #[cfg(all(windows, feature = "hardware-video"))]
+        if self.software.is_none() {
+            let result = (|| {
+                if self.hardware.is_none() {
+                    self.hardware = Some(hardware::HardwareDecoder::new()?);
+                }
+                self.hardware
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("missing hardware decoder"))?
+                    .decode(annex_b, present)
+            })();
+            match result {
+                Ok(output) => return Ok(output),
+                Err(error) => {
+                    tracing::debug!(%error, "using software video decoding");
+                    self.hardware = None;
+                    self.waiting_for_keyframe = !keyframe;
+                }
+            }
+        }
+        if self.software.is_none() {
+            self.software = Some(SoftwareDecoder::new()?);
+        }
+        if self.waiting_for_keyframe && !keyframe {
+            return Ok(None);
+        }
+        self.waiting_for_keyframe = false;
+        self.software
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing software decoder"))?
+            .decode_checked(annex_b, present)
+    }
+}

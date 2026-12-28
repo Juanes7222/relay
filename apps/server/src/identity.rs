@@ -21,6 +21,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/auth/register", post(register))
         .route("/auth/login", post(login))
         .route("/auth/password", put(change_password))
+        .route("/auth/password/verify", post(verify_password))
         .route("/me", get(me))
         .route("/sessions", get(sessions))
         .route("/sessions/current", delete(logout))
@@ -52,13 +53,13 @@ impl FromRequestParts<App> for Actor {
 }
 
 #[derive(Serialize)]
-struct User {
-    id: Uuid,
-    username: String,
+pub(crate) struct User {
+    pub(crate) id: Uuid,
+    pub(crate) username: String,
 }
 
 #[derive(Serialize)]
-struct Login {
+pub(crate) struct Login {
     user: User,
     session: Session,
     token: String,
@@ -96,6 +97,12 @@ async fn register(
     State(app): State<App>,
     Body(input): Body<Registration>,
 ) -> Result<(StatusCode, Json<Login>)> {
+    if !app.legacy_registration {
+        return Err(ApiError::Rejected(
+            StatusCode::FORBIDDEN,
+            "password_registration_disabled",
+        ));
+    }
     let username = domain::username(&input.username)?;
     domain::password(&input.password)?;
     let invitation = invitations::digest(&input.invitation)?;
@@ -134,18 +141,21 @@ async fn login(State(app): State<App>, Body(input): Body<Credentials>) -> Result
         return Err(ApiError::Unauthorized);
     }
     app.passwords.rate_limit(format!("login/{username}"))?;
-    let user: Option<(Uuid, String)> =
+    let user: Option<(Uuid, Option<String>)> =
         sqlx::query_as("SELECT id, password_hash FROM relay.users WHERE username = $1")
             .bind(&username)
             .fetch_optional(&app.pool)
             .await?;
     let hash = user
         .as_ref()
-        .map_or(&app.passwords.dummy_hash, |(_, hash)| hash);
+        .and_then(|(_, hash)| hash.as_ref())
+        .unwrap_or(&app.passwords.dummy_hash);
     if !app.passwords.verify(input.password, hash.clone()).await? {
         return Err(ApiError::Unauthorized);
     }
-    let (id, hash) = user.ok_or(ApiError::Unauthorized)?;
+    let (id, Some(hash)) = user.ok_or(ApiError::Unauthorized)? else {
+        return Err(ApiError::Unauthorized);
+    };
     let mut tx = app.pool.begin().await?;
     lock_password(&mut tx, id, &hash).await?;
     let session = start_session(&mut tx, User { id, username }).await?;
@@ -154,22 +164,22 @@ async fn login(State(app): State<App>, Body(input): Body<Credentials>) -> Result
 }
 
 async fn lock_password(connection: &mut PgConnection, user: Uuid, expected: &str) -> Result<()> {
-    let current: String =
+    let current: Option<String> =
         sqlx::query_scalar("SELECT password_hash FROM relay.users WHERE id = $1 FOR NO KEY UPDATE")
             .bind(user)
             .fetch_one(connection)
             .await?;
-    if current != expected {
+    if current.as_deref() != Some(expected) {
         return Err(ApiError::Unauthorized);
     }
     Ok(())
 }
 
-async fn start_session(connection: &mut PgConnection, user: User) -> Result<Login> {
+pub(crate) async fn start_session(connection: &mut PgConnection, user: User) -> Result<Login> {
     let (token, digest) = new_token()?;
     let session = sqlx::query_as(
-        "INSERT INTO relay.sessions (user_id, token_hash, expires_at)
-         SELECT $1, $2, now() + interval '30 days'
+        "INSERT INTO relay.sessions (user_id, token_hash, expires_at, identity_verified_at)
+         SELECT $1, $2, now() + interval '30 days', now()
          WHERE (SELECT count(*) FROM relay.sessions WHERE user_id = $1 AND expires_at > now()) < 20
          RETURNING id, floor(extract(epoch FROM expires_at))::bigint AS expires_at",
     )
@@ -196,10 +206,12 @@ async fn change_password(
     }
     app.passwords
         .rate_limit(format!("password/{}", actor.user_id))?;
-    let hash: String = sqlx::query_scalar("SELECT password_hash FROM relay.users WHERE id = $1")
-        .bind(actor.user_id)
-        .fetch_one(&app.pool)
-        .await?;
+    let hash: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM relay.users WHERE id = $1")
+            .bind(actor.user_id)
+            .fetch_one(&app.pool)
+            .await?;
+    let hash = hash.ok_or(ApiError::Unauthorized)?;
     if !app
         .passwords
         .verify(input.current_password, hash.clone())
@@ -231,6 +243,70 @@ async fn change_password(
         .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordProof {
+    password: String,
+}
+
+async fn verify_password(
+    State(app): State<App>,
+    actor: Actor,
+    Body(input): Body<PasswordProof>,
+) -> Result<StatusCode> {
+    if input.password.is_empty() || input.password.len() > 1024 {
+        return Err(ApiError::Invalid("password_rejected"));
+    }
+    app.passwords
+        .rate_limit(format!("password/{}", actor.user_id))?;
+    let hash: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM relay.users WHERE id = $1")
+            .bind(actor.user_id)
+            .fetch_one(&app.pool)
+            .await?;
+    let hash = hash.ok_or(ApiError::Invalid("password_rejected"))?;
+    if !app.passwords.verify(input.password, hash.clone()).await? {
+        return Err(ApiError::Invalid("password_rejected"));
+    }
+    let mut tx = app.pool.begin().await?;
+    lock_password(&mut tx, actor.user_id, &hash).await?;
+    confirm_session(&mut tx, actor.user_id, actor.session_id, false).await?;
+    mark_verified(&mut tx, actor.session_id).await?;
+    tx.commit().await?;
+    tracing::info!(user = %actor.user_id, "Relay account verified by password");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn confirm_session(
+    connection: &mut PgConnection,
+    user: Uuid,
+    session: Uuid,
+    recent: bool,
+) -> Result<()> {
+    let fresh = sqlx::query_scalar::<_, bool>(
+        "SELECT COALESCE(identity_verified_at > clock_timestamp() - interval '5 minutes', false)
+         FROM relay.sessions WHERE id = $1 AND user_id = $2 AND expires_at > clock_timestamp()
+         FOR UPDATE",
+    )
+    .bind(session)
+    .bind(user)
+    .fetch_optional(connection)
+    .await?
+    .ok_or(ApiError::Unauthorized)?;
+    if recent && !fresh {
+        return Err(ApiError::Conflict("verification_required"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn mark_verified(connection: &mut PgConnection, session: Uuid) -> Result<()> {
+    sqlx::query("UPDATE relay.sessions SET identity_verified_at = clock_timestamp() WHERE id = $1")
+        .bind(session)
+        .execute(connection)
+        .await?;
+    Ok(())
 }
 
 async fn me(actor: Actor) -> Json<User> {

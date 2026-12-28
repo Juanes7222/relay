@@ -1,6 +1,7 @@
 mod art;
 mod chat;
 mod context;
+mod federation;
 mod scenery;
 mod settings;
 mod style;
@@ -83,6 +84,9 @@ pub fn view(app: &App) -> View<'_> {
             workspace = workspace.push(banner(prompt, Some(Message::Confirm)));
         }
     }
+    if let Some((_, profile)) = &app.federation.peer {
+        workspace = workspace.push(federation::peer_profile(profile.as_ref()));
+    }
     workspace = workspace.push(body);
     let mut page = column![row![navigation(app), workspace].height(Fill)];
     if let Some(call) = &app.call {
@@ -158,6 +162,13 @@ fn logo(app: &App) -> View<'static> {
 fn login(app: &App) -> View<'_> {
     let form = &app.form;
     let sign_up = form.register;
+    let legacy = app.federation.legacy
+        && (!sign_up
+            || app
+                .federation
+                .directory
+                .as_ref()
+                .is_none_or(|directory| directory.legacy_registration));
     let mut inputs = column![
         logo(app),
         Space::new().height(10),
@@ -180,29 +191,37 @@ fn login(app: &App) -> View<'_> {
         ]
         .spacing(5),
         Space::new().height(2),
-        column![
-            heading("Username", 14),
-            field("Your username", &form.username)
-                .icon(field_icon(USER_ROUND))
-                .on_input(|v| Message::AuthField(Field::Username, v))
-                .on_submit(Message::FocusNext),
-        ]
-        .spacing(7),
-        column![
-            heading("Password", 14),
-            field("Your password", &form.password)
-                .icon(field_icon(LOCK_KEYHOLE))
-                .secure(true)
-                .on_input(|v| Message::AuthField(Field::Password, v))
-                .on_submit(if sign_up {
-                    Message::FocusNext
-                } else {
-                    Message::Authenticate
-                }),
-        ]
-        .spacing(7),
     ]
     .spacing(15);
+    if sign_up || legacy {
+        inputs = inputs.push(
+            column![
+                heading("Username", 14),
+                field("Your username", &form.username)
+                    .icon(field_icon(USER_ROUND))
+                    .on_input(|v| Message::AuthField(Field::Username, v))
+                    .on_submit(Message::FocusNext),
+            ]
+            .spacing(7),
+        );
+    }
+    if legacy {
+        inputs = inputs.push(
+            column![
+                heading("Password", 14),
+                field("Your password", &form.password)
+                    .icon(field_icon(LOCK_KEYHOLE))
+                    .secure(true)
+                    .on_input(|v| Message::AuthField(Field::Password, v))
+                    .on_submit(if sign_up {
+                        Message::FocusNext
+                    } else {
+                        Message::Authenticate
+                    }),
+            ]
+            .spacing(7),
+        );
+    }
     if sign_up {
         inputs = inputs.push(
             column![
@@ -211,7 +230,11 @@ fn login(app: &App) -> View<'_> {
                     .icon(field_icon(TICKET))
                     .secure(true)
                     .on_input(|v| Message::AuthField(Field::Invite, v))
-                    .on_submit(Message::Authenticate),
+                    .on_submit(if legacy {
+                        Message::Authenticate
+                    } else {
+                        Message::FocusNext
+                    }),
             ]
             .spacing(7),
         );
@@ -243,7 +266,9 @@ fn login(app: &App) -> View<'_> {
         field("https://relay.example.com", &form.origin)
             .icon(field_icon(SERVER))
             .on_input(|v| Message::AuthField(Field::Origin, v))
-            .on_submit(Message::Authenticate),
+            .on_submit(Message::Federated(
+                crate::model::federation::Event::LoadProviders
+            )),
     ]
     .spacing(7);
     if form.show_voice {
@@ -252,7 +277,11 @@ fn login(app: &App) -> View<'_> {
                 field("Voice server (optional)", &form.voice)
                     .icon(field_icon(HEADPHONES))
                     .on_input(|v| Message::AuthField(Field::Voice, v))
-                    .on_submit(Message::Authenticate),
+                    .on_submit(if legacy {
+                        Message::Authenticate
+                    } else {
+                        Message::FocusNext
+                    }),
             )
             .push(quiet("Leave blank to use the server default."));
     }
@@ -276,46 +305,78 @@ fn login(app: &App) -> View<'_> {
             .align_y(Alignment::Center),
         );
     }
-    let submit = if app.busy {
-        "Connecting…"
-    } else if sign_up {
-        "Create account"
-    } else {
-        "Sign in"
-    };
-    inputs = inputs
-        .push(
+    if let Some(waiting) = &app.federation.waiting {
+        inputs = inputs.push(federation::browser_attempt(
+            waiting,
+            app.federation.notice.as_deref(),
+        ));
+    } else if app.federation.starting {
+        inputs = inputs.push(quiet("Preparing browser sign-in…"));
+    } else if legacy {
+        let submit = if app.busy {
+            "Connecting…"
+        } else if sign_up {
+            "Create account with a password"
+        } else {
+            "Sign in with a password"
+        };
+        inputs = inputs.push(
             button(text(submit).size(15).font(BOLD).width(Fill).center())
                 .style(paint(Tone::Primary))
                 .on_press_maybe((!app.busy).then_some(Message::Authenticate))
                 .padding(13)
                 .width(Fill),
-        )
-        .push(
-            container(
-                row![
-                    quiet(if sign_up {
-                        "Already registered?"
-                    } else {
-                        "New to Relay?"
-                    })
-                    .size(14),
-                    command(
-                        if sign_up {
-                            "Sign in"
-                        } else {
-                            "Register with invite"
-                        },
-                        Message::ToggleRegister
-                    )
-                    .padding([5, 7])
-                    .style(paint(Tone::Link))
-                    .on_press_maybe((!app.busy).then_some(Message::ToggleRegister)),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .center_x(Fill),
         );
+    } else {
+        inputs = inputs.push(federation::sign_in_options(app));
+    }
+    if !sign_up
+        || app
+            .federation
+            .directory
+            .as_ref()
+            .is_none_or(|directory| directory.legacy_registration)
+    {
+        inputs = inputs.push(
+            command(
+                match (legacy, sign_up) {
+                    (true, _) => "Use a provider",
+                    (false, true) => "Use password registration",
+                    (false, false) => "Use an existing password",
+                },
+                Message::Federated(crate::model::federation::Event::ToggleLegacy),
+            )
+            .style(paint(Tone::Link))
+            .on_press_maybe((!app.busy).then_some(Message::Federated(
+                crate::model::federation::Event::ToggleLegacy,
+            ))),
+        );
+    }
+    inputs = inputs.push(
+        container(
+            row![
+                quiet(if sign_up {
+                    "Already registered?"
+                } else {
+                    "New to Relay?"
+                })
+                .size(14),
+                command(
+                    if sign_up {
+                        "Sign in"
+                    } else {
+                        "Register with invite"
+                    },
+                    Message::ToggleRegister
+                )
+                .padding([5, 7])
+                .style(paint(Tone::Link))
+                .on_press_maybe((!app.busy).then_some(Message::ToggleRegister)),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .center_x(Fill),
+    );
     let form = container(
         container(scrollable(container(inputs).padding([26, 22])).direction(vertical_scroll()))
             .max_width(432),

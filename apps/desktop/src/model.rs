@@ -20,6 +20,8 @@ use relay_protocol::v1::{MAX_TEXT_BYTES, envelope::Payload};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
+pub(crate) mod federation;
+
 use crate::{
     cache::{Catalog, Line, Pending, Profile, Scope, Timeline},
     call, conversation, platform, remote,
@@ -41,6 +43,7 @@ pub enum Message {
     Remember(bool),
     Authenticate,
     Authenticated(Result<Box<Login>, String>),
+    Federated(federation::Event),
     Verified(u64, Result<User, Error>),
     Catalog(u64, Result<Catalog, Error>),
     LocalLine(u64, Uuid, Result<Timeline, String>),
@@ -308,6 +311,7 @@ pub struct App {
     pub busy: bool,
     pub error: Option<String>,
     pub form: Form,
+    pub federation: federation::Federation,
     pub prefs: Preferences,
     pub account: Option<Account>,
     pub community: Option<Uuid>,
@@ -330,6 +334,7 @@ pub struct App {
     pub confirmation: Option<remote::Change>,
     pub offset: time::UtcOffset,
     pub hidden: bool,
+    minimized: bool,
     pub platform: Option<platform::Platform>,
     generation: u64,
     call_id: u64,
@@ -363,6 +368,7 @@ impl App {
             busy: false,
             error: None,
             form: Form::default(),
+            federation: federation::Federation::default(),
             prefs: Preferences::default(),
             account: None,
             community: None,
@@ -385,6 +391,7 @@ impl App {
             confirmation: None,
             offset: time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC),
             hidden: false,
+            minimized: false,
             platform,
             generation: 0,
             call_id: 0,
@@ -434,7 +441,10 @@ impl App {
                     call.video.frames.clear();
                     for kind in relay_media_server::video::SourceKind::ALL {
                         let index = kind as usize;
-                        if call.video.request.capture[index].as_ref().is_some_and(|s| !s.live) {
+                        if call.video.request.capture[index]
+                            .as_ref()
+                            .is_some_and(|s| !s.live)
+                        {
                             call.video.act(crate::video::Action::Stop(kind));
                         }
                     }
@@ -461,12 +471,33 @@ impl App {
                     if matches!(action, crate::video::Action::FindSources) {
                         let id = call.handle.id;
                         call.video.act(action);
-                        return Task::perform(async {
-                            tokio::task::spawn_blocking(crate::video::sources).await
-                                .unwrap_or_else(|_| Err("Capture sources could not be listed.".into()))
-                        }, move |result| Message::VideoSources(id, result));
+                        return Task::perform(
+                            async {
+                                tokio::task::spawn_blocking(crate::video::sources)
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        Err("Capture sources could not be listed.".into())
+                                    })
+                            },
+                            move |result| Message::VideoSources(id, result),
+                        );
                     }
+                    let audio_id = match action {
+                        crate::video::Action::MuteShared(id) => Some(id),
+                        _ => None,
+                    };
                     call.video.act(action);
+                    if let Some(id) = audio_id {
+                        let key = format!("{}{id}", relay_media_server::video::SHARE_AUDIO_PREFIX);
+                        call.handle.controls.set_gain(
+                            &key,
+                            if call.video.muted_audio.contains(&id) {
+                                0.
+                            } else {
+                                1.
+                            },
+                        );
+                    }
                     call.handle.video.send_replace(call.video.request.clone());
                 }
             }
@@ -502,11 +533,19 @@ impl App {
                         if let Some((login, catalog)) = boot.restored {
                             return self.activate(login, catalog);
                         }
+                        return self.discover_identity_providers();
                     }
                     Err(error) => self.error = Some(error),
                 }
             }
             Message::AuthField(field, value) => {
+                if self.busy {
+                    return Task::none();
+                }
+                if matches!(field, Field::Origin) && self.form.origin != value {
+                    self.federation.directory = None;
+                    self.federation.loading_directory = false;
+                }
                 let target = match field {
                     Field::Origin => &mut self.form.origin,
                     Field::Voice => &mut self.form.voice,
@@ -519,12 +558,16 @@ impl App {
                 }
             }
             Message::ToggleRegister => {
+                if self.busy {
+                    return Task::none();
+                }
                 self.form.register = !self.form.register;
                 self.error = None;
             }
             Message::ToggleVoiceServer => self.form.show_voice = !self.form.show_voice,
             Message::Remember(value) => self.form.remember = value,
             Message::Authenticate => return self.authenticate(),
+            Message::Federated(event) => return self.federated(event),
             Message::Authenticated(result) => {
                 self.busy = false;
                 match result {
@@ -557,6 +600,7 @@ impl App {
                     .map(|value| Message::Minimized(value.unwrap_or(false)));
             }
             Message::Minimized(value) => {
+                self.minimized = value;
                 if let Some(call) = &self.call {
                     call.handle.set_visible(!value && !self.hidden);
                 }
@@ -589,6 +633,7 @@ impl App {
                 self.show_communities = false;
                 self.confirmation = None;
                 if self.community != Some(id) {
+                    self.federation.peer = None;
                     self.community = Some(id);
                     self.members.clear();
                     self.invitations.clear();
@@ -606,7 +651,7 @@ impl App {
                 self.error = None;
                 let load = match pane {
                     Pane::Manage | Pane::Channels | Pane::Members => self.manage(),
-                    Pane::Sessions => self.sessions(),
+                    Pane::Sessions => Task::batch([self.sessions(), self.load_external_accounts()]),
                     Pane::Preferences => Task::perform(list_devices(), Message::Devices),
                     _ => Task::none(),
                 };
@@ -740,7 +785,13 @@ impl App {
                         }
                         call::Event::Roster(roster) => call.roster = roster,
                         call::Event::Video(event) => {
-                            let update = matches!(event, crate::video::Event::Available(false) | crate::video::Event::Catalog(_) | crate::video::Event::Failed(..));
+                            let update = matches!(
+                                event,
+                                crate::video::Event::Available(false)
+                                    | crate::video::Event::Catalog(_)
+                                    | crate::video::Event::Failed(..)
+                                    | crate::video::Event::AudioFailed(..)
+                            );
                             call.video.event(event);
                             if update {
                                 call.handle.video.send_replace(call.video.request.clone());
@@ -840,6 +891,8 @@ impl App {
                 self.busy = false;
                 if let Err(error) = result {
                     self.error = Some(error);
+                } else if self.error.is_none() {
+                    return self.discover_identity_providers();
                 }
             }
             Message::WindowResized(width) => self.width = width,
@@ -877,8 +930,9 @@ impl App {
             Message::Exit => return iced::exit(),
             Message::Tick => {
                 self.flush_pending();
+                let federation = self.poll_identity_attempt();
                 if self.account.as_ref().is_some_and(|a| !a.verified) {
-                    return self.verify();
+                    return Task::batch([federation, self.verify()]);
                 }
                 if self
                     .account
@@ -886,8 +940,9 @@ impl App {
                     .is_some_and(|account| account.verified)
                     && Instant::now() >= self.next_sync
                 {
-                    return self.refresh_catalog();
+                    return Task::batch([federation, self.refresh_catalog()]);
                 }
+                return federation;
             }
             _ => {}
         }
@@ -898,23 +953,9 @@ impl App {
         if self.busy || self.initializing || self.store.is_none() {
             return Task::none();
         }
-        let api = match Control::new(&self.form.origin) {
-            Ok(api) => api,
-            Err(error) => {
-                self.error = Some(describe(error));
-                return Task::none();
-            }
-        };
-        let voice_origin = if self.form.voice.trim().is_empty() {
-            api.default_voice_origin()
-        } else {
-            self.form.voice.trim().to_owned()
-        };
-        if relay_client_sdk::control::voice_room_url(&voice_origin, Uuid::nil()).is_err() {
-            self.form.show_voice = true;
-            self.error = Some("Use a WSS voice server origin, or WS on loopback.".into());
+        let Some((api, voice_origin)) = self.login_endpoints() else {
             return Task::none();
-        }
+        };
         let invitation = self
             .form
             .register
@@ -958,6 +999,27 @@ impl App {
             },
             Message::Authenticated,
         )
+    }
+
+    fn login_endpoints(&mut self) -> Option<(Control, String)> {
+        let api = match Control::new(&self.form.origin) {
+            Ok(api) => api,
+            Err(error) => {
+                self.error = Some(describe(error));
+                return None;
+            }
+        };
+        let voice_origin = if self.form.voice.trim().is_empty() {
+            api.default_voice_origin()
+        } else {
+            self.form.voice.trim().to_owned()
+        };
+        if relay_client_sdk::control::voice_room_url(&voice_origin, Uuid::nil()).is_err() {
+            self.form.show_voice = true;
+            self.error = Some("Use a WSS voice server origin, or WS on loopback.".into());
+            return None;
+        }
+        Some((api, voice_origin))
     }
 
     fn activate(&mut self, login: Login, catalog: Catalog) -> Task<Message> {
@@ -1883,6 +1945,7 @@ impl App {
     }
 
     fn logout(&mut self, expired: bool) -> Task<Message> {
+        let federation = self.cancel_identity_attempt();
         let Some(mut account) = self.account.take() else {
             return Task::none();
         };
@@ -1904,6 +1967,11 @@ impl App {
         self.invitations.clear();
         self.issued = None;
         self.sessions = None;
+        self.federation.accounts = None;
+        self.federation.updating = false;
+        self.federation.password.clear();
+        self.federation.confirm_unlink = None;
+        self.federation.peer = None;
         self.form.origin.clone_from(&account.profile.origin);
         self.form.voice.clone_from(&account.profile.voice_origin);
         self.form.show_voice = !self.form.voice.is_empty();
@@ -1911,7 +1979,7 @@ impl App {
             .username
             .clone_from(&account.profile.user.username);
         let scope = account.profile.scope();
-        Task::perform(
+        let logout = Task::perform(
             async move {
                 let mut enabled = account.writes.lock().await;
                 *enabled = false;
@@ -1941,18 +2009,21 @@ impl App {
             }
             },
             Message::LoggedOut,
-        )
+        );
+        Task::batch([federation, logout])
     }
 
     fn quit(&mut self) -> Task<Message> {
+        let federation = self.cancel_identity_attempt();
         self.end_call();
         if let Some(account) = &mut self.account {
             account.socket = None;
         }
-        Task::perform(
+        let exit = Task::perform(
             async { tokio::time::sleep(Duration::from_millis(400)).await },
             |()| Message::Exit,
-        )
+        );
+        Task::batch([federation, exit])
     }
 }
 
@@ -2044,6 +2115,10 @@ fn describe(error: Error) -> String {
     match error {
         Error::Rejected { status: 401, .. } => {
             "The username or password was rejected, or your session expired.".into()
+        }
+        Error::Rejected { code, .. } if code == "password_registration_disabled" => {
+            "This server requires a provider for new accounts. Use the provider sign-in options."
+                .into()
         }
         Error::Rejected {
             status: 403 | 404, ..

@@ -10,9 +10,10 @@ use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use relay_protocol::v1::{
-    ClientHello, PROTOCOL_MAJOR, VoiceAnswer, VoiceRestart, envelope::Payload,
+    ClientHello, PROTOCOL_MAJOR, VideoCatalog, VideoIntent, VoiceAnswer, VoiceRestart,
+    envelope::Payload,
 };
-use rtc::{media::Sample, rtp::packet::Packet};
+use rtc::{media::Sample, rtp::packet::Packet, rtp_transceiver::rtp_sender::RtpCodecKind};
 use tokio::{
     net::TcpStream,
     sync::{mpsc, watch},
@@ -37,11 +38,12 @@ use webrtc::{
 
 use crate::{
     admission::GrantProvider,
-    signaling::{MAX_SIGNAL_BYTES, RESUME_HEADER, decode, encode},
+    signaling::{MAX_SIGNAL_BYTES, RESUME_HEADER, ROSTER_HEADER, VIDEO_HEADER, decode, encode},
     transport::{
         MediaNetwork, NEGOTIATION_TIMEOUT, OPUS_PAYLOAD, PeerEvents, audio_track, create_peer,
         initialize_tls, local_sdp,
     },
+    video::{AvSync, IncomingVideo, SHARE_AUDIO_PREFIX, VideoPublisher, VideoSession},
 };
 
 pub const FRAME_DURATION: Duration = Duration::from_millis(20);
@@ -89,6 +91,8 @@ pub struct VoiceSession {
     estimated_bitrate: Arc<AtomicU64>,
     restart: mpsc::Sender<()>,
     signaling: Arc<SignalingStats>,
+    roster: watch::Receiver<Vec<String>>,
+    video: Option<VideoSession>,
 }
 
 impl VoiceSession {
@@ -98,18 +102,52 @@ impl VoiceSession {
         account: &GrantProvider,
         network: &MediaNetwork,
     ) -> Result<(Self, mpsc::Receiver<VoicePacket>)> {
+        Self::connect_account_inner(url, account, network, false).await
+    }
+
+    pub async fn connect_account_with_video(
+        url: &str,
+        account: &GrantProvider,
+        network: &MediaNetwork,
+    ) -> Result<(Self, mpsc::Receiver<VoicePacket>)> {
+        Self::connect_account_inner(url, account, network, true).await
+    }
+
+    async fn connect_account_inner(
+        url: &str,
+        account: &GrantProvider,
+        network: &MediaNetwork,
+        video: bool,
+    ) -> Result<(Self, mpsc::Receiver<VoicePacket>)> {
         let grant = account.issue().await?;
         let mut network = network.clone();
         if let Some(turn) = grant.turn {
             network.use_turn(turn);
         }
-        Self::connect(url, &grant.token, &network).await
+        Self::connect_inner(url, &grant.token, &network, video).await
     }
 
     pub async fn connect(
         url: &str,
         token: &str,
         network: &MediaNetwork,
+    ) -> Result<(Self, mpsc::Receiver<VoicePacket>)> {
+        Self::connect_inner(url, token, network, false).await
+    }
+
+    pub async fn connect_with_video(
+        url: &str,
+        token: &str,
+        network: &MediaNetwork,
+    ) -> Result<(Self, mpsc::Receiver<VoicePacket>)> {
+        Self::connect_inner(url, token, network, true).await
+    }
+
+    async fn connect_inner(
+        url: &str,
+        token: &str,
+        network: &MediaNetwork,
+        want_video: bool,
     ) -> Result<(Self, mpsc::Receiver<VoicePacket>)> {
         initialize_tls();
         let mut request = url
@@ -128,12 +166,30 @@ impl VoiceSession {
                 .context("invalid voice credential")?;
         credential.set_sensitive(true);
         request.headers_mut().insert("Authorization", credential);
+        request
+            .headers_mut()
+            .insert(ROSTER_HEADER, HeaderValue::from_static("1"));
+        if want_video {
+            request
+                .headers_mut()
+                .insert(VIDEO_HEADER, HeaderValue::from_static("1"));
+        }
         let (mut socket, response) = tokio::time::timeout(
             NEGOTIATION_TIMEOUT,
             connect_async_with_config(request, Some(socket_config()), true),
         )
         .await
         .context("voice signaling connect timed out")??;
+        let publisher = if want_video
+            && response
+                .headers()
+                .get(VIDEO_HEADER)
+                .is_some_and(|v| v == "1")
+        {
+            Some(VideoPublisher::new()?)
+        } else {
+            None
+        };
         let resume = response
             .headers()
             .get(RESUME_HEADER)
@@ -162,7 +218,7 @@ impl VoiceSession {
         let media = audio_track("microphone".into());
         let ssrc = media.ssrcs().next().context("voice track has no SSRC")?;
         let track = Arc::new(TrackLocalStaticSample::new(Instant::now(), media)?);
-        let (peer, mut events) = create_peer(network).await?;
+        let (peer, mut events) = create_peer(network, publisher.is_some()).await?;
         let setup = async {
             let offer =
                 tokio::time::timeout(NEGOTIATION_TIMEOUT, read_signal(&mut socket)).await??;
@@ -171,7 +227,7 @@ impl VoiceSession {
                 peer.as_ref(),
                 &mut events,
                 offer,
-                Some(track.clone()),
+                Some((&track, publisher.as_ref())),
             )
             .await
         }
@@ -186,19 +242,49 @@ impl VoiceSession {
         let (packets, received) = mpsc::channel(128);
         let (stop, mut stopping) = watch::channel(false);
         let (restart, mut restarts) = mpsc::channel(1);
+        let (roster_updates, roster) = watch::channel(Vec::new());
+        let feedback = publisher.clone();
+        let (video, video_driver) = if let Some(publisher) = publisher {
+            let (intent, intents) = watch::channel(VideoIntent::default());
+            let (updates, catalog) = watch::channel(VideoCatalog::default());
+            let (tracks, incoming) = mpsc::channel(8);
+            let sync = AvSync::default();
+            (
+                Some(VideoSession {
+                    intent,
+                    catalog,
+                    incoming,
+                    publisher,
+                    sync: sync.clone(),
+                }),
+                Some(VideoDriver {
+                    intents,
+                    updates,
+                    tracks,
+                    sync,
+                }),
+            )
+        } else {
+            (None, None)
+        };
         let driver_peer = peer.clone();
         let signaling = Arc::new(SignalingStats::default());
         signaling.negotiations.store(1, Relaxed);
         let stats = signaling.clone();
         let supervisor = tokio::spawn(async move {
             let mut inbound = JoinSet::new();
+            if let Some(feedback) = feedback {
+                for track in feedback.0.iter() {
+                    inbound.spawn(track.feedback());
+                }
+            }
             tokio::select! {
                 _ = stopping.changed() => {
                     let _ = tokio::time::timeout(Duration::from_secs(1), socket.close(None)).await;
                 }
                 result = run(
                     &mut socket, driver_peer.as_ref(), &mut events, &packets, &mut inbound,
-                    DriverSignals { restarts: &mut restarts, resume: resume.as_ref(), stats: &stats },
+                    DriverSignals { restarts: &mut restarts, resume: resume.as_ref(), stats: &stats, roster: &roster_updates, video: video_driver },
                 ) => {
                     if result.is_err() { tracing::debug!("voice connection ended"); }
                 }
@@ -217,6 +303,8 @@ impl VoiceSession {
                 estimated_bitrate,
                 restart,
                 signaling,
+                roster,
+                video,
             },
             received,
         ))
@@ -224,6 +312,20 @@ impl VoiceSession {
 
     pub fn state(&self) -> RTCPeerConnectionState {
         *self.state.borrow()
+    }
+
+    /// Whether this peer can currently publish audio.
+    pub fn media_connected(&self) -> bool {
+        self.state() == RTCPeerConnectionState::Connected
+    }
+
+    /// Authorized room occupants reported by the signaling service.
+    pub fn roster(&self) -> watch::Receiver<Vec<String>> {
+        self.roster.clone()
+    }
+
+    pub fn take_video(&mut self) -> Option<VideoSession> {
+        self.video.take()
     }
 
     /// Ask the SFU to restart ICE after a local network change.
@@ -317,11 +419,14 @@ impl VoiceSession {
                     stats.packets_received += stream.packets_received;
                     stats.packets_lost += stream.packets_lost;
                     // WebRTC.rs 0.21 copies the RR jitter field in Opus RTP clock ticks.
-                    stats.max_rtp_jitter_ms = stats.max_rtp_jitter_ms.max(stream.jitter / 48.0);
+                    if stream.rtp_stream_stats.kind == RtpCodecKind::Audio {
+                        stats.max_rtp_jitter_ms = stats.max_rtp_jitter_ms.max(stream.jitter / 48.0);
+                    }
                     stats.received_rtp_bytes += inbound.bytes_received;
                 }
                 RTCStatsReportEntry::RemoteInboundRtp(remote)
-                    if remote.round_trip_time_measurements > 0 =>
+                    if remote.round_trip_time_measurements > 0
+                        && remote.received_rtp_stream_stats.rtp_stream_stats.ssrc == self.ssrc =>
                 {
                     stats.uplink_loss_fraction = Some(remote.fraction_lost);
                 }
@@ -366,15 +471,20 @@ async fn answer(
     peer: &dyn PeerConnection,
     events: &mut PeerEvents,
     envelope: relay_protocol::v1::Envelope,
-    microphone: Option<Arc<TrackLocalStaticSample>>,
+    uplinks: Option<(&Arc<TrackLocalStaticSample>, Option<&VideoPublisher>)>,
 ) -> Result<()> {
     let Some(Payload::VoiceOffer(offer)) = envelope.payload else {
         anyhow::bail!("expected WebRTC offer");
     };
     peer.set_remote_description(RTCSessionDescription::offer(offer.sdp)?)
         .await?;
-    if let Some(track) = microphone {
-        peer.add_track(track).await?;
+    if let Some((microphone, video)) = uplinks {
+        peer.add_track(microphone.clone()).await?;
+        if let Some(video) = video {
+            for uplink in video.0.iter() {
+                peer.add_track(uplink.track.clone()).await?;
+            }
+        }
     }
     let answer = peer.create_answer(None).await?;
     let sdp = local_sdp(peer, events, answer).await?;
@@ -391,6 +501,24 @@ struct DriverSignals<'a> {
     restarts: &'a mut mpsc::Receiver<()>,
     resume: Option<&'a Resume>,
     stats: &'a SignalingStats,
+    roster: &'a watch::Sender<Vec<String>>,
+    video: Option<VideoDriver>,
+}
+
+struct VideoDriver {
+    intents: watch::Receiver<VideoIntent>,
+    updates: watch::Sender<VideoCatalog>,
+    tracks: mpsc::Sender<IncomingVideo>,
+    sync: AvSync,
+}
+
+async fn wait_intent(driver: Option<&mut VideoDriver>) -> VideoIntent {
+    if let Some(driver) = driver
+        && driver.intents.changed().await.is_ok()
+    {
+        return driver.intents.borrow_and_update().clone();
+    }
+    std::future::pending().await
 }
 
 async fn run(
@@ -399,13 +527,22 @@ async fn run(
     events: &mut PeerEvents,
     packets: &mpsc::Sender<VoicePacket>,
     inbound: &mut JoinSet<()>,
-    signals: DriverSignals<'_>,
+    mut signals: DriverSignals<'_>,
 ) -> Result<()> {
     // Keep socket deadlines across track and connection events.
     let activity_deadline = tokio::time::sleep(Duration::from_secs(32));
     tokio::pin!(activity_deadline);
     loop {
         tokio::select! {
+            intent = wait_intent(signals.video.as_mut()) => {
+                let frame = Message::Binary(encode(String::new(), Payload::VideoIntent(intent)));
+                if !matches!(tokio::time::timeout(Duration::from_secs(2), socket.send(frame.clone())).await, Ok(Ok(()))) {
+                    if !restore(socket, signals.resume).await { return Ok(()); }
+                    signals.stats.resumes.fetch_add(1, Relaxed);
+                    activity_deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(32));
+                    tokio::time::timeout(Duration::from_secs(2), socket.send(frame)).await??;
+                }
+            }
             Some(()) = signals.restarts.recv() => {
                 let frame = Message::Binary(encode("restart".into(), Payload::VoiceRestart(VoiceRestart {})));
                 tokio::time::timeout(Duration::from_secs(2), socket.send(frame)).await??;
@@ -414,8 +551,24 @@ async fn run(
                 activity_deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(32));
                 match next {
                     Some(Ok(Message::Binary(bytes))) => {
-                        answer(socket, peer, events, decode(bytes)?, None).await?;
-                        signals.stats.negotiations.fetch_add(1, Relaxed);
+                        let signal = decode(bytes)?;
+                        match signal.payload {
+                            Some(Payload::VoiceRoster(roster)) => {
+                                let users = roster.user_ids.into_iter().take(12)
+                                    .filter(|user| user.parse::<uuid::Uuid>().is_ok()).collect();
+                                signals.roster.send_replace(users);
+                            }
+                            Some(Payload::VoiceOffer(_)) => {
+                                answer(socket, peer, events, signal, None).await?;
+                                signals.stats.negotiations.fetch_add(1, Relaxed);
+                            }
+                            Some(Payload::VideoCatalog(catalog)) => {
+                                if let Some(video) = &signals.video {
+                                    video.updates.send_replace(catalog);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
                     Some(Ok(Message::Close(_))) => return Ok(()),
@@ -428,8 +581,19 @@ async fn run(
                 }
             }
             Some(track) = events.tracks.recv() => {
-                if inbound.len() < 24 {
-                    inbound.spawn(receive_track(track, packets.clone()));
+                match track.kind().await {
+                    RtpCodecKind::Audio if inbound.len() < 24 => {
+                        let sync = signals.video.as_ref().map(|video| video.sync.clone());
+                        inbound.spawn(receive_track(track, packets.clone(), sync));
+                    }
+                    RtpCodecKind::Video => {
+                        if let Some(video) = &signals.video
+                            && let Some(track) = IncomingVideo::new(track).await
+                        {
+                            let _ = video.tracks.try_send(track);
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ = inbound.join_next(), if !inbound.is_empty() => {},
@@ -491,18 +655,35 @@ async fn restore(socket: &mut Socket, resume: Option<&Resume>) -> bool {
     }
 }
 
-async fn receive_track(track: Arc<dyn TrackRemote>, packets: mpsc::Sender<VoicePacket>) {
+async fn receive_track(
+    track: Arc<dyn TrackRemote>,
+    packets: mpsc::Sender<VoicePacket>,
+    sync: Option<AvSync>,
+) {
     let participant: Arc<str> = track.stream_id().await.into();
+    let audio_clock = sync.and_then(|sync| {
+        let id = participant.strip_prefix(SHARE_AUDIO_PREFIX)?.parse().ok()?;
+        Some(sync.track(id))
+    });
     while let Some(event) = track.poll().await {
         match event {
             TrackRemoteEvent::OnRtpPacket(rtp) => {
+                let received_at = Instant::now();
+                if let Some(clock) = &audio_clock {
+                    clock.packet(rtp.header.timestamp, received_at);
+                }
                 let result = packets.try_send(VoicePacket {
                     participant: participant.clone(),
-                    received_at: Instant::now(),
+                    received_at,
                     rtp,
                 });
                 if matches!(result, Err(mpsc::error::TrySendError::Closed(_))) {
                     return;
+                }
+            }
+            TrackRemoteEvent::OnRtcpPacket(reports) => {
+                if let Some(clock) = &audio_clock {
+                    clock.report(&reports);
                 }
             }
             TrackRemoteEvent::OnEnded => return,

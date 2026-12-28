@@ -1,6 +1,10 @@
 use super::*;
 use crate::model::ActiveCall;
 use iced::widget::column;
+use relay_media_server::video::{MAX_VIDEO_SUBSCRIPTIONS, SourceKind, codec::ProfilePreset};
+use relay_protocol::v1::VideoSourceKind;
+
+use crate::video::{Action as Video, AudioMode, ViewState};
 
 fn mic_status(app: &App, call: &ActiveCall) -> &'static str {
     if call.deafened {
@@ -118,7 +122,28 @@ pub(super) fn controls<'a>(app: &'a App, call: &'a ActiveCall) -> View<'a> {
     ]
     .spacing(14)
     .align_y(Alignment::Center);
-    container(bar)
+    let mut panel = column![bar].spacing(6);
+    let mut sharing = row![].spacing(8).align_y(Alignment::Center);
+    let mut sharing_active = false;
+    for kind in SourceKind::ALL {
+        if call.video.request.capture[kind as usize]
+            .as_ref()
+            .is_some_and(|source| source.live)
+        {
+            sharing_active = true;
+            let (status, action) = match kind {
+                SourceKind::Camera => ("Camera on", "Stop camera"),
+                SourceKind::Screen => ("Sharing screen", "Stop sharing"),
+            };
+            sharing = sharing.push(quiet(status)).push(
+                command(action, Message::Video(Video::Stop(kind))).style(paint(Tone::Danger)),
+            );
+        }
+    }
+    if sharing_active {
+        panel = panel.push(sharing);
+    }
+    container(panel)
         .padding(if compact(app) { [7, 10] } else { [10, 18] })
         .width(Fill)
         .style(|theme| surface(colors(theme).sidebar, 0.))
@@ -280,6 +305,9 @@ pub(super) fn room(app: &App) -> View<'_> {
             "You’re the first here. Others can join from Voice rooms.",
         ));
     }
+    if call.video.available {
+        content = content.push(section(video(app, &call.video)));
+    }
     if call.microphone || call.audio.waiting_for_output {
         content = content.push(section(level.into()));
     }
@@ -290,6 +318,177 @@ pub(super) fn room(app: &App) -> View<'_> {
         .direction(vertical_scroll())
         .height(Fill)
         .into()
+}
+
+fn video<'a>(app: &'a App, state: &'a ViewState) -> View<'a> {
+    let mut panel = column![
+        row![
+            heading("Video and screen sharing", 18).width(Fill),
+            button(
+                text(if state.finding {
+                    "Finding sources…"
+                } else {
+                    "Capture sources"
+                })
+                .size(13)
+            )
+            .style(paint(Tone::Subtle))
+            .on_press_maybe((!state.finding).then_some(Message::Video(Video::FindSources))),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(12);
+    if !state.sources.is_empty() {
+        panel = panel.push(
+            row![
+                pick_list(
+                    state.sources.as_slice(),
+                    None::<&crate::video::Source>,
+                    |source| Message::Video(Video::Pick(source))
+                )
+                .placeholder("Choose a camera, display, or window")
+                .width(Fill),
+                pick_list(ProfilePreset::ALL, Some(state.request.preset), |preset| {
+                    Message::Video(Video::Quality(preset))
+                })
+                .width(160),
+            ]
+            .spacing(10),
+        );
+    }
+    for kind in SourceKind::ALL {
+        let i = kind as usize;
+        if let Some(selection) = &state.request.capture[i] {
+            let start = match kind {
+                SourceKind::Camera => "Enable camera",
+                SourceKind::Screen => "Share this source",
+            };
+            let mut preview = column![
+                heading(selection.source.name.as_str(), 15),
+                quiet(state.status[i].as_str()).size(13),
+            ]
+            .spacing(8);
+            if let Some(image) = &state.previews[i] {
+                preview = preview.push(
+                    iced::widget::image(image.clone())
+                        .height(160)
+                        .width(Fill)
+                        .content_fit(iced::ContentFit::Contain),
+                );
+            }
+            if !selection.live {
+                if kind == SourceKind::Screen {
+                    let mut modes = vec![AudioMode::Off, AudioMode::System];
+                    if selection.source.supports_application_audio() {
+                        modes.push(AudioMode::Application);
+                    }
+                    preview = preview.push(pick_list(modes, Some(selection.audio), |mode| {
+                        Message::Video(Video::Audio(mode))
+                    }));
+                }
+                preview = preview.push(
+                    row![
+                        button(text(start).size(13))
+                            .on_press_maybe(
+                                state.previews[i]
+                                    .is_some()
+                                    .then_some(Message::Video(Video::Confirm(kind)))
+                            )
+                            .style(paint(Tone::Selected)),
+                        command("Cancel", Message::Video(Video::Stop(kind)))
+                            .style(paint(Tone::Subtle)),
+                    ]
+                    .spacing(8),
+                );
+            }
+            if selection.live && selection.audio != AudioMode::Off {
+                preview = preview.push(quiet(selection.audio.to_string()).size(13));
+            }
+            if app.diagnostics && !state.metrics[i].is_empty() {
+                preview = preview.push(quiet(state.metrics[i].as_str()).size(12));
+            }
+            panel = panel.push(preview);
+        }
+    }
+    if let Some(error) = &state.error {
+        panel = panel.push(text(error).size(13).style(text::danger));
+    }
+    let mut stream_grid = column![].spacing(10);
+    let mut stream_row = row![].spacing(10);
+    let columns = if compact(app) { 1 } else { 2 };
+    let mut in_row = 0;
+    for publication in state.catalog.publications.iter().filter(|p| !p.local) {
+        let owner = app
+            .members
+            .iter()
+            .find(|member| member.user_id.to_string() == publication.user_id)
+            .map(|member| member.username.as_str())
+            .unwrap_or(&publication.user_id);
+        let source = if publication.kind == VideoSourceKind::Camera as i32 {
+            "Camera"
+        } else {
+            "Screen"
+        };
+        let subscribed = state.request.watching.contains(&publication.id);
+        let mut card = column![
+            row![
+                heading(format!("{owner} · {source}"), 14).width(Fill),
+                button(text(if subscribed { "Stop watching" } else { "Watch" }).size(13))
+                    .on_press_maybe(
+                        (subscribed || state.request.watching.len() < MAX_VIDEO_SUBSCRIPTIONS)
+                            .then_some(Message::Video(Video::Watch(publication.id)))
+                    )
+                    .style(paint(Tone::Subtle)),
+            ]
+            .align_y(Alignment::Center)
+        ]
+        .spacing(8)
+        .width(Fill);
+        if let Some(image) = state.frames.get(&publication.id) {
+            card = card.push(
+                iced::widget::image(image.clone())
+                    .height(210)
+                    .width(Fill)
+                    .content_fit(iced::ContentFit::Contain),
+            );
+            if app.diagnostics
+                && let Some(decoder) = state.decoders.get(&publication.id)
+            {
+                card = card.push(quiet(*decoder).size(12));
+            }
+        } else if subscribed {
+            card = card.push(quiet("Waiting for video…").size(13));
+        }
+        if subscribed && publication.has_audio {
+            card = card.push(
+                command(
+                    if state.muted_audio.contains(&publication.id) {
+                        "Unmute shared audio"
+                    } else {
+                        "Mute shared audio"
+                    },
+                    Message::Video(Video::MuteShared(publication.id)),
+                )
+                .style(paint(Tone::Subtle)),
+            );
+        }
+        stream_row = stream_row.push(
+            container(card)
+                .width(Fill)
+                .padding(10)
+                .style(|theme| surface(colors(theme).raised, 10.)),
+        );
+        in_row += 1;
+        if in_row == columns {
+            stream_grid = stream_grid.push(stream_row);
+            stream_row = row![].spacing(10);
+            in_row = 0;
+        }
+    }
+    if in_row > 0 {
+        stream_grid = stream_grid.push(stream_row);
+    }
+    panel.push(stream_grid).into()
 }
 
 fn participant(

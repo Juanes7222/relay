@@ -45,6 +45,8 @@ pub async fn maintenance(pool: PgPool) {
             "DELETE FROM relay.voice_grants WHERE expires_at <= now()",
             "DELETE FROM relay.sessions WHERE expires_at <= now()",
             "DELETE FROM relay.invitations WHERE expires_at < now() - interval '30 days'",
+            "DELETE FROM relay.federation_attempts WHERE expires_at <= now()",
+            "DELETE FROM relay.steam_response_nonces WHERE expires_at <= now()",
         ] {
             if sqlx::query(query).execute(&pool).await.is_err() {
                 tracing::warn!("could not prune expired control credentials");

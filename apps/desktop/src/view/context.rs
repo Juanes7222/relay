@@ -226,6 +226,11 @@ fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
                     item(VOLUME_X, "Mute for me", Message::Gain(id, 0.))
                 });
             }
+            items.push(item(
+                USER_ROUND,
+                "View profile",
+                Message::Federated(crate::model::federation::Event::SeeProfile(uid)),
+            ));
             items.push(item(COPY, "Copy username", Message::Copy(username.clone())));
             if app.pane == Pane::Chat && app.channel.is_some() {
                 items.push(item(

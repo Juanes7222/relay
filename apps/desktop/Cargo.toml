@@ -7,12 +7,13 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 directories.workspace = true
 futures-util.workspace = true
 iced = { workspace = true, features = ["canvas", "image-without-codecs"] }
 rand.workspace = true
 relay-client-sdk.workspace = true
-relay-media-server.workspace = true
+relay-media-server = { workspace = true, features = ["hardware-video"] }
 relay-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,9 +29,14 @@ keyring = { version = "3.6", features = ["windows-native"] }
 notify-rust = { version = "4.19", default-features = false }
 tray-icon = { version = "0.29", default-features = false }
 windows-capture = "2.0.1"
-nokhwa = { version = "0.10.11", features = ["input-msmf"] }
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+wasapi = "0.29"
+windows-core = "0.101"
 
 [dev-dependencies]
+axum.workspace = true
+opus.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use axum::{
     Router,
     extract::{
@@ -18,7 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use relay_protocol::v1::{PROTOCOL_MAJOR, ServerHello, VoiceOffer, envelope::Payload};
+use relay_protocol::v1::{PROTOCOL_MAJOR, ServerHello, VoiceOffer, VoiceRoster, envelope::Payload};
 use rtc::{
     peer_connection::configuration::RTCOfferOptions,
     rtp::{header::Header, packet::Packet},
@@ -43,12 +43,15 @@ use webrtc::{
 
 use crate::{
     admission::{AdmissionError, NodeAuthorizer},
-    signaling::{MAX_SIGNAL_BYTES, RESUME_HEADER, decode, encode},
+    signaling::{MAX_SIGNAL_BYTES, RESUME_HEADER, ROSTER_HEADER, VIDEO_HEADER, decode, encode},
     transport::{
         MediaNetwork, NEGOTIATION_TIMEOUT, OPUS_PAYLOAD, PeerEvents, audio_track, create_peer,
         local_sdp,
     },
+    video::{SHARE_AUDIO_UPLINK, SourceKind},
 };
+
+mod video;
 
 const MAX_PARTICIPANTS: usize = 12;
 const MAX_CONNECTIONS: usize = 48;
@@ -64,6 +67,7 @@ struct Source {
     user: Option<Uuid>,
     packets: broadcast::Sender<ForwardedPacket>,
     resume: Option<(Uuid, mpsc::Sender<WebSocket>)>,
+    video: video::MemberVideo,
 }
 
 enum Authority {
@@ -183,6 +187,7 @@ impl Sfu {
                 resume: resume
                     .as_ref()
                     .map(|(key, sender, _)| (*key, sender.clone())),
+                video: video::MemberVideo::default(),
             },
         );
         self.membership.send_replace(());
@@ -208,7 +213,9 @@ impl Drop for Participant {
     fn drop(&mut self) {
         let mut rooms = self.sfu.rooms();
         if let Some(members) = rooms.get_mut(&self.room) {
-            members.remove(&self.id);
+            if let Some(source) = members.remove(&self.id) {
+                source.video.stop();
+            }
             if members.is_empty() {
                 rooms.remove(&self.room);
             }
@@ -286,12 +293,22 @@ async fn upgrade(
         Err(status) => return status.into_response(),
     };
     let resume_key = member.resume.as_ref().map(|(key, _)| key.to_string());
+    let roster = headers.get(ROSTER_HEADER).is_some_and(|value| value == "1");
+    let video = headers.get(VIDEO_HEADER).is_some_and(|value| value == "1");
     let mut response = socket_limits(socket).on_upgrade(move |mut socket| async move {
         let _permit = permit;
-        if serve_client(&mut socket, member, lease).await.is_err() {
+        if serve_client(&mut socket, member, lease, roster, video)
+            .await
+            .is_err()
+        {
             tracing::debug!("voice signaling session closed");
         }
     });
+    if video {
+        response
+            .headers_mut()
+            .insert(VIDEO_HEADER, HeaderValue::from_static("1"));
+    }
     if let Some(mut value) = resume_key.and_then(|key| HeaderValue::from_str(&key).ok()) {
         value.set_sensitive(true);
         response.headers_mut().insert(RESUME_HEADER, value);
@@ -338,6 +355,8 @@ async fn serve_client(
     socket: &mut WebSocket,
     mut member: Participant,
     lease: Option<Lease>,
+    roster: bool,
+    video: bool,
 ) -> Result<()> {
     let hello = tokio::time::timeout(NEGOTIATION_TIMEOUT, read_signal(socket)).await??;
     ensure!(
@@ -354,10 +373,10 @@ async fn serve_client(
         )),
     )
     .await?;
-    let (peer, mut events) = create_peer(&member.sfu.network).await?;
+    let (peer, mut events) = create_peer(&member.sfu.network, video).await?;
     let resume = member.resume.take().map(|(_, receiver)| receiver);
     let result = tokio::select! {
-        result = run_session(socket, &member, peer.as_ref(), &mut events, resume) => result,
+        result = run_session(socket, &member, peer.as_ref(), &mut events, resume, (roster, video)) => result,
         () = lease_expired(&member.sfu.authorization, lease) => {
             tracing::info!("voice authorization ended");
             Ok(())
@@ -468,7 +487,7 @@ async fn sync_subscriptions(
             .await?
             .ok_or_else(|| anyhow!("missing voice downlink sender"))?;
         let packets = source.packets.subscribe();
-        let forwarding = tokio::spawn(forward(track, ssrc, packets, member.sfu.clone()));
+        let forwarding = tokio::spawn(forward(track, ssrc, packets, member.sfu.clone(), || true));
         subscriptions.insert(id, Subscription { sender, forwarding });
         changed = true;
     }
@@ -481,6 +500,7 @@ async fn run_session(
     peer: &dyn PeerConnection,
     events: &mut PeerEvents,
     mut resume: Option<mpsc::Receiver<WebSocket>>,
+    (roster, video_enabled): (bool, bool),
 ) -> Result<()> {
     peer.add_transceiver_from_kind(
         RtpCodecKind::Audio,
@@ -490,10 +510,38 @@ async fn run_session(
         }),
     )
     .await?;
+    if video_enabled {
+        peer.add_transceiver_from_kind(
+            RtpCodecKind::Audio,
+            Some(RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        for _ in SourceKind::ALL {
+            peer.add_transceiver_from_kind(
+                RtpCodecKind::Video,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        }
+    }
     let mut subscriptions = HashMap::new();
+    let mut video_subscriptions = HashMap::new();
+    let mut audio_subscriptions = HashMap::new();
+    let video_count = Arc::new(AtomicU64::new(1));
     let mut membership = member.sfu.membership.subscribe();
     let mut incoming = JoinSet::new();
     let mut publishing = false;
+    let mut sharing_audio = false;
+    let mut video_publishers = [false; 2];
+    let mut previous_catalog = None;
+    let mut intent_window = Instant::now();
+    let mut intents = 0;
     let mut offer_number = 0_u64;
     let mut keepalive = tokio::time::interval(Duration::from_secs(20));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -502,12 +550,24 @@ async fn run_session(
     let mut restart = false;
     let mut last_restart: Option<Instant> = None;
     let mut disconnected = None;
+    let mut previous_roster = None;
     let mut connection_check = tokio::time::interval(Duration::from_secs(1));
     connection_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         membership.borrow_and_update();
-        let changed = sync_subscriptions(member, peer, &mut subscriptions).await?;
+        let mut changed = sync_subscriptions(member, peer, &mut subscriptions).await?;
+        if video_enabled {
+            changed |= video::sync(
+                member,
+                peer,
+                &mut video_subscriptions,
+                &mut audio_subscriptions,
+                events.estimated_bitrate.clone(),
+                &video_count,
+            )
+            .await?;
+        }
         if restart || changed || offer_number == 0 {
             let options = if restart {
                 last_restart = Some(Instant::now());
@@ -528,8 +588,17 @@ async fn run_session(
             let response = tokio::time::timeout(NEGOTIATION_TIMEOUT, async {
                 loop {
                     let signal = read_signal(socket).await?;
-                    if !matches!(signal.payload, Some(Payload::VoiceRestart(_))) {
-                        return Ok::<_, anyhow::Error>(signal);
+                    match signal.payload {
+                        Some(Payload::VoiceRestart(_)) => {}
+                        Some(Payload::VideoIntent(intent)) if video_enabled => {
+                            video::limited_intent(
+                                member,
+                                intent,
+                                &mut intent_window,
+                                &mut intents,
+                            )?;
+                        }
+                        _ => return Ok::<_, anyhow::Error>(signal),
                     }
                 }
             })
@@ -545,17 +614,94 @@ async fn run_session(
             peer.set_remote_description(RTCSessionDescription::answer(answer.sdp)?)
                 .await?;
         }
+        if video_enabled {
+            let catalog = video::catalog(member);
+            if previous_catalog.as_ref() != Some(&catalog) {
+                send_signal(
+                    socket,
+                    Message::Binary(encode(
+                        String::new(),
+                        Payload::VideoCatalog(catalog.clone()),
+                    )),
+                )
+                .await?;
+                previous_catalog = Some(catalog);
+            }
+        }
+        if roster {
+            let mut users = member
+                .sfu
+                .rooms()
+                .get(&member.room)
+                .into_iter()
+                .flat_map(|room| room.values())
+                .filter_map(|source| source.user)
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>();
+            users.sort_unstable();
+            if previous_roster.as_ref() != Some(&users) {
+                send_signal(
+                    socket,
+                    Message::Binary(encode(
+                        String::new(),
+                        Payload::VoiceRoster(VoiceRoster {
+                            user_ids: users.clone(),
+                        }),
+                    )),
+                )
+                .await?;
+                previous_roster = Some(users);
+            }
+        }
 
         loop {
             tokio::select! {
                 update = membership.changed() => { update?; break; }
                 Some(track) = events.tracks.recv() => {
-                    if !publishing {
-                        publishing = true;
-                        incoming.spawn(publish(track, member.source.clone(), member.sfu.clone()));
+                    match track.kind().await {
+                        RtpCodecKind::Audio if video_enabled && track.stream_id().await == SHARE_AUDIO_UPLINK => {
+                            if !sharing_audio {
+                                sharing_audio = true;
+                                let (sfu, room, id) = (member.sfu.clone(), member.room.clone(), member.id);
+                                incoming.spawn(async move {
+                                    video::publish(track, sfu, room, id, video::Uplink::Audio).await;
+                                    video::Uplink::Audio
+                                });
+                            }
+                        }
+                        RtpCodecKind::Audio if !publishing => {
+                            publishing = true;
+                            let source = member.source.clone();
+                            let sfu = member.sfu.clone();
+                            incoming.spawn(async move {
+                                publish(track, source, sfu).await;
+                                video::Uplink::Voice
+                            });
+                        }
+                        RtpCodecKind::Video if video_enabled => {
+                            if let Some(kind) = SourceKind::from_uplink(&track.track_id().await)
+                                && !video_publishers[kind.index()]
+                            {
+                                video_publishers[kind.index()] = true;
+                                let sfu = member.sfu.clone();
+                                let room = member.room.clone();
+                                let id = member.id;
+                                incoming.spawn(async move {
+                                    video::publish(track, sfu, room, id, video::Uplink::Video(kind)).await;
+                                    video::Uplink::Video(kind)
+                                });
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ = incoming.join_next(), if !incoming.is_empty() => publishing = false,
+                Some(Ok(kind)) = incoming.join_next(), if !incoming.is_empty() => {
+                    match kind {
+                        video::Uplink::Voice => publishing = false,
+                        video::Uplink::Video(kind) => video_publishers[kind.index()] = false,
+                        video::Uplink::Audio => sharing_audio = false,
+                    }
+                }
                 changed = events.state.changed() => {
                     changed?;
                     if matches!(*events.state.borrow(), RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) {
@@ -565,10 +711,19 @@ async fn run_session(
                 next = socket.recv() => match next {
                     Some(Ok(Message::Pong(bytes))) if bytes.as_ref() == ping_id.to_be_bytes() => awaiting_pong = None,
                     Some(Ok(Message::Pong(_) | Message::Ping(_))) => {}
-                    Some(Ok(Message::Binary(bytes))) if matches!(decode(bytes.clone()).ok().and_then(|signal| signal.payload), Some(Payload::VoiceRestart(_))) => {
-                        if last_restart.is_none_or(|previous| previous.elapsed() >= Duration::from_secs(15)) {
-                            restart = true;
-                            break;
+                    Some(Ok(Message::Binary(bytes))) => {
+                        match decode(bytes)?.payload {
+                            Some(Payload::VoiceRestart(_)) => {
+                                if last_restart.is_none_or(|previous| previous.elapsed() >= Duration::from_secs(15)) {
+                                    restart = true;
+                                    break;
+                                }
+                            }
+                            Some(Payload::VideoIntent(intent)) if video_enabled => {
+                                video::limited_intent(member, intent, &mut intent_window, &mut intents)?;
+                                break;
+                            }
+                            _ => return Ok(()),
                         }
                     }
                     Some(Ok(_)) => return Ok(()),
@@ -686,10 +841,14 @@ async fn forward(
     ssrc: u32,
     mut packets: broadcast::Receiver<ForwardedPacket>,
     sfu: Arc<Sfu>,
+    enabled: impl Fn() -> bool,
 ) {
     loop {
         match packets.recv().await {
             Ok(mut packet) => {
+                if !enabled() {
+                    continue;
+                }
                 let remaining = MAX_PACKET_AGE.saturating_sub(packet.arriving.elapsed());
                 packet.packet.header.ssrc = ssrc;
                 packet.packet.header.payload_type = OPUS_PAYLOAD;

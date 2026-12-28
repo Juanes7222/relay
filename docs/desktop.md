@@ -11,6 +11,15 @@ Relay Desktop connects to the same control server, real-time text endpoint, and 
 
 Plain HTTP and WS are limited to loopback. Configure public endpoints with trusted TLS certificates. The server's HTTP or media-node credential never belongs in the desktop. A remembered Windows session uses Credential Manager. On other platforms the application requires sign-in after exit.
 
+## Sign in and manage connected accounts
+
+- Choose **Continue with** a provider. Relay opens your system browser and displays a pairing code. Enter that code on the Relay page, complete authorization, then return to the desktop. Use **Cancel** to end an unfinished attempt or **Open browser** to reopen it. Registration also requires a Relay username and invitation.
+- Use **Use an existing password** to sign in to a legacy account. Then open **Sessions** and use **Connect another account** to link another sign-in method while preserving your Relay identity. Relay may ask for recent verification with a linked provider or your existing password before changing authentication methods.
+- Check **Connect for profile integration only** when linking an account that should have no sign-in authority. Use **Import external profile** to collect selected provider-supported fields, and choose explicitly whether to apply them to the Relay profile. Use the visibility checkbox to share the association with people in shared communities.
+- Right-click a member and choose **View profile** to see the external accounts they have shared.
+
+Provider availability depends on the [instance configuration](federated-identity.md). Start a new attempt after an expired or denied callback. Use another enabled sign-in method if a provider is temporarily unavailable.
+
 ## Community and chat
 
 - Choose a community in the sidebar to switch its text and voice channels.
@@ -26,6 +35,7 @@ Text stays local until authentication and channel visibility are revalidated. A 
 ## Calls and preferences
 
 - Click a voice channel to join. The call starts with the microphone closed. Use **Enable mic** to start capture for the current call. **Mic off** closes capture. **Mute** blocks transmission, and **Deafen** silences playback and blocks transmission. The red phone icon ends the call. Hover over an icon for its label.
+- Open **Capture sources** in the voice room to preview and share a camera, display, or window. Use **Watch** for a remote stream. The call bar shows active local video and provides stop controls. The [video guide](video.md) covers quality profiles, audio scope, and supported hardware.
 - The call controls stay available while you read or send text. Selecting a different voice channel switches the call. Click the room name in the call bar to return to the participants. A speaking indicator follows audible sources. Each remote participant has a separate volume slider. Right-click a participant in the room or either sidebar to adjust their volume or mute them locally. Right-click the audio controls for microphone, Push-to-Talk and device settings. The activity icon toggles connection diagnostics.
 - In **Preferences → Audio & shortcuts**, select a microphone and playback device, or choose **Off** for either direction. **Current system output** pins the initially selected device. **Follow system output** opts into following system changes. A missing pinned device is retried without opening another device. Noise suppression is on by default and acoustic echo cancellation is opt-in.
 - Windows Push-to-Talk registers the chosen shortcut globally. The default is F8. A conflicting shortcut produces an error and microphone transmission remains gated while Push-to-Talk is enabled. Reconnect resets the held-key state.

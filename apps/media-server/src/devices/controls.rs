@@ -59,9 +59,10 @@ pub struct AudioState {
     pub overruns: u64,
     pub playout: crate::audio::AudioStats,
     pub participants: Vec<String>,
+    pub audible: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct AudioDevice {
     pub id: DeviceId,
     pub name: String,

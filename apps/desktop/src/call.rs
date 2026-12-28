@@ -80,7 +80,14 @@ pub fn start(
     let task = Task::batch([
         Task::run(stream, move |event| Message::Call(id, event)),
         Task::perform(
-            run(url, provider, controls.clone(), stopping, events, video.clone()),
+            run(
+                url,
+                provider,
+                controls.clone(),
+                stopping,
+                events,
+                video.clone(),
+            ),
             move |()| Message::CallStopped(id),
         ),
     ]);
@@ -142,12 +149,22 @@ async fn run(
                 };
                 if ready {
                     let started = Instant::now();
-                    let keep = active(session, packets, &controls, &mut stopping, &events, video.subscribe()).await;
+                    let keep = active(
+                        session,
+                        packets,
+                        &controls,
+                        &mut stopping,
+                        &events,
+                        video.subscribe(),
+                    )
+                    .await;
                     video.send_modify(|request| {
                         request.capture = [None, None];
                         request.watching.clear();
                     });
-                    let _ = events.send(Event::Video(video::Event::Available(false))).await;
+                    let _ = events
+                        .send(Event::Video(video::Event::Available(false)))
+                        .await;
                     if !keep {
                         return;
                     }
@@ -196,9 +213,16 @@ async fn active(
     let (output, mut encoded) = mpsc::channel::<devices::CapturedVoice>(3);
     let (quality, receiver) = watch::channel(NetworkStats::default());
     let (stop_video, video_stopping) = watch::channel(false);
-    let video_worker = session.take_video().map(|video| tokio::spawn(video::run(
-        video, video_request, quality.subscribe(), events.clone(), video_stopping,
-    )));
+    let video_worker = session.take_video().map(|video| {
+        tokio::spawn(video::run(
+            video,
+            video_request,
+            quality.subscribe(),
+            controls.state(),
+            events.clone(),
+            video_stopping,
+        ))
+    });
     let stop = stop_audio.clone();
     let controls_for_audio = controls.clone();
     let mut worker = tokio::task::spawn_blocking(move || {

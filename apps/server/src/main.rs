@@ -5,6 +5,7 @@ mod credentials;
 mod database;
 mod domain;
 mod error;
+mod federation;
 mod health;
 mod identity;
 mod invitations;
@@ -77,6 +78,16 @@ async fn serve(pool: PgPool) -> Result<()> {
         .await
         .map_err(|_| anyhow!("could not initialize password hashing"))?;
     app.turn = voice::TurnIssuer::from_env()?.map(std::sync::Arc::new);
+    app.federation = federation::from_env().map(std::sync::Arc::new);
+    app.legacy_registration = match env::var("RELAY_LEGACY_REGISTRATION").as_deref() {
+        Ok("true") => true,
+        Ok("false") => false,
+        Err(env::VarError::NotPresent) => app.federation.is_none(),
+        _ => {
+            tracing::warn!("invalid RELAY_LEGACY_REGISTRATION, disabling password registration");
+            false
+        }
+    };
     if app.turn.is_some() && media.is_none() {
         bail!("TURN credential issuance requires the media authorization listener");
     }

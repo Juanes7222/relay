@@ -14,6 +14,7 @@ message Envelope {
     VoiceOffer voice_offer = 12;
     VoiceAnswer voice_answer = 13;
     VoiceRestart voice_restart = 14;
+    VoiceRoster voice_roster = 15;
     SubscribeText subscribe_text = 20;
     UnsubscribeText unsubscribe_text = 21;
     TextSubscription text_subscription = 22;
@@ -24,6 +25,8 @@ message Envelope {
     TextHistory text_history = 27;
     TextPresence text_presence = 28;
     RealtimeError realtime_error = 29;
+    VideoIntent video_intent = 30;
+    VideoCatalog video_catalog = 31;
   }
 }
 
@@ -47,6 +50,41 @@ message VoiceAnswer {
 
 // Requests a fresh ICE negotiation from the SFU.
 message VoiceRestart {}
+
+// Current occupants of the authorized voice room. Sent only to clients
+// requesting roster support during their WebSocket upgrade.
+message VoiceRoster {
+  repeated string user_ids = 1;
+}
+
+enum VideoSourceKind {
+  VIDEO_SOURCE_KIND_UNSPECIFIED = 0;
+  VIDEO_SOURCE_KIND_CAMERA = 1;
+  VIDEO_SOURCE_KIND_SCREEN = 2;
+}
+
+// Complete desired state on a video-capable voice connection.
+message VideoIntent {
+  bool camera = 1;
+  bool screen = 2;
+  repeated uint64 subscriptions = 3;
+  bool screen_audio = 4;
+}
+
+message VideoPublication {
+  uint64 id = 1;
+  string user_id = 2;
+  VideoSourceKind kind = 3;
+  bool local = 4;
+  // Populated only for the publisher.
+  uint32 viewers = 5;
+  bool has_audio = 6;
+}
+
+// Ephemeral snapshot scoped to an authorized room.
+message VideoCatalog {
+  repeated VideoPublication publications = 1;
+}
 
 message SubscribeText {
   string channel_id = 1;

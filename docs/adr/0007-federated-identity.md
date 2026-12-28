@@ -1,0 +1,23 @@
+# 0007 Federated identity and external accounts
+
+Status **Accepted**
+
+## Context
+
+Relay needs passwordless access and explicit connections to third-party accounts. Relay already owns the user IDs, invitations and sessions that authorize REST, real-time messaging and the media plane. Discord uses OAuth 2.0 for the identity endpoint, Google and generic issuers use OpenID Connect, and Steam web sign-in uses OpenID 2.0.
+
+## Decision
+
+- Preserve the Relay UUID and store external associations separately. The authority and verified subject form the unique external identity. PostgreSQL enforces that one external identity has one owner. Invitation redemption, registration, identity association and Relay session creation are atomic. Matching email, display name or handle does not affect ownership.
+- Reuse Relay's opaque 30-day bearer sessions. Permit legacy credentials to coexist with provider connections. A passwordless account has a null password hash. Linking requires a recent proof of the existing Relay account and a fresh proof of the external identity. Disabling and unlinking sign-in methods require recent verification. The account row serializes eligibility and session issuance, and any alternative must have a configured provider or a legacy password.
+- Use the system browser and pair it with the desktop attempt. The desktop opens a server-generated URL, then the user enters the pairing code displayed in Relay. The server binds the provider callback to both state and a short-lived browser cookie. The desktop retrieves the result over the control origin with an independent proof. Authenticated operations also check the initiating session at completion. A browser callback cannot issue a desktop session or change the account on its own.
+- Use S256 PKCE for OAuth and OIDC. Relay validates discovery metadata against the configured issuer. The OAuth client library handles code exchange, and the JWT library uses AWS-LC for ID token signature verification. Relay also checks issuer, audience, expiry, nonce, and any access token hash. Steam assertions must match the configured callback, contain the required signed fields, pass timestamp and replay checks, and be confirmed by Steam over HTTPS. The server uses only configured providers, rejects HTTP or redirects in provider back-channel requests, and bounds attempt lifetimes and response sizes.
+- Keep account ownership, sign-in eligibility, profile consent, visibility and Relay profile fields independent. Provider credentials stay server-side and exchanged tokens are discarded. Profile import requests only the provider permissions needed for the snapshot. Future providers or capabilities can extend these boundaries when they have concrete requirements for consent, token retention or other data.
+
+## Alternatives considered
+
+An embedded browser would place the provider interaction inside the desktop credential boundary. A native URI callback or a local listener would need platform registration and additional routing. A provider ID as a primary key would put provider availability and subject lifecycle in the business domain. Matching email to migrate old accounts would permit account association without proof of the existing account.
+
+## Consequences
+
+Administrators configure providers per deployment and keep a consistent HTTPS callback origin. Existing sessions survive provider outages. Disabling an external credential affects future sign-ins through that credential. Session revocation retains the existing REST, real-time and media rules. A configured alternate provider can be unavailable during an outage, so users benefit from independent alternatives. Use the [operator guide](../federated-identity.md) for setup, migration and deployment validation.

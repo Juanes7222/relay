@@ -1,5 +1,8 @@
 //! Headless client for Relay's authenticated realtime control endpoint.
 
+pub mod control;
+pub mod federation;
+
 use std::{
     collections::{HashMap, VecDeque},
     net::IpAddr,
@@ -59,6 +62,7 @@ pub struct Client {
 impl Client {
     /// Start a worker for the full realtime endpoint URL. Plain WebSockets are allowed on loopback.
     pub fn start(endpoint: &str, token: &str) -> Result<Self> {
+        control::initialize_tls();
         let uri = endpoint
             .parse::<http::Uri>()
             .context("invalid realtime endpoint")?;

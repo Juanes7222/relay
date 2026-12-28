@@ -543,7 +543,16 @@ pub(super) fn sessions(app: &App) -> View<'_> {
         content = content.push(text("Session list is unavailable.").size(13));
     }
     scrollable(
-        container(column![section(content.into())].padding(20).max_width(820)).center_x(Fill),
+        container(
+            column![
+                section(content.into()),
+                section(super::federation::connected_accounts(app))
+            ]
+            .spacing(16)
+            .padding(20)
+            .max_width(820),
+        )
+        .center_x(Fill),
     )
     .direction(vertical_scroll())
     .height(Length::Fill)

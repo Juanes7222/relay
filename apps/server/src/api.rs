@@ -26,6 +26,8 @@ pub(crate) struct App {
     pub(crate) media_key: Option<[u8; 32]>,
     pub(crate) realtime: Arc<crate::realtime::Hub>,
     pub(crate) turn: Option<Arc<crate::voice::TurnIssuer>>,
+    pub(crate) federation: Option<Arc<crate::federation::Federation>>,
+    pub(crate) legacy_registration: bool,
     requests: Arc<Semaphore>,
 }
 
@@ -36,6 +38,8 @@ impl App {
             media_key,
             realtime: Arc::new(crate::realtime::Hub::default()),
             turn: None,
+            federation: None,
+            legacy_registration: true,
             passwords: Arc::new(PasswordWork::new().await?),
             requests: Arc::new(Semaphore::new(64)),
         })
@@ -47,6 +51,7 @@ pub(crate) fn public(app: App) -> Router {
         .nest(
             "/api/v1",
             crate::identity::routes()
+                .merge(crate::federation::routes())
                 .merge(crate::communities::routes())
                 .merge(crate::voice::routes())
                 .merge(crate::realtime::routes()),

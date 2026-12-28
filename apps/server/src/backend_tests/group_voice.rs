@@ -9,6 +9,10 @@ use relay_media_server::{
     audio::{FRAME_SAMPLES, Mixer, VoiceEncoder},
     client::{VoicePacket, VoiceSession},
     server::Sfu,
+    video::{
+        SourceKind,
+        codec::{ProfilePreset, SoftwareDecoder, SoftwareEncoder},
+    },
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -86,6 +90,20 @@ async fn counts(node: &Sfu, rooms: usize, participants: usize) {
     })
     .await
     .unwrap_or_else(|_| panic!("unexpected SFU state: {:?}", node.stats()));
+}
+
+async fn roster(peer: &VoiceSession, identities: &[&str]) {
+    let mut expected = identities.to_vec();
+    expected.sort_unstable();
+    let mut members = peer.roster();
+    time::timeout(Duration::from_secs(5), async {
+        members
+            .wait_for(|current| current == &expected)
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("unexpected voice roster");
 }
 
 async fn audio_flow(
@@ -205,10 +223,12 @@ async fn account_voice_room_admission_resume_and_revocation() {
     let other_url = format!("ws://{media}/voice/{other_id}");
     let grant = provider(&owner, room_id).issue().await.unwrap();
 
-    assert!(matches!(
-        provider(&outsider, room_id).issue().await,
-        Err(AdmissionError::Denied)
-    ));
+    let denied =
+        VoiceSession::connect_account_with_video(&url, &provider(&outsider, room_id), &network)
+            .await;
+    assert!(
+        matches!(denied, Err(error) if matches!(error.downcast_ref(), Some(AdmissionError::Denied)))
+    );
     assert!(matches!(
         provider(&members[0], other_id).issue().await,
         Err(AdmissionError::Denied)
@@ -233,7 +253,7 @@ async fn account_voice_room_admission_resume_and_revocation() {
 
     let (route, available, mut accepted, proxy_task) = proxy(media).await;
     let mut first = ready(
-        VoiceSession::connect_account(
+        VoiceSession::connect_account_with_video(
             &format!("ws://{route}/voice/{room_id}"),
             &provider(&members[0], room_id),
             &network,
@@ -248,6 +268,10 @@ async fn account_voice_room_admission_resume_and_revocation() {
     .await;
     counts(&node, 2, 3).await;
     let owner_id = value(&owner["user"], "id");
+    let first_id = value(&members[0]["user"], "id");
+    let second_id = value(&members[1]["user"], "id");
+    roster(&first.0, &[owner_id, first_id]).await;
+    roster(&other.0, &[owner_id]).await;
     let latency = audio_flow(&owner_peer.0, &mut first.1, owner_id).await;
     assert!(other.1.try_recv().is_err());
     println!("account voice first decoded PCM: {latency:?}");
@@ -268,10 +292,13 @@ async fn account_voice_room_admission_resume_and_revocation() {
     );
 
     // A new publisher forces negotiation on the signaling connection that resumed.
-    let mut second =
-        ready(VoiceSession::connect_account(&url, &provider(&members[1], room_id), &network).await)
-            .await;
+    let mut second = ready(
+        VoiceSession::connect_account_with_video(&url, &provider(&members[1], room_id), &network)
+            .await,
+    )
+    .await;
     counts(&node, 2, 4).await;
+    roster(&first.0, &[owner_id, first_id, second_id]).await;
     while first.1.try_recv().is_ok() {}
     audio_flow(&second.0, &mut first.1, value(&members[1]["user"], "id")).await;
     audio_flow(&owner_peer.0, &mut second.1, owner_id).await;
@@ -290,6 +317,70 @@ async fn account_voice_room_admission_resume_and_revocation() {
     while second.1.try_recv().is_ok() {}
     audio_flow(&owner_peer.0, &mut second.1, owner_id).await;
 
+    let first_video = first.0.take_video().unwrap();
+    let mut second_video = second.0.take_video().unwrap();
+    first_video.set_intent(false, true, Vec::new());
+    let screen_id = time::timeout(
+        Duration::from_secs(4),
+        second_video.catalog.wait_for(|catalog| {
+            catalog
+                .publications
+                .iter()
+                .any(|p| p.user_id == first_id && p.kind == SourceKind::Screen.wire() as i32)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .publications[0]
+        .id;
+    second_video.set_intent(false, false, vec![screen_id]);
+    let mut demand = first_video.catalog.clone();
+    time::timeout(
+        Duration::from_secs(4),
+        demand.wait_for(|catalog| {
+            catalog
+                .publications
+                .iter()
+                .any(|p| p.local && p.id == screen_id && p.viewers == 1)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let quality = ProfilePreset::Economy.quality();
+    let mut encoder = SoftwareEncoder::new(quality, SourceKind::Screen).unwrap();
+    let pixels = [30, 100, 190, 255].repeat(320 * 180);
+    let frames = tokio::spawn(async move {
+        let mut tick = time::interval(quality.interval());
+        for _ in 0..24 {
+            tick.tick().await;
+            let at = Instant::now();
+            let frame = encoder.encode_rgba(&pixels, 320, 180, false).unwrap();
+            first_video
+                .publisher
+                .publish(SourceKind::Screen, frame, at, quality.interval())
+                .await
+                .unwrap();
+        }
+    });
+    let mut remote_video = time::timeout(Duration::from_secs(4), second_video.incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut decoder = SoftwareDecoder::new().unwrap();
+    time::timeout(Duration::from_secs(4), async {
+        loop {
+            let frame = remote_video.next_frame().await.unwrap();
+            if let Some(image) = decoder.decode(&frame.data).unwrap() {
+                assert_eq!((image.width, image.height), (320, 180));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
     let member_id = value(&members[0]["user"], "id");
     let started = Instant::now();
     fixture
@@ -302,6 +393,17 @@ async fn account_voice_room_admission_resume_and_revocation() {
         )
         .await;
     counts(&node, 2, 3).await;
+    frames.abort();
+    time::timeout(
+        Duration::from_secs(4),
+        second_video
+            .catalog
+            .wait_for(|catalog| catalog.publications.iter().all(|p| p.id != screen_id)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    roster(&second.0, &[owner_id, second_id]).await;
     assert!(matches!(
         provider(&members[0], room_id).issue().await,
         Err(AdmissionError::Denied)

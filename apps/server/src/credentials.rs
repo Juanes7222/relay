@@ -34,24 +34,17 @@ pub(crate) fn token_hash(token: &str) -> Option<[u8; 32]> {
 
 pub(crate) struct PasswordWork {
     slots: Arc<Semaphore>,
-    attempts: Mutex<VecDeque<(Instant, String)>>,
+    attempts: RateLimit,
     pub(crate) dummy_hash: String,
 }
 
-impl PasswordWork {
-    pub(crate) async fn new() -> Result<Self> {
-        let mut work = Self {
-            slots: Arc::new(Semaphore::new(4)),
-            attempts: Mutex::new(VecDeque::new()),
-            dummy_hash: String::new(),
-        };
-        work.dummy_hash = work.hash(new_token()?.0).await?;
-        Ok(work)
-    }
+#[derive(Default)]
+pub(crate) struct RateLimit(Mutex<VecDeque<(Instant, String)>>);
 
-    pub(crate) fn rate_limit(&self, key: String) -> Result<()> {
+impl RateLimit {
+    pub(crate) fn check(&self, key: String) -> Result<()> {
         let now = Instant::now();
-        let mut attempts = self.attempts.lock().map_err(|_| ApiError::Internal)?;
+        let mut attempts = self.0.lock().map_err(|_| ApiError::Internal)?;
         while attempts
             .front()
             .is_some_and(|(time, _)| now.duration_since(*time) >= Duration::from_secs(60))
@@ -69,6 +62,22 @@ impl PasswordWork {
         }
         attempts.push_back((now, key));
         Ok(())
+    }
+}
+
+impl PasswordWork {
+    pub(crate) async fn new() -> Result<Self> {
+        let mut work = Self {
+            slots: Arc::new(Semaphore::new(4)),
+            attempts: RateLimit::default(),
+            dummy_hash: String::new(),
+        };
+        work.dummy_hash = work.hash(new_token()?.0).await?;
+        Ok(work)
+    }
+
+    pub(crate) fn rate_limit(&self, key: String) -> Result<()> {
+        self.attempts.check(key)
     }
 
     pub(crate) async fn hash(&self, password: String) -> Result<String> {

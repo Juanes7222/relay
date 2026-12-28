@@ -292,6 +292,7 @@ pub fn run(
                 overruns,
                 playout: mixer.stats(),
                 participants: mixer.active_sources().map(str::to_owned).collect(),
+                audible: mixer.audible_sources(now).map(str::to_owned).collect(),
             });
             next_meter = now + Duration::from_millis(100);
         }

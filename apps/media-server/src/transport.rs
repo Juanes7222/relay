@@ -7,12 +7,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::video::feedback::KeyframeFeedback;
 use anyhow::{Context, Result};
 use rtc::{
-    interceptor::{BandwidthEstimator, Gcc, PacketReport},
+    interceptor::{
+        BandwidthEstimator, Gcc, NackGeneratorBuilder, NackResponderBuilder, PacketReport, Slot,
+    },
     media_stream::MediaStreamTrack,
     rtp_transceiver::rtp_sender::{
-        RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+        RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RTCRtpRtxParameters,
+        RtpCodecKind,
     },
 };
 use tokio::sync::{mpsc, watch};
@@ -29,6 +33,8 @@ use webrtc::{
 
 pub const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const OPUS_PAYLOAD: u8 = 111;
+pub(crate) const H264_PAYLOAD: u8 = 102;
+const H264_RTX_PAYLOAD: u8 = 121;
 
 pub(crate) fn initialize_tls() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
@@ -157,7 +163,10 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 
-pub async fn create_peer(network: &MediaNetwork) -> Result<(Arc<dyn PeerConnection>, PeerEvents)> {
+pub async fn create_peer(
+    network: &MediaNetwork,
+    video: bool,
+) -> Result<(Arc<dyn PeerConnection>, PeerEvents)> {
     network.validate()?;
     initialize_tls();
     let mut media = MediaEngine::default();
@@ -168,12 +177,51 @@ pub async fn create_peer(network: &MediaNetwork) -> Result<(Arc<dyn PeerConnecti
         },
         RtpCodecKind::Audio,
     )?;
-    let registry = register_default_interceptors(Registry::new(), &mut media)?;
+    if video {
+        media.register_codec(
+            rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters {
+                rtp_codec: h264_codec(),
+                payload_type: H264_PAYLOAD,
+            },
+            RtpCodecKind::Video,
+        )?;
+        media.register_codec(
+            rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: "video/rtx".into(),
+                    clock_rate: 90_000,
+                    sdp_fmtp_line: format!("apt={H264_PAYLOAD}"),
+                    ..Default::default()
+                },
+                payload_type: H264_RTX_PAYLOAD,
+            },
+            RtpCodecKind::Video,
+        )?;
+    }
+    let mut registry = register_default_interceptors(Registry::new(), &mut media)?;
+    if video {
+        registry = registry
+            .with(
+                Slot::NackGenerator,
+                NackGeneratorBuilder::new()
+                    .with_interval(Duration::from_millis(20))
+                    .build(),
+            )
+            .with(
+                Slot::NackResponder,
+                NackResponderBuilder::new().with_size(128).build(),
+            )
+            .with(Slot::from(14_000), KeyframeFeedback::default());
+    }
     let estimated_bitrate = Arc::new(AtomicU64::new(0));
     let registry = configure_congestion_control(
         registry,
         ObservedGcc {
-            estimator: Gcc::default(),
+            estimator: if video {
+                Gcc::new(1_100_000., 32_000., 12_000_000.)
+            } else {
+                Gcc::default()
+            },
             bitrate: estimated_bitrate.clone(),
         },
         CongestionFeedback::Twcc,
@@ -249,6 +297,38 @@ pub fn audio_track(stream: String) -> MediaStreamTrack {
                 ..Default::default()
             },
             codec: opus_codec(),
+            ..Default::default()
+        }],
+    )
+}
+
+fn h264_codec() -> RTCRtpCodec {
+    RTCRtpCodec {
+        mime_type: "video/H264".into(),
+        clock_rate: 90_000,
+        channels: 0,
+        sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e028"
+            .into(),
+        rtcp_feedback: Vec::new(),
+    }
+}
+
+pub(crate) fn video_track(stream: String, id: String) -> MediaStreamTrack {
+    let ssrc = rand::random_range(1..(1_u32 << 31));
+    MediaStreamTrack::new(
+        stream,
+        id,
+        "Video".into(),
+        RtpCodecKind::Video,
+        vec![RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(ssrc),
+                rtx: Some(RTCRtpRtxParameters {
+                    ssrc: ssrc | (1_u32 << 31),
+                }),
+                ..Default::default()
+            },
+            codec: h264_codec(),
             ..Default::default()
         }],
     )
