@@ -4301,6 +4301,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "swash",
  "tempfile",
  "time",
  "tiny-skia",

@@ -460,6 +460,10 @@ impl App {
                             profile: Profile {
                                 origin: waiting.api.origin().into(),
                                 voice_origin,
+                                setup: super::ProfileSetup::provisional_username(
+                                    &login.user.username,
+                                )
+                                .then_some(super::ProfileSetup::ChooseUsername),
                                 user: login.user,
                                 session: login.session,
                             },

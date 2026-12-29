@@ -36,6 +36,10 @@ pub enum Action {
         call_id: u64,
         action: voice_shortcuts::Action,
     },
+    #[cfg(windows)]
+    RecordVoiceShortcut(voice_shortcuts::Action),
+    #[cfg(windows)]
+    RecordHoldToTalk,
 }
 
 #[cfg(windows)]
@@ -59,6 +63,7 @@ mod native {
         pressed: bool,
         call_id: Option<u64>,
         voice_keys: HashMap<voice_shortcuts::Action, HotKey>,
+        recording: bool,
     }
 
     pub struct Platform {
@@ -76,6 +81,23 @@ mod native {
                 let Ok(mut shortcut) = handler.lock() else {
                     return;
                 };
+                if shortcut.recording {
+                    if event.state == HotKeyState::Pressed {
+                        let captured = if shortcut.current.is_some_and(|key| key.id() == event.id) {
+                            Some(Action::RecordHoldToTalk)
+                        } else {
+                            shortcut
+                                .voice_keys
+                                .iter()
+                                .find(|(_, key)| key.id() == event.id)
+                                .map(|(&action, _)| Action::RecordVoiceShortcut(action))
+                        };
+                        if let Some(captured) = captured {
+                            let _ = actions.try_send(captured);
+                        }
+                    }
+                    return;
+                }
                 if shortcut.current.is_some_and(|key| key.id() == event.id) {
                     let pressed = event.state == HotKeyState::Pressed;
                     if pressed != shortcut.pressed {
@@ -98,6 +120,18 @@ mod native {
                 tray,
                 keys: GlobalHotKeyManager::new().ok(),
                 shortcut,
+            }
+        }
+
+        pub fn record_voice_shortcut(&self, recording: bool) {
+            if let Ok(mut state) = self.shortcut.lock()
+                && state.recording != recording
+            {
+                state.recording = recording;
+                state.pressed = false;
+                if let Some(controls) = state.target.as_ref().and_then(Weak::upgrade) {
+                    controls.set_talk_key(false);
+                }
             }
         }
 
@@ -268,6 +302,7 @@ mod native {
             false
         }
         pub fn target(&self, _: Option<(u64, &Arc<AudioControls>)>) {}
+        pub fn record_voice_shortcut(&self, _: bool) {}
         pub fn has_global_voice_shortcut(&self, _: voice_shortcuts::Action) -> bool {
             false
         }
@@ -294,3 +329,58 @@ mod native {
 }
 
 pub use native::{Platform, notify};
+
+#[cfg(windows)]
+pub(crate) use keyboard::{shortcut_symbol, shortcut_symbol_label};
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod keyboard {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MAPVK_VK_TO_CHAR, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, VK_OEM_1, VK_OEM_2, VK_OEM_3,
+        VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_102, VK_OEM_COMMA, VK_OEM_MINUS,
+        VK_OEM_PERIOD, VK_OEM_PLUS,
+    };
+
+    // These virtual keys are the ones used by global-hotkey for these names.
+    const OEM_KEYS: &[(u16, &str)] = &[
+        (VK_OEM_1, "Semicolon"),
+        (VK_OEM_2, "Slash"),
+        (VK_OEM_3, "Backquote"),
+        (VK_OEM_4, "BracketLeft"),
+        (VK_OEM_5, "Backslash"),
+        (VK_OEM_6, "BracketRight"),
+        (VK_OEM_7, "Quote"),
+        (VK_OEM_102, "IntlBackslash"),
+        (VK_OEM_COMMA, "Comma"),
+        (VK_OEM_MINUS, "Minus"),
+        (VK_OEM_PERIOD, "Period"),
+        (VK_OEM_PLUS, "Equal"),
+    ];
+
+    pub(crate) fn shortcut_symbol(scan: u32, _: &'static str) -> Option<&'static str> {
+        // Translate on the UI thread using the active keyboard layout. This API takes no pointers.
+        let vk = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) };
+        OEM_KEYS
+            .iter()
+            .find(|(key, _)| u32::from(*key) == vk)
+            .map(|(_, name)| *name)
+    }
+
+    pub(crate) fn shortcut_symbol_label(name: &str) -> Option<char> {
+        let (vk, _) = OEM_KEYS.iter().find(|(_, key)| *key == name)?;
+        // Mask off the dead-key flag. This lookup does not alter keyboard state.
+        let value = unsafe { MapVirtualKeyW(u32::from(*vk), MAPVK_VK_TO_CHAR) };
+        char::from_u32(value & 0xffff).filter(|symbol| !symbol.is_control())
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn shortcut_symbol(_: u32, name: &'static str) -> Option<&'static str> {
+    Some(name)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn shortcut_symbol_label(_: &str) -> Option<char> {
+    None
+}

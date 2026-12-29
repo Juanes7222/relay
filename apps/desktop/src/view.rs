@@ -1,5 +1,6 @@
 mod art;
 mod chat;
+mod community;
 mod context;
 mod discovery;
 mod federation;
@@ -38,7 +39,11 @@ use identity::avatar;
 use scenery::landscape;
 use settings::{manage, preferences, sessions};
 use style::*;
+#[cfg(any(windows, test))]
+pub(crate) use style::{HEADPHONE_OFF, MIC_OFF, VOLUME_X};
 pub use style::{palette_theme, theme};
+#[cfg(any(windows, test))]
+pub(crate) use voice::audio_badges;
 
 type View<'a> = Element<'a, Message>;
 
@@ -59,13 +64,15 @@ pub fn view(app: &App) -> View<'_> {
     if app.account.is_none() {
         return login(app);
     }
+    if app.profile_setup().is_some() {
+        return identity::setup(app);
+    }
     let body = match app.pane {
         Pane::Chat => chat::conversation(app),
         Pane::Voice => voice::room(app),
-        Pane::Manage | Pane::Channels | Pane::Commands | Pane::Members | Pane::JoinCommunity => {
-            manage(app)
-        }
-        Pane::Preferences | Pane::Appearance => preferences(app),
+        Pane::Manage | Pane::Channels | Pane::Commands | Pane::Members => manage(app),
+        Pane::JoinCommunity => community::add(app),
+        Pane::Preferences | Pane::Shortcuts | Pane::Appearance | Pane::Desktop => preferences(app),
         Pane::Profile | Pane::Connections | Pane::Sessions => sessions(app),
         Pane::Discover => discovery::page(app),
     };
@@ -503,18 +510,36 @@ fn navigation(app: &App) -> View<'_> {
     };
     let selected = app.selected_community();
     let name = selected.map_or("Communities", |c| c.name.as_str());
-    let top = row![
-        logo(app),
-        Space::new().width(Fill),
-        tool(
+    let add = Message::Pane(Pane::JoinCommunity);
+    let add_tone = if app.pane == Pane::JoinCommunity {
+        Tone::Selected
+    } else {
+        Tone::Quiet
+    };
+    let add_button = if compact(app) {
+        tool(app, PLUS, "Create or join a community", add, add_tone)
+    } else {
+        control(
             app,
-            PLUS,
-            "Create or join a community",
-            Message::Pane(Pane::JoinCommunity),
-            Tone::Quiet
+            button(
+                row![
+                    icon(PLUS).size(15),
+                    text("Create or join").size(13).font(MEDIUM)
+                ]
+                .align_y(Alignment::Center)
+                .spacing(4),
+            )
+            .padding([7, 8])
+            .on_press(add),
+            if app.pane == Pane::JoinCommunity {
+                add_tone
+            } else {
+                Tone::Subtle
+            },
+            Effect::Control,
         )
-    ]
-    .align_y(Alignment::Center);
+    };
+    let top = row![logo(app), Space::new().width(Fill), add_button].align_y(Alignment::Center);
     let mut selector = column![].width(Fill);
     if !compact(app) && selected.is_some() {
         selector = selector.push(
@@ -531,7 +556,7 @@ fn navigation(app: &App) -> View<'_> {
         container(
             row![
                 identity::community_icon(app, selected.and_then(|c| c.picture_id), 26.),
-                heading(name, 16).width(Fill),
+                clipped_name(name, 16),
                 art::disclosure(app.show_communities, app.motion_enabled())
             ]
             .align_y(Alignment::Center)
@@ -577,19 +602,47 @@ fn navigation(app: &App) -> View<'_> {
     let channels = app
         .community
         .and_then(|id| account.catalog.channels.get(&id));
+    let manager = app.community_role() >= Some(Role::Admin);
     for kind in [Kind::Text, Kind::Voice] {
-        let label = if kind == Kind::Text {
-            "Text channels"
-        } else {
-            "Voice rooms"
+        if selected.is_none() {
+            break;
+        }
+        let (label, create) = match kind {
+            Kind::Text => ("Text channels", "Add text channel"),
+            Kind::Voice => ("Voice rooms", "Add voice room"),
         };
+        let mut group =
+            row![quiet(label).font(BOLD).size(13).width(Fill)].align_y(Alignment::Center);
+        let mut group_channels = channels
+            .into_iter()
+            .flatten()
+            .filter(|ch| ch.kind == kind)
+            .peekable();
+        let populated = group_channels.peek().is_some();
+        if manager && populated {
+            group = group.push(
+                tooltip(
+                    button(icon(PLUS).size(16).width(26).height(26))
+                        .padding(0)
+                        .style(paint(Tone::Quiet))
+                        .on_press(Message::NewChannel(kind)),
+                    text(create).size(13),
+                    tooltip::Position::FollowCursor,
+                )
+                .style(plate)
+                .padding(8),
+            );
+        }
         items = items.push(
-            container(quiet(label.to_uppercase()).font(BOLD).size(11))
-                .padding(iced::Padding::new(9.).top(18.).bottom(4.)),
+            container(group).padding(
+                iced::Padding::default()
+                    .left(10.)
+                    .right(6.)
+                    .top(15.)
+                    .bottom(3.),
+            ),
         );
-        let mut empty = true;
-        for channel in channels.into_iter().flatten().filter(|ch| ch.kind == kind) {
-            empty = false;
+        for channel in group_channels {
             let joined = app
                 .call
                 .as_ref()
@@ -626,19 +679,23 @@ fn navigation(app: &App) -> View<'_> {
                     {
                         let mut participant = row![
                             avatar(app, id, 21.),
-                            quiet(member.display_name.as_ref().unwrap_or(&member.username))
+                            clipped_name(
+                                member.display_name.as_ref().unwrap_or(&member.username),
+                                13
+                            )
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center);
-                        let speaking = if member.user_id == account.profile.user.id {
+                        let local = member.user_id == account.profile.user.id;
+                        let speaking = if local {
                             call.local_speaking()
                         } else {
                             call.audible(id)
                         };
-                        if call.gains.get(id) == Some(&0.) {
-                            participant =
-                                participant.push(icon(VOLUME_X).size(14).style(text::danger));
-                        } else if speaking {
+                        for glyph in voice::audio_badges(call, id, local).into_iter().flatten() {
+                            participant = participant.push(voice::badge(glyph, 14));
+                        }
+                        if speaking {
                             participant =
                                 participant.push(icon(AUDIO_LINES).size(14).style(text::success));
                         }
@@ -650,9 +707,28 @@ fn navigation(app: &App) -> View<'_> {
                 }
             }
         }
-        if empty {
-            items = items.push(container(quiet("None yet")).padding([5, 10]));
+        if !populated {
+            if manager {
+                items = items.push(nav_item(
+                    app,
+                    PLUS,
+                    create,
+                    Tone::Link,
+                    Message::NewChannel(kind),
+                ));
+            } else {
+                items = items.push(container(quiet("No access yet")).padding([5, 10]));
+            }
         }
+    }
+    if selected.is_none() && !app.show_communities {
+        items = items.push(nav_item(
+            app,
+            PLUS,
+            "Create or join",
+            Tone::Link,
+            Message::Pane(Pane::JoinCommunity),
+        ));
     }
     let mut menu = column![].spacing(3);
     let mut tools = row![].spacing(8);
@@ -669,11 +745,7 @@ fn navigation(app: &App) -> View<'_> {
             Pane::Manage,
             matches!(
                 app.pane,
-                Pane::Manage
-                    | Pane::Channels
-                    | Pane::Commands
-                    | Pane::Members
-                    | Pane::JoinCommunity
+                Pane::Manage | Pane::Channels | Pane::Commands | Pane::Members
             ),
         ),
         (
@@ -683,6 +755,9 @@ fn navigation(app: &App) -> View<'_> {
             matches!(app.pane, Pane::Profile | Pane::Connections | Pane::Sessions),
         ),
     ] {
+        if pane == Pane::Manage && app.community.is_none() {
+            continue;
+        }
         let tone = if selected {
             Tone::Selected
         } else {
@@ -700,14 +775,14 @@ fn navigation(app: &App) -> View<'_> {
         menu.into()
     };
     let user = &account.profile.user;
+    let user_label = user.display_name.as_ref().unwrap_or(&user.username);
     let profile = row![
         button(avatar(app, &user.id.to_string(), 35.))
             .padding(0)
             .style(button::text)
             .on_press(Message::Pane(Pane::Profile)),
         column![
-            heading(user.display_name.as_ref().unwrap_or(&user.username), 14)
-                .wrapping(text::Wrapping::None),
+            sidebar_name(user_label, compact(app)),
             quiet(if app.online() { "Online" } else { "Offline" })
                 .size(12)
                 .style(if app.online() {
@@ -723,7 +798,10 @@ fn navigation(app: &App) -> View<'_> {
             SETTINGS,
             "Preferences",
             Message::Pane(Pane::Preferences),
-            if matches!(app.pane, Pane::Preferences | Pane::Appearance) {
+            if matches!(
+                app.pane,
+                Pane::Preferences | Pane::Shortcuts | Pane::Appearance | Pane::Desktop
+            ) {
                 Tone::Selected
             } else {
                 Tone::Quiet
@@ -751,6 +829,36 @@ fn navigation(app: &App) -> View<'_> {
     .into()
 }
 
+fn sidebar_name(name: &str, compact: bool) -> View<'static> {
+    let limit = if compact { 8 } else { 15 };
+    let label = if let Some((end, _)) = name.char_indices().nth(limit) {
+        format!("{}…", &name[..end])
+    } else {
+        name.to_owned()
+    };
+    name_hint(label, name, 14)
+}
+
+fn clipped_name(name: &str, size: u32) -> View<'static> {
+    name_hint(name.to_owned(), name, size)
+}
+
+fn name_hint(label: String, name: &str, size: u32) -> View<'static> {
+    tooltip(
+        container(heading(label, size).wrapping(text::Wrapping::None))
+            .width(Fill)
+            .clip(true),
+        text(name.to_owned())
+            .size(13)
+            .wrapping(text::Wrapping::WordOrGlyph),
+        tooltip::Position::FollowCursor,
+    )
+    .padding(7)
+    .gap(8)
+    .style(plate)
+    .into()
+}
+
 fn nav_item(app: &App, glyph: char, label: &str, tone: Tone, action: Message) -> View<'static> {
     let leading = if let Message::Community(id) = &action {
         let key = app
@@ -767,7 +875,11 @@ fn nav_item(app: &App, glyph: char, label: &str, tone: Tone, action: Message) ->
         button(
             row![
                 leading,
-                text(label.to_owned()).size(15).font(MEDIUM).width(Fill)
+                text(label.to_owned())
+                    .size(14)
+                    .font(MEDIUM)
+                    .width(Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph)
             ]
             .spacing(11)
             .align_y(Alignment::Center),
@@ -794,7 +906,8 @@ fn header(app: &App) -> View<'_> {
                 .and_then(|call| app.account.as_ref()?.catalog.channel(call.handle.channel))
                 .map_or("Voice", |c| c.name.as_str()),
         ),
-        Pane::Manage | Pane::Channels | Pane::Commands | Pane::Members | Pane::JoinCommunity => (
+        Pane::JoinCommunity => (PLUS, "Add community"),
+        Pane::Manage | Pane::Channels | Pane::Commands | Pane::Members => (
             SETTINGS_2,
             if compact(app) {
                 "Community"
@@ -802,7 +915,9 @@ fn header(app: &App) -> View<'_> {
                 "Community settings"
             },
         ),
-        Pane::Preferences | Pane::Appearance => (SETTINGS, "Preferences"),
+        Pane::Preferences | Pane::Shortcuts | Pane::Appearance | Pane::Desktop => {
+            (SETTINGS, "Preferences")
+        }
         Pane::Profile | Pane::Connections | Pane::Sessions => (USER_ROUND, "Profile & sessions"),
         Pane::Discover => (SEARCH, "Discover"),
     };
@@ -812,6 +927,20 @@ fn header(app: &App) -> View<'_> {
     ]
     .align_y(Alignment::Center)
     .spacing(10);
+    if matches!(
+        app.pane,
+        Pane::Manage | Pane::Members | Pane::Channels | Pane::Commands
+    ) && let Some(community) = app.selected_community()
+    {
+        bar = row![
+            icon(glyph).size(18).style(text::primary),
+            quiet(title).size(15).font(MEDIUM),
+            icon(CHEVRON_RIGHT).size(15),
+            clipped_name(&community.name, 17)
+        ]
+        .align_y(Alignment::Center)
+        .spacing(10);
+    }
     if app.pane == Pane::Chat && app.channel.is_some() {
         if app.online() {
             bar = bar.push(
@@ -879,10 +1008,10 @@ fn header(app: &App) -> View<'_> {
             )
             .padding([9, 14])
             .on_press(Message::Logout)
-            .style(paint(Tone::Danger)),
+            .style(paint(Tone::Quiet)),
         );
-    } else if matches!(app.pane, Pane::Preferences | Pane::Appearance) {
-        bar = bar.push(command("Quit Relay", Message::Quit));
+    } else if app.pane == Pane::Desktop {
+        bar = bar.push(command("Quit Relay", Message::Quit).style(paint(Tone::Quiet)));
     } else if app.pane == Pane::Voice {
         if let Some(notice) = voice::notice(app) {
             bar = bar.push(notice);

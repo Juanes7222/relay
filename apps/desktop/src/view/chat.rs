@@ -140,11 +140,48 @@ fn message_row<'a>(
 
 pub(super) fn conversation(app: &App) -> View<'_> {
     let Some(channel) = app.current_channel() else {
+        if let Some(community) = app.selected_community() {
+            let channels = app
+                .account
+                .as_ref()
+                .and_then(|a| a.catalog.channels.get(&community.id));
+            if community.role >= Role::Admin && channels.is_none_or(Vec::is_empty) {
+                return scrollable(container(community::first_channel(app)).padding(24))
+                    .height(Fill)
+                    .direction(vertical_scroll())
+                    .into();
+            }
+            let hint = if channels.is_some_and(|list| list.iter().any(|c| c.kind == Kind::Text)) {
+                "Choose a text channel in the sidebar to start chatting."
+            } else if channels.is_some_and(|list| !list.is_empty()) {
+                "Choose a voice room in the sidebar to join a call."
+            } else {
+                "Ask an administrator for access to a channel."
+            };
+            return container(
+                column![
+                    mark(44., app.prefs.reduce_motion),
+                    heading(&community.name, 24)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .center(),
+                    quiet(hint).size(15).center(),
+                    (community.role >= Role::Admin).then(|| primary(
+                        "Add text channel",
+                        Some(Message::NewChannel(Kind::Text))
+                    ))
+                ]
+                .align_x(Alignment::Center)
+                .spacing(13),
+            )
+            .padding(24)
+            .center(Fill)
+            .into();
+        }
         return container(
             column![
                 mark(52., app.prefs.reduce_motion),
                 heading("Your conversations", 25),
-                quiet("Choose a text channel, or start a community of your own."),
+                quiet("Create a private space or join your friends with an invite."),
                 primary(
                     "Create or join a community",
                     Some(Message::Pane(Pane::JoinCommunity))

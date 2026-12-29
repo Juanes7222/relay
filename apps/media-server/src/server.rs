@@ -18,7 +18,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use relay_protocol::v1::{PROTOCOL_MAJOR, ServerHello, VoiceOffer, VoiceRoster, envelope::Payload};
+use relay_protocol::v1::{
+    PROTOCOL_MAJOR, ServerHello, VoiceAudioState, VoiceOffer, VoiceRoster, envelope::Payload,
+};
 use rtc::{
     peer_connection::configuration::RTCOfferOptions,
     rtp::{header::Header, packet::Packet},
@@ -77,6 +79,7 @@ impl Default for Room {
 #[derive(Clone)]
 struct Source {
     user: Option<Uuid>,
+    audio: VoiceAudioState,
     packets: broadcast::Sender<ForwardedPacket>,
     resume: Option<(Uuid, mpsc::Sender<WebSocket>)>,
     video: video::MemberVideo,
@@ -218,6 +221,7 @@ impl Sfu {
             id,
             Source {
                 user,
+                audio: VoiceAudioState::default(),
                 packets: source.clone(),
                 resume: resume
                     .as_ref()
@@ -252,6 +256,51 @@ struct Participant {
     source: broadcast::Sender<ForwardedPacket>,
     resume: Option<(Uuid, mpsc::Receiver<WebSocket>)>,
     changes: watch::Receiver<()>,
+}
+
+impl Participant {
+    fn roster(&self) -> VoiceRoster {
+        let mut roster = VoiceRoster::default();
+        if let Some(room) = self.sfu.rooms().get(&self.room) {
+            for source in room.members.values() {
+                let Some(user) = source.user else { continue };
+                let id = user.to_string();
+                if source.audio.muted || source.audio.deafened {
+                    roster.audio_states.insert(id.clone(), source.audio);
+                }
+                roster.user_ids.push(id);
+            }
+        }
+        roster.user_ids.sort_unstable();
+        roster.supports_audio_state = !roster.user_ids.is_empty();
+        roster
+    }
+
+    fn update_audio(
+        &self,
+        state: VoiceAudioState,
+        window: &mut Instant,
+        count: &mut u8,
+    ) -> Result<()> {
+        if window.elapsed() >= Duration::from_secs(1) {
+            *window = Instant::now();
+            *count = 0;
+        }
+        ensure!(*count < 16, "voice status quota exceeded");
+        *count += 1;
+        let mut rooms = self.sfu.rooms();
+        let room = rooms.get_mut(&self.room).context("voice room ended")?;
+        let source = room
+            .members
+            .get_mut(&self.id)
+            .context("voice member left")?;
+        ensure!(source.user.is_some(), "voice status requires an account");
+        if source.audio != state {
+            source.audio = state;
+            room.changes.send_replace(());
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Participant {
@@ -603,6 +652,8 @@ async fn run_session(
     let mut last_restart: Option<Instant> = None;
     let mut disconnected = None;
     let mut previous_roster = None;
+    let mut audio_window = Instant::now();
+    let mut audio_count = 0;
     let mut connection_check = tokio::time::interval(Duration::from_secs(1));
     connection_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -642,6 +693,9 @@ async fn run_session(
                     let signal = read_signal(socket).await?;
                     match signal.payload {
                         Some(Payload::VoiceRestart(_)) => {}
+                        Some(Payload::VoiceAudioState(state)) if roster => {
+                            member.update_audio(state, &mut audio_window, &mut audio_count)?;
+                        }
                         Some(Payload::VideoIntent(intent)) if video_enabled => {
                             video::limited_intent(
                                 member,
@@ -681,28 +735,14 @@ async fn run_session(
             }
         }
         if roster {
-            let mut users = member
-                .sfu
-                .rooms()
-                .get(&member.room)
-                .into_iter()
-                .flat_map(|room| room.members.values())
-                .filter_map(|source| source.user)
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>();
-            users.sort_unstable();
-            if previous_roster.as_ref() != Some(&users) {
+            let current = member.roster();
+            if previous_roster.as_ref() != Some(&current) {
                 send_signal(
                     socket,
-                    Message::Binary(encode(
-                        String::new(),
-                        Payload::VoiceRoster(VoiceRoster {
-                            user_ids: users.clone(),
-                        }),
-                    )),
+                    Message::Binary(encode(String::new(), Payload::VoiceRoster(current.clone()))),
                 )
                 .await?;
-                previous_roster = Some(users);
+                previous_roster = Some(current);
             }
         }
 
@@ -765,6 +805,9 @@ async fn run_session(
                     Some(Ok(Message::Pong(_) | Message::Ping(_))) => {}
                     Some(Ok(Message::Binary(bytes))) => {
                         match decode(bytes)?.payload {
+                            Some(Payload::VoiceAudioState(state)) if roster => {
+                                member.update_audio(state, &mut audio_window, &mut audio_count)?;
+                            }
                             Some(Payload::VoiceRestart(_)) => {
                                 if last_restart.is_none_or(|previous| previous.elapsed() >= Duration::from_secs(15)) {
                                     restart = true;
@@ -781,6 +824,7 @@ async fn run_session(
                     Some(Ok(_)) => return Ok(()),
                     _ => {
                         if !resume_socket(socket, resume.as_mut()).await { return Ok(()); }
+                        previous_roster = None;
                         awaiting_pong = None;
                         break;
                     }
@@ -805,6 +849,7 @@ async fn run_session(
                     ping_id = ping_id.wrapping_add(1);
                     if send_signal(socket, Message::Ping(ping_id.to_be_bytes().to_vec().into())).await.is_err() {
                         if !resume_socket(socket, resume.as_mut()).await { return Ok(()); }
+                        previous_roster = None;
                         awaiting_pong = None;
                         break;
                     }
@@ -812,6 +857,7 @@ async fn run_session(
                 }
                 _ = pong_expiry(awaiting_pong) => {
                     if !resume_socket(socket, resume.as_mut()).await { return Ok(()); }
+                    previous_roster = None;
                     awaiting_pong = None;
                     break;
                 }

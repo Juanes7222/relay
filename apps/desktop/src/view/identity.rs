@@ -3,6 +3,7 @@ mod playback;
 use playback::{Shape, visual};
 
 use super::*;
+use crate::cache::ProfileSetup;
 use crate::model::identity::{Editor, Event, Target, Upload};
 use crate::model::thumbnail::Crop;
 use iced::widget::{column, image, stack};
@@ -37,8 +38,32 @@ pub(super) fn community_icon(app: &App, key: Option<Uuid>, size: f32) -> View<'s
         .unwrap_or_else(|| icon(GLOBE).size(size * 0.8).width(size).height(size).into())
 }
 
+pub(super) fn setup(app: &App) -> View<'static> {
+    let header = row![
+        logo(app),
+        Space::new().width(Fill),
+        button(text("Sign out"))
+            .padding([8, 12])
+            .style(paint(Tone::Quiet))
+            .on_press_maybe((!app.pictures.profile.saving).then_some(Message::Logout))
+    ]
+    .align_y(Alignment::Center);
+    let mut page = column![header].width(Fill).spacing(16);
+    if let Some(error) = &app.error {
+        page = page.push(super::banner(app, error.clone(), None));
+    } else if !app.account.as_ref().is_some_and(|account| account.verified) {
+        page = page.push(quiet("Connecting to your server…"));
+    }
+    page = page.push(editor(app, Target::Profile));
+    scrollable(container(container(page).padding([24, 28]).max_width(1016)).center_x(Fill))
+        .direction(vertical_scroll())
+        .height(Fill)
+        .into()
+}
+
 pub(super) fn editor(app: &App, target: Target) -> View<'static> {
     let personal = target == Target::Profile;
+    let setup = app.profile_setup().filter(|_| personal);
     let (draft, id, name, detail, key, banner_key) = match target {
         Target::Profile => {
             let Some(account) = &app.account else {
@@ -68,14 +93,23 @@ pub(super) fn editor(app: &App, target: Target) -> View<'static> {
             )
         }
     };
-    let name = draft.name.as_deref().unwrap_or(name);
+    let name = draft.name.as_deref().unwrap_or_else(|| {
+        if setup == Some(ProfileSetup::ChooseUsername) {
+            ""
+        } else {
+            name
+        }
+    });
     let detail = draft.detail.as_deref().or(detail.as_deref()).unwrap_or("");
     let enabled = !draft.saving && !draft.preparing();
     let event = move |action| Message::Identity(target, action);
-    let validation = draft.validation(target);
-    let save =
-        (draft.ready() && validation.is_none() && app.account.as_ref().is_some_and(|a| a.verified))
-            .then(|| event(Event::Save));
+    let validation = draft.validation(target).or_else(|| {
+        (setup == Some(ProfileSetup::ChooseUsername)
+            && ProfileSetup::provisional_username(name.trim()))
+        .then_some("Choose a username different from the one assigned during registration.")
+    });
+    let save = (draft.can_save(target, setup) && app.account.as_ref().is_some_and(|a| a.verified))
+        .then(|| event(Event::Save));
     let preview = |size, direct| {
         let shape = if personal {
             Shape::Portrait(size)
@@ -136,7 +170,8 @@ pub(super) fn editor(app: &App, target: Target) -> View<'static> {
         detail,
         enabled,
         save.clone(),
-        draft.name.is_some(),
+        draft.name.is_some() && setup.is_none(),
+        setup.is_some(),
     ));
     if let Some(error) = validation.or(draft.error.as_deref()) {
         form = form.push(
@@ -152,17 +187,20 @@ pub(super) fn editor(app: &App, target: Target) -> View<'static> {
     } else {
         column![card, form].spacing(16).into()
     };
-    let title = if personal {
+    let title = if setup.is_some() {
+        "Set up your profile"
+    } else if personal {
         "Edit profile"
     } else {
         "Community identity"
     };
     column![
-        divider(),
-        heading(title, 22).font(BOLD),
+        setup.map(|_| divider()),
+        heading(title, if setup.is_some() { 22 } else { 26 }).font(BOLD),
+        setup.map(|_| quiet("Your display name, photo and banner are optional.")),
         layout,
         divider(),
-        footer(app, target, draft, enabled, save)
+        footer(app, target, draft, enabled, save, setup.is_some())
     ]
     .spacing(if wide { 22 } else { 12 })
     .into()
@@ -292,6 +330,7 @@ fn footer(
     draft: &Editor,
     enabled: bool,
     save: Option<Message>,
+    setup: bool,
 ) -> View<'static> {
     let event = move |action| Message::Identity(target, action);
     let mut footer = row![].spacing(10).align_y(Alignment::Center);
@@ -335,6 +374,10 @@ fn footer(
                     "Preparing loop…"
                 } else if draft.saving {
                     "Saving…"
+                } else if setup && draft.dirty() {
+                    "Save and continue"
+                } else if setup {
+                    "Continue"
                 } else {
                     "Save changes"
                 },
@@ -427,7 +470,9 @@ fn preview_card(
     };
     let title = if title.is_empty() { "Preview" } else { title };
     let public = app.selected_community().is_some_and(|c| c.is_public);
-    let subtitle = if personal {
+    let subtitle = if personal && name.trim().is_empty() {
+        "".to_owned()
+    } else if personal {
         format!("@{}", name.trim().to_ascii_lowercase())
     } else if !detail.trim().is_empty() {
         detail.trim().to_owned()
@@ -590,6 +635,7 @@ fn fields(
     enabled: bool,
     save: Option<Message>,
     changed: bool,
+    setup: bool,
 ) -> View<'static> {
     let personal = target == Target::Profile;
     let event = move |action| Message::Identity(target, action);
@@ -650,7 +696,7 @@ fn fields(
         .padding(12)
     ]
     .spacing(6);
-    if personal {
+    if personal && !setup {
         column![detail_field, name_field]
     } else {
         column![name_field, detail_field]

@@ -12,16 +12,47 @@ fn shortcut_hint(app: &App, action: Shortcut, label: &str) -> String {
     if shortcut.is_empty() {
         label.into()
     } else {
-        format!("{label} ({shortcut})")
+        let keys = shortcut
+            .split('+')
+            .map(crate::voice_shortcuts::keycap)
+            .collect::<Vec<_>>();
+        format!("{label} ({})", keys.join("+"))
     }
 }
 
+pub(crate) fn audio_badges(call: &ActiveCall, id: &str, local: bool) -> [Option<char>; 3] {
+    let (muted, deafened) = if local {
+        (call.muted, call.deafened)
+    } else {
+        let state = call.audio_states.get(id).copied().unwrap_or_default();
+        (state.muted, state.deafened)
+    };
+    [
+        muted.then_some(MIC_OFF),
+        deafened.then_some(HEADPHONE_OFF),
+        (!local && call.gains.get(id) == Some(&0.)).then_some(VOLUME_X),
+    ]
+}
+
+pub(super) fn badge(glyph: char, size: u32) -> View<'static> {
+    let hint = match glyph {
+        MIC_OFF => "Muted",
+        HEADPHONE_OFF => "Deafened",
+        _ => "Muted for you",
+    };
+    tooltip(
+        icon(glyph).size(size).style(text::danger),
+        text(hint).size(13),
+        tooltip::Position::Top,
+    )
+    .gap(6)
+    .padding(7)
+    .style(plate)
+    .into()
+}
+
 fn mic_status(app: &App, call: &ActiveCall) -> &'static str {
-    if call.deafened {
-        "Deafened"
-    } else if call.muted {
-        "Muted"
-    } else if !call.microphone {
+    if !call.microphone {
         "Listening only"
     } else if call.audio.waiting_for_input {
         "Waiting for microphone"
@@ -67,7 +98,9 @@ pub(super) fn controls<'a>(app: &'a App, call: &'a ActiveCall) -> View<'a> {
                 }),
                 column![
                     heading(name, 15).wrapping(text::Wrapping::None),
-                    quiet(if small {
+                    quiet(if call.muted || call.deafened {
+                        call.status.to_owned()
+                    } else if small {
                         mic_status(app, call).to_owned()
                     } else {
                         format!("{} · {}", call.status, mic_status(app, call))
@@ -500,7 +533,6 @@ fn participant(app: &App, call: &ActiveCall, id: &str, name: String, seat: Seat)
     let status = match seat {
         Seat::Local => mic_status(app, call),
         Seat::Departed => "Left the room",
-        Seat::Remote(0.) => "Muted for you",
         Seat::Remote(_) if talking => "Speaking",
         Seat::Remote(_) => "Listening",
     };
@@ -514,19 +546,53 @@ fn participant(app: &App, call: &ActiveCall, id: &str, name: String, seat: Seat)
                 .style(|theme| surface(colors(theme).selected, 9.)),
         );
     }
-    let call_muted = call.muted || call.deafened;
-    let state = text(status).font(MEDIUM).size(13).style(move |theme| {
-        let c = colors(theme);
-        text::Style {
-            color: Some(if talking {
-                c.live
-            } else if seat == Seat::Remote(0.) || (local && call_muted) {
-                c.danger
-            } else {
-                c.muted
-            }),
+    let portrait = identity::portrait(app, id, 76.).map_or_else(
+        || art::speaker(id, talking, !app.motion_enabled()),
+        |image| container(image).center_x(174).center_y(94).into(),
+    );
+    let badges = audio_badges(call, id, local);
+    let has_badges = seat != Seat::Departed && badges.iter().any(Option::is_some);
+    let portrait = if has_badges {
+        let mut icons = row![].spacing(6).align_y(Alignment::Center);
+        for glyph in badges.into_iter().flatten() {
+            icons = icons.push(badge(glyph, 17));
         }
-    });
+        let pill = container(icons).padding([3, 7]).style(|theme| {
+            let c = colors(theme);
+            container::Style {
+                background: Some(c.base.into()),
+                border: Border::default()
+                    .rounded(16)
+                    .width(1.)
+                    .color(c.danger.scale_alpha(0.35)),
+                ..Default::default()
+            }
+        });
+        iced::widget::stack![
+            portrait,
+            container(pill)
+                .padding(iced::Padding::default().right(33.).bottom(3.))
+                .align_right(Fill)
+                .align_bottom(Fill)
+        ]
+        .into()
+    } else {
+        portrait
+    };
+    let state: View = if has_badges {
+        Space::new().height(16).into()
+    } else {
+        text(status)
+            .font(MEDIUM)
+            .size(13)
+            .style(move |theme| {
+                let c = colors(theme);
+                text::Style {
+                    color: Some(if talking { c.live } else { c.muted }),
+                }
+            })
+            .into()
+    };
     let footer = if let Seat::Remote(gain) = seat {
         let id = id.to_owned();
         View::from(
@@ -549,7 +615,7 @@ fn participant(app: &App, call: &ActiveCall, id: &str, name: String, seat: Seat)
             .spacing(9)
             .align_y(Alignment::Center),
         )
-    } else if seat == Seat::Departed {
+    } else if seat == Seat::Departed || (has_badges && !call.microphone) {
         Space::new().into()
     } else if call.microphone {
         row![
@@ -576,10 +642,7 @@ fn participant(app: &App, call: &ActiveCall, id: &str, name: String, seat: Seat)
             .into()
     };
     let card = column![
-        identity::portrait(app, id, 76.).map_or_else(
-            || art::speaker(id, talking, !app.motion_enabled()),
-            |image| container(image).center_x(174).center_y(94).into()
-        ),
+        portrait,
         title,
         state,
         Space::new().height(3),

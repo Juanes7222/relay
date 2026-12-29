@@ -28,6 +28,36 @@ fn unknown_payload_fields_leave_envelope_metadata_available() {
 }
 
 #[test]
+fn voice_roster_keeps_legacy_ids_and_requires_explicit_audio_support() {
+    use relay_protocol::v1::{VoiceAudioState, VoiceRoster};
+
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyRoster {
+        #[prost(string, repeated, tag = "1")]
+        user_ids: Vec<String>,
+    }
+
+    let old = LegacyRoster {
+        user_ids: vec!["guest".into()],
+    };
+    let mut current = VoiceRoster::decode(old.encode_to_vec().as_slice()).unwrap();
+    assert!(!current.supports_audio_state);
+    assert!(current.audio_states.is_empty());
+    current.supports_audio_state = true;
+    current.audio_states.insert(
+        "guest".into(),
+        VoiceAudioState {
+            muted: true,
+            deafened: true,
+        },
+    );
+    assert_eq!(
+        LegacyRoster::decode(current.encode_to_vec().as_slice()).unwrap(),
+        old
+    );
+}
+
+#[test]
 fn truncated_frames_fail_to_decode() {
     let wire = b"\x12\x05rea";
 

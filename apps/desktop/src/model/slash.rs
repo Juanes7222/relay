@@ -27,6 +27,7 @@ pub enum Event {
     ReloadSettings,
     Settings(u64, u64, Result<Vec<Managed>, Error>),
     Edit(Option<String>),
+    New,
     Name(String),
     Description(String),
     Response(String),
@@ -110,6 +111,7 @@ pub struct State {
     pub catalog: Load<Vec<SlashCommand>>,
     pub settings: Load<Vec<Managed>>,
     pub editor: Editor,
+    pub creating: bool,
     pub busy: bool,
     pub confirming: Option<String>,
     catalog_revision: u64,
@@ -127,6 +129,7 @@ impl State {
         self.settings_revision += 1;
         self.settings = Load::Idle;
         self.editor = Editor::default();
+        self.creating = false;
         self.busy = false;
         self.confirming = None;
     }
@@ -255,6 +258,7 @@ impl App {
                 match result {
                     Ok(()) => {
                         self.slash.editor = Editor::default();
+                        self.slash.creating = false;
                         self.slash.confirming = None;
                         self.slash.reset_catalog();
                         return if self.pane == super::Pane::Chat
@@ -270,7 +274,14 @@ impl App {
                     Err(error) => self.error = Some(settings_error(error)),
                 }
             }
+            Event::New if !self.slash.busy => {
+                self.slash.confirming = None;
+                self.slash.creating = true;
+                self.slash.editor = Editor::default();
+                return Task::batch([super::settings_top(), focus(Id::new("command-name"))]);
+            }
             Event::Edit(name) if !self.slash.busy => {
+                self.slash.creating = false;
                 self.slash.confirming = None;
                 self.slash.editor = match (&self.slash.settings, name) {
                     (Load::Ready(entries), Some(name)) => entries
@@ -280,6 +291,7 @@ impl App {
                         .unwrap_or_default(),
                     _ => Editor::default(),
                 };
+                return super::settings_top();
             }
             Event::Name(name) if !self.slash.busy && !self.slash.editor.editing => {
                 self.slash.editor.name = name

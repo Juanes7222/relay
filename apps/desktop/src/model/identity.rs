@@ -8,7 +8,7 @@ use relay_client_sdk::control::{Community, Error, Method, Role, User};
 use serde_json::{Value, json};
 
 use super::{
-    App, HashMap, HashSet, Message, Pane, Uuid, describe,
+    App, HashMap, HashSet, Message, Pane, ProfileSetup, Uuid, describe,
     thumbnail::{self, Crop, Motion, Source, Thumbnail},
 };
 
@@ -24,7 +24,6 @@ pub struct Pictures {
     pending: HashSet<Uuid>,
     failed: HashMap<Uuid, Instant>,
     fetching: HashSet<Uuid>,
-    pub(super) revision: u64,
 }
 
 impl Pictures {
@@ -169,6 +168,16 @@ impl Editor {
         self.dirty() && !self.saving && !self.loading && !self.rendering && !self.processing()
     }
 
+    pub fn can_save(&self, target: Target, setup: Option<ProfileSetup>) -> bool {
+        (self.ready() || setup == Some(ProfileSetup::Customize) && self.can_switch())
+            && self.validation(target).is_none()
+            && (setup != Some(ProfileSetup::ChooseUsername)
+                || self
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| !ProfileSetup::provisional_username(name.trim())))
+    }
+
     pub fn validation(&self, target: Target) -> Option<&'static str> {
         if let Some(name) = &self.name {
             let name = name.trim();
@@ -272,6 +281,10 @@ impl Editor {
 }
 
 impl App {
+    pub fn profile_setup(&self) -> Option<ProfileSetup> {
+        self.account.as_ref()?.profile.setup
+    }
+
     pub fn selected_community(&self) -> Option<&Community> {
         self.account
             .as_ref()?
@@ -287,19 +300,20 @@ impl App {
     }
 
     pub(super) fn dropped(&mut self, path: PathBuf) -> Task<Message> {
-        let target = match (self.pane, self.community) {
-            (Pane::Profile, _) => Target::Profile,
-            (Pane::Manage, Some(id)) => Target::Community(id),
+        let target = match (self.profile_setup(), self.pane, self.community) {
+            (Some(_), _, _) | (_, Pane::Profile, _) => Target::Profile,
+            (_, Pane::Manage, Some(id)) => Target::Community(id),
             _ => return Task::none(),
         };
         self.edit_identity(target, Event::Select(Some(path)))
     }
 
     pub(super) fn edit_identity(&mut self, target: Target, event: Event) -> Task<Message> {
-        let Some(account) = &self.account else {
+        let Some(account) = &mut self.account else {
             return Task::none();
         };
         let verified = account.verified;
+        let setup = account.profile.setup.filter(|_| target == Target::Profile);
         let (draft, name, detail, keys) =
             match target {
                 Target::Profile => {
@@ -454,7 +468,14 @@ impl App {
                 };
             }
             Event::Reset => *draft = Editor::default(),
-            Event::Save if verified && draft.ready() && draft.validation(target).is_none() => {
+            Event::Save if verified && draft.can_save(target, setup) => {
+                if !draft.dirty() {
+                    account.profile.setup = None;
+                    let profile = account.profile.clone();
+                    return self.write(move |store, _| async move {
+                        store.update_profile(&profile).await
+                    });
+                }
                 let id = Uuid::new_v4();
                 draft.saving = true;
                 draft.request = Some(id);
@@ -488,7 +509,9 @@ impl App {
                 draft.request = None;
                 let result = result.and_then(|saved| match (&saved, target) {
                     (Saved::Profile(user), Target::Profile)
-                        if user.id == account.profile.user.id =>
+                        if user.id == account.profile.user.id
+                            && (setup != Some(ProfileSetup::ChooseUsername)
+                                || !ProfileSetup::provisional_username(&user.username)) =>
                     {
                         Ok(saved)
                     }
@@ -536,7 +559,7 @@ impl App {
         let Some(account) = &mut self.account else {
             return Task::none();
         };
-        self.pictures.revision += 1;
+        self.catalog_revision += 1;
         let banner_id = match &value {
             Saved::Profile(u) => u.banner_id,
             Saved::Community(c) => c.banner_id,
@@ -550,6 +573,7 @@ impl App {
                     member.picture_id = key;
                 }
                 account.profile.user = user;
+                account.profile.setup = None;
                 let profile = account.profile.clone();
                 let write =
                     self.write(move |store, _| async move { store.update_profile(&profile).await });
@@ -636,7 +660,11 @@ impl App {
         pictures.fetching.retain(|key| ids.contains_key(key));
         let mut queue = ids
             .into_iter()
-            .filter(|(id, _)| Some(*id) != user.banner_id || self.pane == Pane::Profile)
+            .filter(|(id, _)| {
+                Some(*id) != user.banner_id
+                    || self.pane == Pane::Profile
+                    || account.profile.setup.is_some()
+            })
             .filter(|(id, _)| !pictures.images.contains_key(id) && pictures.fetching.insert(*id))
             .collect::<Vec<_>>();
         queue.sort_unstable_by_key(|(key, _)| !priority.iter().any(|(id, _, _)| *id == Some(*key)));
@@ -757,6 +785,56 @@ mod benchmark;
 mod tests {
     use super::*;
     use crate::model::tests::voice_room;
+
+    #[test]
+    fn federated_setup_keeps_edits_until_a_custom_username_is_saved() {
+        let mut app = voice_room();
+        let profile = &mut app.account.as_mut().unwrap().profile;
+        profile.user.username = "relay_0123456789abcdef01234567".into();
+        assert!(ProfileSetup::provisional_username(&profile.user.username));
+        assert!(ProfileSetup::provisional_username(
+            "RELAY_0123456789ABCDEF01234567"
+        ));
+        assert!(!ProfileSetup::provisional_username("relay_friend"));
+        profile.setup = Some(ProfileSetup::ChooseUsername);
+        let edit = |event| Message::Identity(Target::Profile, event);
+        drop(app.update(edit(Event::Detail("Mira Blue".into()))));
+        drop(app.update(edit(Event::Save)));
+        assert!(!app.pictures.profile.saving);
+
+        drop(app.update(edit(Event::Name("mira".into()))));
+        drop(app.update(edit(Event::Save)));
+        let request = app.pictures.profile.request.unwrap();
+        let conflict = Error::Rejected {
+            status: 409,
+            code: "already_exists".into(),
+        };
+        drop(app.update(edit(Event::Saved(request, Err(conflict)))));
+        assert_eq!(app.profile_setup(), Some(ProfileSetup::ChooseUsername));
+        assert_eq!(app.pictures.profile.detail.as_deref(), Some("Mira Blue"));
+
+        drop(app.update(edit(Event::Name("mira_blue".into()))));
+        drop(app.update(edit(Event::Save)));
+        let request = app.pictures.profile.request.unwrap();
+        let mut user = app.account.as_ref().unwrap().profile.user.clone();
+        user.username = "mira_blue".into();
+        user.display_name = Some("Mira Blue".into());
+        drop(app.update(edit(Event::Saved(request, Ok(Saved::Profile(user))))));
+        assert_eq!(app.profile_setup(), None);
+        assert_eq!(
+            app.account.as_ref().unwrap().profile.user.username,
+            "mira_blue"
+        );
+    }
+
+    #[test]
+    fn password_registration_can_continue_without_optional_profile_edits() {
+        let mut app = voice_room();
+        app.account.as_mut().unwrap().profile.setup = Some(ProfileSetup::Customize);
+        drop(app.update(Message::Identity(Target::Profile, Event::Save)));
+        assert_eq!(app.profile_setup(), None);
+        assert!(!app.pictures.profile.saving);
+    }
 
     #[test]
     fn a_failed_save_preserves_the_crop_and_a_retry_ignores_stale_responses() {

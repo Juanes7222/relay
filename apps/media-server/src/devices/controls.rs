@@ -186,6 +186,15 @@ impl AudioControls {
         }
     }
 
+    /// Exclude device selection, push-to-talk and local playback gains from presence.
+    pub fn voice_state(&self) -> relay_protocol::v1::VoiceAudioState {
+        let gate = self.gate.load(Ordering::Acquire);
+        relay_protocol::v1::VoiceAudioState {
+            muted: gate & MUTED != 0,
+            deafened: gate & DEAFENED != 0,
+        }
+    }
+
     pub fn set_muted(&self, value: bool) {
         self.flag(MUTED, value);
     }

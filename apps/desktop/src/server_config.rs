@@ -17,16 +17,28 @@ pub(crate) enum ServerConfig {
 impl ServerConfig {
     pub(crate) async fn load() -> Self {
         let installed = env::current_exe().ok().map(|exe| exe.with_file_name(FILE));
-        Self::resolve(env::var(VARIABLE), installed.as_deref()).await
+        Self::resolve(
+            env::var(VARIABLE),
+            option_env!("RELAY_DESKTOP_SERVER_URL"),
+            installed.as_deref(),
+        )
+        .await
     }
 
-    async fn resolve(value: Result<String, env::VarError>, installed: Option<&Path>) -> Self {
+    async fn resolve(
+        value: Result<String, env::VarError>,
+        built_in: Option<&str>,
+        installed: Option<&Path>,
+    ) -> Self {
         match value {
             Ok(value) => return Self::parse(&value, VARIABLE),
             Err(env::VarError::NotUnicode(_)) => {
                 return Self::Invalid(format!("{VARIABLE} must contain a UTF-8 server address."));
             }
             Err(env::VarError::NotPresent) => {}
+        }
+        if let Some(origin) = built_in {
+            return Self::parse(origin, "the build-time RELAY_DESKTOP_SERVER_URL");
         }
         let Some(path) = installed else {
             return Self::Manual;
@@ -75,26 +87,46 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn environment_overrides_the_installed_origin() {
+    async fn process_environment_overrides_built_in_and_installed_origins() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(FILE);
         tokio::fs::write(&path, "https://installed.example")
             .await
             .unwrap();
-        let config =
-            ServerConfig::resolve(Ok("https://configured.example".into()), Some(&path)).await;
+        let config = ServerConfig::resolve(
+            Ok("https://configured.example".into()),
+            Some("https://built-in.example"),
+            Some(&path),
+        )
+        .await;
         assert!(config.allows_session("https://configured.example/"));
+    }
+
+    #[tokio::test]
+    async fn built_in_origin_overrides_the_installed_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(FILE);
+        tokio::fs::write(&path, "https://installed.example")
+            .await
+            .unwrap();
+        let config = ServerConfig::resolve(
+            Err(env::VarError::NotPresent),
+            Some("https://built-in.example"),
+            Some(&path),
+        )
+        .await;
+        assert!(config.allows_session("https://built-in.example/"));
         assert!(!config.allows_session("https://installed.example/"));
     }
 
     #[tokio::test]
-    async fn installed_origin_is_used_when_the_environment_is_unset() {
+    async fn installed_origin_is_used_when_other_configuration_is_unset() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(FILE);
         tokio::fs::write(&path, "\u{feff}https://installed.example\r\n")
             .await
             .unwrap();
-        let config = ServerConfig::resolve(Err(env::VarError::NotPresent), Some(&path)).await;
+        let config = ServerConfig::resolve(Err(env::VarError::NotPresent), None, Some(&path)).await;
         assert!(
             matches!(config, ServerConfig::Configured(origin) if origin == "https://installed.example/")
         );
@@ -105,6 +137,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = ServerConfig::resolve(
             Err(env::VarError::NotPresent),
+            None,
             Some(&root.path().join(FILE)),
         )
         .await;
@@ -118,7 +151,8 @@ mod tests {
         tokio::fs::write(&path, "https://installed.example")
             .await
             .unwrap();
-        let config = ServerConfig::resolve(Ok("http://remote.example".into()), Some(&path)).await;
+        let config =
+            ServerConfig::resolve(Ok("http://remote.example".into()), None, Some(&path)).await;
         assert!(matches!(config, ServerConfig::Invalid(_)));
         assert!(!config.allows_session("https://installed.example/"));
     }
