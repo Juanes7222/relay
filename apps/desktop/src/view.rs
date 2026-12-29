@@ -59,6 +59,9 @@ pub fn view(app: &App) -> View<'_> {
     if app.account.is_none() {
         return login(app);
     }
+    if app.profile_setup().is_some() {
+        return identity::setup(app);
+    }
     let body = match app.pane {
         Pane::Chat => chat::conversation(app),
         Pane::Voice => voice::room(app),

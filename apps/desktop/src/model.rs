@@ -31,7 +31,7 @@ pub(crate) mod thumbnail;
 pub(crate) mod voice_shortcuts;
 
 use crate::{
-    cache::{Catalog, Line, Pending, Profile, Scope, Timeline},
+    cache::{Catalog, Line, Pending, Profile, ProfileSetup, Scope, Timeline},
     call, conversation, platform, remote,
     server_config::ServerConfig,
     settings::{Preferences, SettingsStore},
@@ -925,7 +925,18 @@ impl App {
                     match result {
                         Ok(user) if user.id == account.profile.user.id => {
                             account.verified = true;
+                            let setup_finished_elsewhere = account.profile.setup
+                                == Some(ProfileSetup::ChooseUsername)
+                                && !ProfileSetup::provisional_username(&user.username);
                             account.profile.user = user;
+                            if setup_finished_elsewhere {
+                                account.profile.setup = None;
+                                let profile = account.profile.clone();
+                                let save = self.write(move |store, _| async move {
+                                    store.update_profile(&profile).await
+                                });
+                                return Task::batch([save, self.refresh_catalog()]);
+                            }
                             return self.refresh_catalog();
                         }
                         Ok(_) | Err(Error::Rejected { status: 401, .. }) => return self.expired(),
@@ -1392,6 +1403,7 @@ impl App {
             .form
             .register
             .then(|| self.form.invite.trim().to_owned());
+        let setup = invitation.as_ref().map(|_| ProfileSetup::Customize);
         if self.form.username.trim().is_empty()
             || self.form.password.is_empty()
             || invitation.as_deref() == Some("")
@@ -1422,6 +1434,7 @@ impl App {
                     voice_origin,
                     user: accepted.user,
                     session: accepted.session,
+                    setup,
                 };
                 Ok(Box::new(Login {
                     profile,
@@ -2721,6 +2734,7 @@ mod tests {
                 id: Uuid::new_v4(),
                 expires_at: 0,
             },
+            setup: None,
         };
         let catalog = Catalog {
             communities: vec![Community {

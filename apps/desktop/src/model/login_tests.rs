@@ -137,3 +137,32 @@ fn password_only_server_does_not_offer_an_empty_provider_list() {
     assert!(!labels.0.contains_key("Use a provider"));
     assert!(!labels.0.contains_key("or"));
 }
+
+#[test]
+fn first_run_profile_exposes_the_identity_editor_before_the_workspace() {
+    use super::{Message, ProfileSetup, identity};
+
+    let mut app = super::tests::voice_room();
+    app.initializing = false;
+    app.width = 1160.;
+    let profile = &mut app.account.as_mut().unwrap().profile;
+    profile.user.username = "relay_0123456789abcdef01234567".into();
+    profile.setup = Some(ProfileSetup::ChooseUsername);
+    drop(app.update(Message::Identity(
+        identity::Target::Profile,
+        identity::Event::Name("mira_blue".into()),
+    )));
+
+    let labels = click_in_window(&mut app, "Save and continue", 780.);
+    for label in [
+        "Set up your profile",
+        "Username",
+        "Display name",
+        "Photo",
+        "Banner",
+    ] {
+        assert!(labels.0.contains_key(label), "missing {label}");
+    }
+    assert!(!labels.0.contains_key("Communities"));
+    assert!(app.pictures.profile.saving);
+}

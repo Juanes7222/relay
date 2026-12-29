@@ -32,7 +32,16 @@ Operators can provision a generic installer for a specific server from PowerShel
 .\RelayDesktopSetup.exe /SERVERURL=https://relay.example.com
 ```
 
-This parameter sets or replaces the installed address. The desktop's process environment variable `RELAY_DESKTOP_SERVER_URL` takes precedence over the file. With neither source set, Relay shows manual server setup. The configured origin is public and is also the default for remote voice signaling.
+This parameter sets or replaces the installed address. The configured origin is public and is also the default for remote voice signaling.
+
+To embed an origin in a Windows executable for a specific deployment, set `RELAY_DESKTOP_SERVER_URL` before building from the repository root.
+
+```powershell
+$env:RELAY_DESKTOP_SERVER_URL = 'https://relay.example.com'
+./packaging/windows/build-desktop.ps1
+```
+
+The resulting executable uses the embedded origin ahead of the installer file, including on upgraded installations. The process environment variable can override either source at launch. A generic build without a configured origin opens manual server setup.
 
 ## Validate the installer before publishing
 

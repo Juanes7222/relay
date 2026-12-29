@@ -9,7 +9,7 @@ Relay Desktop connects to the same control server, real-time text endpoint, and 
 3. If your operator configured the desktop server, sign in or choose **Register with invite** right away. For manual self-hosted setup, enter an origin under **Server address**, such as `http://127.0.0.1:8080` for local development or `https://relay.example.com` for a remote server.
 4. For standard loopback ports, the desktop defaults to `ws://127.0.0.1:8081` for voice. For a remote origin, it defaults to WSS on the control origin. In manual setup, select **+ Voice server** to enter a separate WebSocket origin if your SFU uses a different host or port. Hiding this field preserves its value. Clear it to restore automatic selection. Enter origins without endpoint paths. A same-origin reverse proxy must route `/api/v1/` (including `/api/v1/realtime`) to control and `/voice/` to the SFU. Follow the [voice guide](voice.md#network-configuration) for proxy headers, ICE and TURN.
 
-The desktop reads `RELAY_DESKTOP_SERVER_URL` from its process environment first. Without the variable, it reads `relay-server-url.txt` beside the executable if the installer created it. Either source opens sign-in without server fields. Remove both sources to return to manual setup. Restart Relay to pick up changes. If a configured server differs from the origin of a saved session, sign in to the configured server with the appropriate account. See the [installer configuration guide](desktop-release.md#configure-the-server-origin).
+The desktop uses the first configured server source in this order: the process environment variable `RELAY_DESKTOP_SERVER_URL`, the value of that variable at build time, then `relay-server-url.txt` beside the executable. A configured origin opens sign-in without server fields. A generic build with neither runtime source shows manual setup. Restart Relay to pick up runtime changes. If a configured server differs from the origin of a saved session, sign in to the configured server with the appropriate account. See the [installer configuration guide](desktop-release.md#configure-the-server-origin).
 
 Plain HTTP and WS are limited to loopback. Configure public endpoints with trusted TLS certificates. The server's HTTP or media-node credential never belongs in the desktop. A remembered Windows session uses Credential Manager. On other platforms the application requires sign-in after exit.
 
@@ -20,6 +20,8 @@ Install Relay Desktop with the Windows installer for your release channel. Relay
 The experimental installer uses its own local profile. Development builds launched with `cargo run` do not manage installed copies. See the [Windows release guide](desktop-release.md) for publishing updates.
 
 ## Edit your profile or community
+
+After registering, **Set up your profile** lets you choose a username, display name, photo and banner before opening the workspace. If you registered through a provider, replace the temporary username assigned by Relay. The display name, photo and banner are optional. If you already chose a username during password registration, you can continue with it as is.
 
 Select your portrait or **Profile & sessions**. A username is unique on this instance, becomes lowercase, and is used for password sign-in and friend search. Changing it releases the old name. Your account ID, messages, memberships, linked providers and sessions stay with you. A display name is optional and can be shared by different people. Clear it to show your username.
 

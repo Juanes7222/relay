@@ -19,6 +19,25 @@ pub struct Profile {
     pub voice_origin: String,
     pub user: User,
     pub session: Session,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<ProfileSetup>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProfileSetup {
+    ChooseUsername,
+    Customize,
+}
+
+impl ProfileSetup {
+    pub fn provisional_username(username: &str) -> bool {
+        // Browser registration assigns relay_ followed by 24 lowercase UUID hex digits.
+        username.split_once('_').is_some_and(|(prefix, suffix)| {
+            prefix.eq_ignore_ascii_case("relay")
+                && suffix.len() == 24
+                && suffix.bytes().all(|c| c.is_ascii_hexdigit())
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
