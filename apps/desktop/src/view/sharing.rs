@@ -36,12 +36,12 @@ fn panel_style(theme: &Theme) -> container::Style {
     }
 }
 
-pub(super) fn open_button(app: &App, state: &ViewState) -> View<'static> {
+pub(super) fn change_source(app: &App, state: &ViewState) -> View<'static> {
     if compact(app) {
         return tool(
             app,
             MONITOR_UP,
-            "Preview & share",
+            "Change source",
             action(Action::FindSources),
             Tone::Selected,
         );
@@ -53,7 +53,7 @@ pub(super) fn open_button(app: &App, state: &ViewState) -> View<'static> {
             if state.finding {
                 "Finding sources…"
             } else {
-                "Preview & share"
+                "Change source"
             },
         ))
         .padding([9, 14])
@@ -61,6 +61,64 @@ pub(super) fn open_button(app: &App, state: &ViewState) -> View<'static> {
         Tone::Selected,
         Effect::Control,
     )
+}
+
+pub(super) fn unavailable(call: &crate::model::ActiveCall) -> Option<&'static str> {
+    match call.status {
+        _ if !cfg!(windows) => Some("Camera and screen capture require Windows."),
+        "Joining" => Some("Camera and screen sharing will be available once connected."),
+        "Recovering" => Some("Camera and screen sharing are paused while reconnecting."),
+        _ if !call.video.available => {
+            Some("Video is unavailable in this call. Check the media server connection.")
+        }
+        _ if call.video.finding => Some("Looking for windows, displays and cameras…"),
+        _ => None,
+    }
+}
+
+pub(super) fn capture_button(
+    call: &crate::model::ActiveCall,
+    kind: SourceKind,
+    small: bool,
+) -> View<'static> {
+    let live = call.video.request.capture[kind.index()]
+        .as_ref()
+        .is_some_and(|source| source.live);
+    let (glyph, title, start) = match kind {
+        SourceKind::Camera => (
+            VIDEO,
+            if live { "Stop camera" } else { "Camera" },
+            Action::FindCameras,
+        ),
+        SourceKind::Screen => (
+            MONITOR_UP,
+            if live { "Stop sharing" } else { "Share screen" },
+            Action::FindSources,
+        ),
+    };
+    let reason = if live { None } else { unavailable(call) };
+    let content = if small {
+        icon(glyph).size(18).width(36).height(36).into()
+    } else {
+        label(glyph, title)
+    };
+    let control = button(content)
+        .padding(if small { [0, 0] } else { [9, 11] })
+        .on_press_maybe(reason.is_none().then_some(action(if live {
+            Action::Stop(kind)
+        } else {
+            start
+        })))
+        .style(paint(if live { Tone::Danger } else { Tone::Subtle }));
+    tooltip(
+        control,
+        text(reason.unwrap_or(title)).size(13),
+        tooltip::Position::Top,
+    )
+    .gap(6)
+    .padding(7)
+    .style(plate)
+    .into()
 }
 
 pub(super) fn panel<'a>(app: &'a App, state: &'a ViewState) -> Option<View<'a>> {

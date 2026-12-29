@@ -16,6 +16,104 @@ fn owner() -> App {
 }
 
 #[test]
+fn connection_panel_tracks_unique_samples_and_clears_on_recovery() {
+    let mut app = tests::voice_room();
+    app.initializing = false;
+    app.width = 760.;
+    app.prefs.scale = 100;
+    app.prefs.reduce_motion = true;
+    click_in_window(&mut app, "Connected", 540.);
+    assert!(app.diagnostics);
+    click_in_window(&mut app, "Technical details", 540.);
+    let call = app.call.as_mut().unwrap();
+    assert!(call.connection_details);
+    let start = Instant::now();
+    for i in 0..25 {
+        let sample = Some((
+            start + Duration::from_secs(i * 3),
+            NetworkStats {
+                ice_rtt_ms: Some(i as f64),
+                ..Default::default()
+            },
+        ));
+        call.update_network(sample);
+        call.update_network(sample);
+    }
+    assert_eq!(call.latency.len(), 20);
+    assert_eq!(call.latency[0].1, 5.);
+    drop(app.update(Message::Call(app.call_id, call::Event::Recovering)));
+    assert!(app.call.as_ref().unwrap().latency.is_empty());
+    click_in_window(&mut app, "Reconnecting", 540.);
+    assert!(!app.diagnostics);
+    drop(app.update(Message::Pane(Pane::Preferences)));
+    click_in_window(&mut app, "Back to room", 540.);
+    assert!(app.pane == Pane::Voice);
+}
+
+#[test]
+#[cfg(windows)]
+fn camera_and_screen_buttons_open_private_pickers_and_stop_live_tracks() {
+    use crate::video::{
+        Action, Event, Panel, SourceGroup,
+        sharing_tests::{camera, display, frame},
+    };
+    use relay_media_server::video::SourceKind;
+
+    let mut app = tests::voice_room();
+    app.initializing = false;
+    app.width = 1156.;
+    app.prefs.scale = 100;
+    app.prefs.reduce_motion = true;
+    let id = app.call_id;
+    drop(app.update(Message::Call(
+        id,
+        call::Event::Video(Event::Available(true)),
+    )));
+    for (start, stop, group, kind, source) in [
+        (
+            "Camera",
+            "Stop camera",
+            SourceGroup::Camera,
+            SourceKind::Camera,
+            camera(),
+        ),
+        (
+            "Share screen",
+            "Stop sharing",
+            SourceGroup::Window,
+            SourceKind::Screen,
+            display(),
+        ),
+    ] {
+        click_in_window(&mut app, start, 776.);
+        assert_eq!(
+            app.call.as_ref().unwrap().video.panel,
+            Panel::Sources(group)
+        );
+        drop(app.update(Message::VideoSources(id, Ok(vec![source.clone()]))));
+        drop(app.update(Message::Video(Action::Pick(source))));
+        let selection = app.call.as_ref().unwrap().video.request.capture[kind.index()]
+            .as_ref()
+            .unwrap();
+        assert!(!selection.live);
+        let revision = selection.revision;
+        drop(app.update(Message::Call(
+            id,
+            call::Event::Video(Event::Preview(kind, revision, frame())),
+        )));
+        drop(app.update(Message::Video(Action::Confirm(kind))));
+        assert!(
+            app.call.as_ref().unwrap().video.request.capture[kind.index()]
+                .as_ref()
+                .unwrap()
+                .live
+        );
+        click_in_window(&mut app, stop, 776.);
+        assert!(app.call.as_ref().unwrap().video.request.capture[kind.index()].is_none());
+    }
+}
+
+#[test]
 fn first_channel_choices_and_sidebar_shortcuts_open_the_right_editor() {
     for width in [760., 1156.] {
         let mut app = owner();

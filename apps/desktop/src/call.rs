@@ -23,7 +23,7 @@ pub enum Event {
     Joining,
     Connected,
     Recovering,
-    Stats(Box<AudioState>, NetworkStats),
+    Stats(Box<AudioState>, Option<(Instant, NetworkStats)>),
     Roster {
         snapshot: relay_protocol::v1::VoiceRoster,
         initial: bool,
@@ -245,7 +245,7 @@ async fn active(
     let mut initial = true;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut network = NetworkStats::default();
+    let mut network = None;
     let mut refresh = Instant::now();
     let mut last_frame: Option<u64> = None;
     let mut degraded = None;
@@ -292,7 +292,7 @@ async fn active(
                     if Instant::now() >= refresh {
                         if let Ok(stats) = tokio::time::timeout(Duration::from_millis(250), session.stats()).await {
                             quality.send_replace(stats);
-                            network = stats;
+                            network = Some((Instant::now(), stats));
                         }
                         refresh = Instant::now() + Duration::from_secs(3);
                     }
@@ -301,6 +301,7 @@ async fn active(
                     }
                 } else {
                     controls.set_connected(false);
+                    network = None;
                     if degraded.is_none() { let _ = events.try_send(Event::Recovering); }
                     if degraded.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(18) { break true; }
                 }

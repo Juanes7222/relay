@@ -1,6 +1,7 @@
 mod art;
 mod chat;
 mod community;
+mod connection;
 mod context;
 mod discovery;
 mod federation;
@@ -1013,26 +1014,29 @@ fn header(app: &App) -> View<'_> {
     } else if app.pane == Pane::Desktop {
         bar = bar.push(command("Quit Relay", Message::Quit).style(paint(Tone::Quiet)));
     } else if app.pane == Pane::Voice {
-        if let Some(notice) = voice::notice(app) {
+        if !compact(app)
+            && let Some(notice) = voice::notice(app)
+        {
             bar = bar.push(notice);
         }
         if let Some(call) = &app.call
-            && call.video.available
+            && sharing::unavailable(call).is_none()
+            && call
+                .video
+                .request
+                .capture
+                .iter()
+                .flatten()
+                .any(|source| source.live)
             && call.video.panel == crate::video::Panel::Room
         {
-            bar = bar.push(sharing::open_button(app, &call.video));
+            bar = bar.push(sharing::change_source(app, &call.video));
         }
-        bar = bar.push(tool(
-            app,
-            ACTIVITY,
-            "Connection diagnostics",
-            Message::Diagnostics,
-            if app.diagnostics {
-                Tone::Selected
-            } else {
-                Tone::Quiet
-            },
-        ));
+        if let Some(call) = &app.call
+            && call.video.panel == crate::video::Panel::Room
+        {
+            bar = bar.push(connection::toggle(app, call));
+        }
     }
     container(bar)
         .padding([12, 22])

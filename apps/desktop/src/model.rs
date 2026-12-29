@@ -82,6 +82,7 @@ pub enum Message {
     Search(String),
     Dismiss,
     Diagnostics,
+    ConnectionDetails,
     Confirm,
     CheckMinimized(window::Id),
     WindowFocused,
@@ -391,6 +392,8 @@ pub struct ActiveCall {
     pub deafened: bool,
     pub audio: AudioState,
     pub network: NetworkStats,
+    pub latency: VecDeque<(Instant, f64)>,
+    pub connection_details: bool,
     pub gains: HashMap<String, f32>,
     pub roster: Vec<String>,
     pub audio_states: HashMap<String, VoiceAudioState>,
@@ -411,6 +414,33 @@ impl PresenceChange {
 }
 
 impl ActiveCall {
+    fn update_network(&mut self, observation: Option<(Instant, NetworkStats)>) {
+        let Some((at, stats)) = observation else {
+            self.network = NetworkStats::default();
+            self.latency.clear();
+            return;
+        };
+        self.network = stats;
+        let Some(ms) = stats.ice_rtt_ms else {
+            self.latency.clear();
+            return;
+        };
+        if let Some(&(last, _)) = self.latency.back() {
+            // Audio updates repeat the latest network observation between polls.
+            if at <= last {
+                return;
+            }
+            // Avoid drawing a continuous line across missed three-second polls.
+            if at.duration_since(last) > Duration::from_secs(7) {
+                self.latency.clear();
+            }
+        }
+        if self.latency.len() == 20 {
+            self.latency.pop_front();
+        }
+        self.latency.push_back((at, ms));
+    }
+
     fn output(&self) -> DeviceSelection {
         self.handle.controls.settings().borrow().output.clone()
     }
@@ -1046,7 +1076,20 @@ impl App {
             Message::Minimized(value) => {
                 self.minimized = value;
             }
-            Message::Diagnostics => self.diagnostics = !self.diagnostics,
+            Message::Diagnostics => {
+                self.diagnostics = !self.diagnostics;
+                if self.diagnostics {
+                    return iced::widget::operation::snap_to(
+                        "voice-room",
+                        iced::widget::scrollable::RelativeOffset::START,
+                    );
+                }
+            }
+            Message::ConnectionDetails => {
+                if let Some(call) = &mut self.call {
+                    call.connection_details = !call.connection_details;
+                }
+            }
             Message::ToggleCommunities => self.show_communities = !self.show_communities,
             Message::TogglePeople => {
                 self.people = Some(!self.people_visible());
@@ -1318,15 +1361,21 @@ impl App {
                     match event {
                         call::Event::Joining => call.status = "Joining",
                         call::Event::Connected => {
+                            if call.status != "Connected" {
+                                call.update_network(None);
+                            }
                             call.status = "Connected";
                             if !std::mem::replace(&mut call.connected_once, true) {
                                 self.call_sounds.play(call.output(), CallCue::Join);
                             }
                         }
-                        call::Event::Recovering => call.status = "Recovering",
+                        call::Event::Recovering => {
+                            call.status = "Recovering";
+                            call.latency.clear();
+                        }
                         call::Event::Stats(audio, network) => {
                             call.audio = *audio;
-                            call.network = network;
+                            call.update_network(network);
                         }
                         call::Event::Roster { snapshot, initial } => {
                             call.audio_states = snapshot.audio_states;
@@ -2492,6 +2541,8 @@ impl App {
                     deafened: false,
                     audio: AudioState::default(),
                     network: NetworkStats::default(),
+                    latency: VecDeque::new(),
+                    connection_details: false,
                     gains: HashMap::new(),
                     roster: Vec::new(),
                     audio_states: HashMap::new(),
@@ -2510,6 +2561,7 @@ impl App {
     }
 
     fn end_call(&mut self) {
+        self.diagnostics = false;
         self.menu.target = None;
         if let Some(platform) = &self.platform {
             platform.target(None);
