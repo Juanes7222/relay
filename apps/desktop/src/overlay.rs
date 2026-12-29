@@ -67,7 +67,7 @@ struct Person {
     name: String,
     color: Color,
     speaking: bool,
-    badges: [Option<char>; 2],
+    badges: [Option<char>; 3],
 }
 
 #[cfg(windows)]

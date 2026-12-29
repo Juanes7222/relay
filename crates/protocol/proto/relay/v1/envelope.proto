@@ -15,6 +15,7 @@ message Envelope {
     VoiceAnswer voice_answer = 13;
     VoiceRestart voice_restart = 14;
     VoiceRoster voice_roster = 15;
+    VoiceAudioState voice_audio_state = 16;
     SubscribeText subscribe_text = 20;
     UnsubscribeText unsubscribe_text = 21;
     TextSubscription text_subscription = 22;
@@ -56,6 +57,16 @@ message VoiceRestart {}
 // requesting roster support during their WebSocket upgrade.
 message VoiceRoster {
   repeated string user_ids = 1;
+  // Complete snapshot. Missing users have no active indicators.
+  map<string, VoiceAudioState> audio_states = 2;
+  bool supports_audio_state = 3;
+}
+
+// Sent only after the media server advertises support. The sender's
+// identity and room come from the authenticated signaling connection.
+message VoiceAudioState {
+  bool muted = 1;
+  bool deafened = 2;
 }
 
 enum VideoSourceKind {

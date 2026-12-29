@@ -18,7 +18,7 @@ use relay_media_server::{
         self, AudioControls, AudioSettings, AudioState, CallCue, CallSounds, DeviceSelection,
     },
 };
-use relay_protocol::v1::{MAX_TEXT_BYTES, envelope::Payload};
+use relay_protocol::v1::{MAX_TEXT_BYTES, VoiceAudioState, envelope::Payload};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
@@ -387,6 +387,7 @@ pub struct ActiveCall {
     pub network: NetworkStats,
     pub gains: HashMap<String, f32>,
     pub roster: Vec<String>,
+    pub audio_states: HashMap<String, VoiceAudioState>,
     pub presence_change: Option<PresenceChange>,
     pub video: crate::video::ViewState,
 }
@@ -430,6 +431,10 @@ impl ActiveCall {
     pub fn audible(&self, id: &str) -> bool {
         self.status == "Connected"
             && !self.deafened
+            && !self
+                .audio_states
+                .get(id)
+                .is_some_and(|state| state.muted || state.deafened)
             && self.gains.get(id) != Some(&0.)
             && self.audio.audible.iter().any(|user| user == id)
     }
@@ -1280,8 +1285,9 @@ impl App {
                             call.audio = *audio;
                             call.network = network;
                         }
-                        call::Event::Roster { users, initial } => {
-                            call.update_roster(users, initial, Instant::now())
+                        call::Event::Roster { snapshot, initial } => {
+                            call.audio_states = snapshot.audio_states;
+                            call.update_roster(snapshot.user_ids, initial, Instant::now())
                         }
                         call::Event::Video(event) => call.video.event(event),
                         call::Event::Ended(error) => {
@@ -2426,6 +2432,7 @@ impl App {
                     network: NetworkStats::default(),
                     gains: HashMap::new(),
                     roster: Vec::new(),
+                    audio_states: HashMap::new(),
                     presence_change: None,
                     video: crate::video::ViewState::default(),
                 });
@@ -2966,19 +2973,89 @@ mod tests {
         let mut app = voice_room();
         let own = app.account.as_ref().unwrap().profile.user.id.to_string();
         let local = |app: &App| audio_badges(app.call.as_ref().unwrap(), &own, true);
-        assert_eq!(local(&app), [None, None]);
+        assert_eq!(local(&app), [None; 3]);
         drop(app.update(Message::Mute));
-        assert_eq!(local(&app), [Some(MIC_OFF), None]);
+        assert_eq!(local(&app), [Some(MIC_OFF), None, None]);
         drop(app.update(Message::Deafen));
-        assert_eq!(local(&app), [Some(MIC_OFF), Some(HEADPHONE_OFF)]);
+        assert_eq!(local(&app), [Some(MIC_OFF), Some(HEADPHONE_OFF), None]);
         let call = app.call.as_mut().unwrap();
-        assert_eq!(audio_badges(call, "guest", false), [None, None]);
+        assert_eq!(audio_badges(call, "guest", false), [None; 3]);
         call.gains.insert("guest".into(), 0.);
-        assert_eq!(audio_badges(call, "guest", false), [Some(VOLUME_X), None]);
+        assert_eq!(
+            audio_badges(call, "guest", false),
+            [None, None, Some(VOLUME_X)]
+        );
         drop(app.update(Message::Mute));
-        assert_eq!(local(&app), [None, Some(HEADPHONE_OFF)]);
+        assert_eq!(local(&app), [None, Some(HEADPHONE_OFF), None]);
         drop(app.update(Message::Deafen));
-        assert_eq!(local(&app), [None, None]);
+        assert_eq!(local(&app), [None; 3]);
+    }
+
+    #[test]
+    fn remote_audio_changes_replace_badges_without_rejoining_or_changing_local_volume() {
+        use crate::view::{HEADPHONE_OFF, MIC_OFF, VOLUME_X, audio_badges};
+        let mut app = voice_room();
+        let guest = Uuid::new_v4().to_string();
+        let mut snapshot = relay_protocol::v1::VoiceRoster {
+            user_ids: vec![guest.clone()],
+            supports_audio_state: true,
+            ..Default::default()
+        };
+        let update = |app: &mut App, snapshot| {
+            drop(app.update(Message::Call(
+                app.call_id,
+                call::Event::Roster {
+                    snapshot,
+                    initial: false,
+                },
+            )));
+            let call = app.call.as_ref().unwrap();
+            assert!(call.presence_change.is_none());
+            audio_badges(call, &guest, false)
+        };
+        assert_eq!(update(&mut app, snapshot.clone()), [None; 3]);
+        app.call.as_mut().unwrap().audio.audible.push(guest.clone());
+        snapshot.audio_states.insert(
+            guest.clone(),
+            VoiceAudioState {
+                muted: true,
+                deafened: false,
+            },
+        );
+        assert_eq!(
+            update(&mut app, snapshot.clone()),
+            [Some(MIC_OFF), None, None]
+        );
+        let call = app.call.as_mut().unwrap();
+        assert!(!call.audible(&guest));
+        assert!(!call.muted && !call.deafened);
+        call.gains.insert(guest.clone(), 0.);
+        snapshot.audio_states.insert(
+            guest.clone(),
+            VoiceAudioState {
+                muted: true,
+                deafened: true,
+            },
+        );
+        assert_eq!(
+            update(&mut app, snapshot.clone()),
+            [Some(MIC_OFF), Some(HEADPHONE_OFF), Some(VOLUME_X)]
+        );
+        snapshot.audio_states.insert(
+            guest.clone(),
+            VoiceAudioState {
+                muted: false,
+                deafened: true,
+            },
+        );
+        assert_eq!(
+            update(&mut app, snapshot),
+            [None, Some(HEADPHONE_OFF), Some(VOLUME_X)]
+        );
+        assert_eq!(
+            update(&mut app, Default::default()),
+            [None, None, Some(VOLUME_X)]
+        );
     }
 
     #[test]

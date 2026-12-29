@@ -24,7 +24,10 @@ pub enum Event {
     Connected,
     Recovering,
     Stats(Box<AudioState>, NetworkStats),
-    Roster { users: Vec<String>, initial: bool },
+    Roster {
+        snapshot: relay_protocol::v1::VoiceRoster,
+        initial: bool,
+    },
     Video(video::Event),
     Ended(&'static str),
 }
@@ -237,12 +240,9 @@ async fn active(
         devices::run(controls_for_audio, packets, output, receiver, stop)
     });
     let audio = controls.state();
-    let mut roster = session.roster();
-    let initial_roster = roster.borrow_and_update().clone();
-    let _ = events.try_send(Event::Roster {
-        users: initial_roster,
-        initial: true,
-    });
+    let mut roster = session.voice_roster();
+    let mut roster_pending = true;
+    let mut initial = true;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut network = NetworkStats::default();
@@ -253,12 +253,19 @@ async fn active(
     let retry = loop {
         tokio::select! {
             _ = stopped(stopping) => break false,
-            changed = roster.changed() => {
+            changed = roster.changed(), if !roster_pending => {
                 if changed.is_err() {
                     break true;
                 }
-                let current = roster.borrow_and_update().clone();
-                let _ = events.try_send(Event::Roster { users: current, initial: false });
+                roster_pending = true;
+            }
+            // Coalesce updates while the UI is busy without blocking audio publication.
+            permit = events.reserve(), if roster_pending => {
+                let Ok(permit) = permit else { break false };
+                let snapshot = roster.borrow_and_update().clone();
+                permit.send(Event::Roster { snapshot, initial });
+                initial = false;
+                roster_pending = false;
             }
             outcome = &mut worker => {
                 joined = true;
@@ -276,6 +283,7 @@ async fn active(
                 }
             }
             _ = tick.tick() => {
+                session.set_audio_state(controls.voice_state());
                 if session.media_connected() {
                     if degraded.take().is_some() {
                         controls.set_connected(true);

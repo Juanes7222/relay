@@ -586,7 +586,7 @@ mod tests {
                 name: "Speaker".into(),
                 color: Color::WHITE,
                 speaking: true,
-                badges: [None; 2],
+                badges: [None; 3],
             }],
             cameras: vec![Camera {
                 name: "Camera".into(),
@@ -612,13 +612,17 @@ mod tests {
             scene.cameras.clear();
             scene.people.clear();
             for (name, badges) in [
-                ("Mira", [Some(MIC_OFF), None]),
-                ("Luna", [None, Some(HEADPHONE_OFF)]),
+                ("Mira", [Some(MIC_OFF), None, None]),
+                ("Luna", [None, Some(HEADPHONE_OFF), None]),
                 (
                     "A very long username that needs truncation",
-                    [Some(MIC_OFF), Some(HEADPHONE_OFF)],
+                    [Some(MIC_OFF), Some(HEADPHONE_OFF), None],
                 ),
-                ("Sam", [Some(VOLUME_X), None]),
+                ("Sam", [None, None, Some(VOLUME_X)]),
+                (
+                    "Another long username",
+                    [Some(MIC_OFF), Some(HEADPHONE_OFF), Some(VOLUME_X)],
+                ),
             ] {
                 scene.people.push(Person {
                     name: name.into(),
@@ -652,6 +656,7 @@ mod tests {
             assert_ne!(status(0), status(1));
             assert_eq!(status(1), status(2));
             assert_ne!(status(0), status(3));
+            assert_eq!(status(3), status(4));
             let first = 2 * (layout.row + layout.gap) as usize;
             assert!(
                 pixels[first * width..(first + layout.row as usize) * width]

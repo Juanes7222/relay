@@ -118,6 +118,7 @@ async fn main() -> Result<()> {
                             }
                             _ = heartbeat.tick() => match session.state() {
                                 RTCPeerConnectionState::Connected => {
+                                    session.set_audio_state(controls.voice_state());
                                     if disconnected.take().is_some() {
                                         controls.set_connected(true);
                                         tracing::info!("voice media path recovered");

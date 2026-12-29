@@ -16,15 +16,18 @@ fn shortcut_hint(app: &App, action: Shortcut, label: &str) -> String {
     }
 }
 
-pub(crate) fn audio_badges(call: &ActiveCall, id: &str, local: bool) -> [Option<char>; 2] {
-    if local {
-        [
-            call.muted.then_some(MIC_OFF),
-            call.deafened.then_some(HEADPHONE_OFF),
-        ]
+pub(crate) fn audio_badges(call: &ActiveCall, id: &str, local: bool) -> [Option<char>; 3] {
+    let (muted, deafened) = if local {
+        (call.muted, call.deafened)
     } else {
-        [(call.gains.get(id) == Some(&0.)).then_some(VOLUME_X), None]
-    }
+        let state = call.audio_states.get(id).copied().unwrap_or_default();
+        (state.muted, state.deafened)
+    };
+    [
+        muted.then_some(MIC_OFF),
+        deafened.then_some(HEADPHONE_OFF),
+        (!local && call.gains.get(id) == Some(&0.)).then_some(VOLUME_X),
+    ]
 }
 
 pub(super) fn badge(glyph: char, size: u32) -> View<'static> {

@@ -30,6 +30,108 @@ async fn connect(base: &str, room: &str) -> Client {
     (peer, receiver)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn room_audio_state_reaches_late_joiners_and_clears_on_leave() {
+    use axum::{Json, Router, routing::post};
+    use relay_media_server::{
+        admission::NodeAuthorizer,
+        devices::{AudioControls, AudioSettings},
+    };
+    use relay_protocol::{
+        control::{VoiceAuthorization, VoiceGrantCheck},
+        v1::VoiceAudioState,
+    };
+    use uuid::Uuid;
+
+    // Stand in for the private grant service. Both peers use real signaling and WebRTC.
+    async fn authorize(Json(grant): Json<VoiceGrantCheck>) -> Json<VoiceAuthorization> {
+        let id = Uuid::parse_str(grant.token.strip_prefix("sample_").unwrap()).unwrap();
+        Json(VoiceAuthorization {
+            room_id: grant.room_id,
+            user_id: id,
+            session_id: id,
+            expires_at: i64::MAX,
+        })
+    }
+    async fn wait_for(
+        peer: &VoiceSession,
+        user: Uuid,
+        state: Option<VoiceAudioState>,
+        count: usize,
+    ) {
+        let mut updates = peer.voice_roster();
+        let id = user.to_string();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            updates
+                .wait_for(|snapshot| {
+                    snapshot.supports_audio_state
+                        && snapshot.user_ids.len() == count
+                        && snapshot.audio_states.get(&id) == state.as_ref()
+                        && snapshot.audio_states.len() == usize::from(state.is_some())
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("voice indicators did not converge");
+    }
+    let control = Router::new()
+        .route("/internal/v1/voice/claim", post(authorize))
+        .route("/internal/v1/voice/renew", post(authorize));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let grants = tokio::spawn(axum::serve(listener, control).into_future());
+    let network = MediaNetwork::default();
+    let authorizer = NodeAuthorizer::new(&origin, "t".repeat(43)).unwrap();
+    let sfu = Sfu::authenticated(authorizer, network.clone());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!(
+        "ws://{}/voice/{}",
+        listener.local_addr().unwrap(),
+        Uuid::new_v4()
+    );
+    let server = tokio::spawn(axum::serve(listener, sfu.router()).into_future());
+
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let (mut alice, _) = VoiceSession::connect(&url, &format!("sample_{first}"), &network)
+        .await
+        .unwrap();
+    let controls = AudioControls::new(AudioSettings::default());
+    controls.set_muted(true);
+    alice.set_audio_state(controls.voice_state());
+    alice.wait_connected().await.unwrap();
+    wait_for(&alice, first, Some(controls.voice_state()), 1).await;
+    let (mut bob, _) = VoiceSession::connect(&url, &format!("sample_{second}"), &network)
+        .await
+        .unwrap();
+    bob.wait_connected().await.unwrap();
+    wait_for(&bob, first, Some(controls.voice_state()), 2).await;
+    for (muted, deafened) in [(true, true), (false, true), (false, false)] {
+        controls.set_muted(muted);
+        controls.set_deafened(deafened);
+        alice.set_audio_state(controls.voice_state());
+        wait_for(
+            &bob,
+            first,
+            (muted || deafened).then_some(VoiceAudioState { muted, deafened }),
+            2,
+        )
+        .await;
+    }
+    controls.set_gain(&first.to_string(), 0.);
+    controls.set_push_to_talk(true);
+    assert_eq!(controls.voice_state(), VoiceAudioState::default());
+    controls.set_deafened(true);
+    bob.set_audio_state(controls.voice_state());
+    wait_for(&alice, second, Some(controls.voice_state()), 2).await;
+    bob.close().await;
+    wait_for(&alice, second, None, 1).await;
+    alice.close().await;
+    server.abort();
+    grants.abort();
+}
+
 async fn switch_membership(sfu: &Sfu, expected: usize) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while sfu.stats().participants != expected {
