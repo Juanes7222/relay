@@ -202,7 +202,16 @@ impl App {
                 }
             }
             Event::Accounts(generation, result) if generation == self.generation => match result {
-                Ok(accounts) => self.federation.accounts = Some(accounts),
+                Ok(accounts) => {
+                    if let Some(account) = self.account.as_mut() {
+                        account
+                            .profile
+                            .user
+                            .display_name
+                            .clone_from(&accounts.profile.display_name);
+                    }
+                    self.federation.accounts = Some(accounts);
+                }
                 Err(Error::Rejected { status: 404, .. }) => self.federation.accounts = None,
                 Err(error) if error.unauthorized() => return self.expired(),
                 Err(error) => self.error = Some(identity_error(error)),
@@ -238,7 +247,10 @@ impl App {
                         .is_some_and(|(id, _)| *id == user) =>
             {
                 match result {
-                    Ok(profile) => self.federation.peer = Some((user, Some(profile))),
+                    Ok(profile) => {
+                        self.federation.peer = Some((user, Some(profile)));
+                        return self.fetch_pictures();
+                    }
                     Err(error) if error.unauthorized() => return self.expired(),
                     Err(error) => {
                         self.federation.peer = None;

@@ -38,12 +38,17 @@ The routes below are relative to `/api/v1`. JSON bodies require `Content-Type: a
 | `POST /auth/register` | Send `username`, `password`, `invitation`. Returns 201 with `user`, `session`, and `token`. |
 | `POST /auth/login` | Send `username` and `password`. Returns the same structure with 200. |
 | `PUT /auth/password` | Send `current_password` and `new_password`. Returns 204. |
-| `GET /me` | Returns `id` and `username`. |
+| `GET /me` | Returns `id`, `username` and optional `display_name`, `picture_id` and `banner_id`. |
+| `PATCH /me/identity` | Edit the current user's `username`, `display_name` (100 characters), `picture` or `banner`. A username conflict returns 409. |
+| `PATCH /communities/{community}/identity` | Managers can edit `name`, `description` (160 characters), `picture` or `banner`. |
+| `GET /pictures/{picture_id}` | Returns the current [thumbnail](adr/0013-identity-pictures.md) as a Base64 JSON string to authorized viewers. |
+| `GET /pictures/{picture_id}/preview` | Returns a JSON pair of the Base64 poster and a boolean indicating whether a loop exists. Accepts either poster ID. |
+| `GET /pictures/{picture_id}/motion` | Returns a Base64 zlib frame sequence. An absent or inaccessible loop returns 404. |
 | `GET /sessions` | Returns the `current` session ID and active `sessions` with IDs and expiry times. |
 | `DELETE /sessions/current`, `DELETE /sessions/{session}` | Log out or revoke another session belonging to this account. |
 | `GET /communities`, `POST /communities` | Lists the caller's communities or creates a private community with `name`. The creator becomes its owner. |
 | `GET /communities/{community}`, `PUT /communities/{community}` | Reads community details or replaces its `name`. |
-| `GET /communities/{community}/members` | Lists members with `user_id`, `username`, and `role`. |
+| `GET /communities/{community}/members` | Lists members with `user_id`, `username`, `role`, optional `display_name` and `picture_id`. |
 | `PUT /communities/{community}/members/{user}`, `DELETE /communities/{community}/members/{user}` | Sets `role` or removes the membership. Non-owners can leave by deleting their own membership. |
 | `GET /communities/{community}/invitations`, `POST /communities/{community}/invitations` | Lists invitations or creates a member invitation without a request body. Creation returns `id`, `expires_at`, `status`, and `token`. |
 | `DELETE /communities/{community}/invitations/{invitation}` | Revokes an active invitation scoped to that community. |
@@ -60,7 +65,21 @@ The routes below are relative to `/api/v1`. JSON bodies require `Content-Type: a
 
 Community, channel, membership, and invitation collections return up to 50 entries in `items` and an optional `next` ID. Pass it as `?after=<UUID>` to continue. Roles are `member`, `admin`, and `owner`. An owner can change member and admin roles. Administrators and owners manage invitations, the community name, and channels within their own role. Administrators can remove members. Owners can remove members and administrators. Owners retain their role and membership.
 
-Errors use `{"error":"code"}`. Responses use 401 for missing or invalid authentication, 403 when a visible operation requires more privilege, 404 for inaccessible or missing resources, 409 for conflicts, 429 for rate limits, and 503 when work or dependencies are unavailable. Client inputs are bounded to 8 KiB of JSON per public request. Password work has four worker permits, at most 60 attempts per minute across the process, and at most ten attempts per minute per normalized login name, password-change account, or registration path. The API admits at most 64 concurrent public and internal handlers. The service logs route patterns, results, and timings without raw paths, credentials, or payloads.
+Errors use `{"error":"code"}`. Responses use 401 for missing or invalid authentication, 403 when a visible operation requires more privilege, 404 for inaccessible or missing resources, 409 for conflicts, 429 for rate limits, and 503 when work or dependencies are unavailable. Client inputs are bounded to 8 KiB of JSON per public request except for the two identity edits, which accept 6 MiB. Allow those paths through the reverse proxy before deploying the desktop update. Identity edits preserve omitted or null fields. Send an empty string to clear a picture, banner, display name or description. A replacement picture uses standard padded Base64 of exactly 65,536 RGBA8 bytes. A banner uses 388,800 bytes (540 × 180). Include `picture_motion` or `banner_motion` only alongside its replacement poster. Omitting the motion field on replacement clears that loop. See [the frame format and limits](adr/0015-identity-banners-and-motion.md). Password work has four worker permits, at most 60 attempts per minute across the process, and at most ten attempts per minute per normalized login name, password-change account, or registration path. The API admits at most 64 concurrent public and internal handlers. The service logs route patterns, results, and timings without raw paths, credentials, or payloads.
+
+## Slash command administration
+
+All paths below are under `/api/v1` and require a bearer session. Owners and administrators manage commands up to their own role. The channel catalog returns only enabled commands the caller can run in that text channel.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/communities/{community}/commands` | List managed commands and their effective settings |
+| GET | `/communities/{community}/channels/{channel}/commands` | List available command names, descriptions, and argument types |
+| POST | `/communities/{community}/commands/{name}` | Create a custom command |
+| PUT | `/communities/{community}/commands/{name}` | Update a custom command or override a built-in |
+| DELETE | `/communities/{community}/commands/{name}` | Delete a custom command or restore built-in defaults |
+
+A command name starts with a lowercase ASCII letter and uses up to 32 lowercase ASCII letters, digits, underscores, or hyphens. Create and update bodies contain `description`, `response`, `minimum_role`, `channel_id`, and `enabled`. Set `response` to `null` for built-ins. Omit `channel_id` or set it to `null` to permit any accessible text channel in the community. A community can have up to 32 custom commands. The [realtime protocol](realtime.md#slash-command-invocation) describes invocation and retries.
 
 ## Media authorization contract
 

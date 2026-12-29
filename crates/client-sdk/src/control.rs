@@ -21,6 +21,9 @@ pub(crate) fn initialize_tls() {
 pub struct User {
     pub id: Uuid,
     pub username: String,
+    pub display_name: Option<String>,
+    pub picture_id: Option<Uuid>,
+    pub banner_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,6 +83,9 @@ impl std::fmt::Display for Kind {
 pub struct Community {
     pub id: Uuid,
     pub name: String,
+    pub description: Option<String>,
+    pub picture_id: Option<Uuid>,
+    pub banner_id: Option<Uuid>,
     pub role: Role,
     #[serde(default)]
     pub is_public: bool,
@@ -90,6 +96,8 @@ pub struct PublicCommunity {
     pub id: Uuid,
     pub name: String,
     pub joined: bool,
+    pub description: Option<String>,
+    pub picture_id: Option<Uuid>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -113,6 +121,8 @@ pub struct Channel {
 pub struct Member {
     pub user_id: Uuid,
     pub username: String,
+    pub display_name: Option<String>,
+    pub picture_id: Option<Uuid>,
     pub role: Role,
 }
 
@@ -215,6 +225,15 @@ impl Control {
         token: Option<&str>,
         body: Option<Value>,
     ) -> Result<T, Error> {
+        let limit = if method == Method::GET && path.starts_with("pictures/") {
+            if path.ends_with("/motion") {
+                4 * 1024 * 1024
+            } else {
+                540 * 1024
+            }
+        } else {
+            MAX_RESPONSE
+        };
         let endpoint = self
             .base
             .join(&format!("/api/v1/{path}"))
@@ -230,7 +249,7 @@ impl Control {
         let status = response.status();
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
-            if bytes.len() + chunk.len() > MAX_RESPONSE {
+            if bytes.len() + chunk.len() > limit {
                 return Err(Error::Response);
             }
             bytes.extend_from_slice(&chunk);

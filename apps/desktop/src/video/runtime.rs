@@ -12,7 +12,7 @@ use relay_media_server::{
     client::NetworkStats,
     devices::AudioState,
     video::{
-        AvSync, IncomingVideo, MAX_VIDEO_SUBSCRIPTIONS, SourceKind, VideoPublisher, VideoSession,
+        AvSync, IncomingVideo, SourceKind, VideoPublisher, VideoSession,
         codec::{self, PreferredDecoder, PreferredEncoder, Quality, RgbaFrame},
     },
 };
@@ -89,16 +89,10 @@ pub async fn run(
             .filter(|p| !p.local)
             .map(|p| p.id)
             .collect();
-        let subscriptions: Vec<_> = if desired.visible {
-            desired
-                .watching
-                .into_iter()
-                .filter(|id| valid.contains(id))
-                .take(MAX_VIDEO_SUBSCRIPTIONS)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let subscriptions: Vec<_> = desired
+            .subscriptions()
+            .filter(|id| valid.contains(id))
+            .collect();
         running.retain(|id, task| {
             let keep = valid.contains(id) && !task.is_finished();
             if !keep {
@@ -553,7 +547,7 @@ async fn decode(
     let mut decoder = PreferredDecoder::default();
     let mut last_presented = Instant::now() - Duration::from_secs(1);
     let id = track.id;
-    let selected = |request: &Request| request.visible && request.watching.contains(&id);
+    let selected = |request: &Request| request.subscriptions().any(|selected| selected == id);
     let mut waiting_for_keyframe = true;
     loop {
         let frame = tokio::select! {
@@ -577,7 +571,13 @@ async fn decode(
         let audio_buffer =
             Duration::from_millis(u64::from(audio.borrow().playout.current_target_ms));
         let present_at = Instant::now() + sync.presentation_delay(track.id, &frame, audio_buffer);
-        let present = last_presented.elapsed() >= Duration::from_millis(48);
+        // Keep decoding reference frames, but copy fewer frames for the small player.
+        let interval_ms = if requests.borrow().floating == Some(id) {
+            64
+        } else {
+            48
+        };
+        let present = last_presented.elapsed() >= Duration::from_millis(interval_ms);
         let result = tokio::task::spawn_blocking(move || {
             let decoded = decoder.decode(&frame.data, frame.keyframe, present);
             (decoder, decoded)

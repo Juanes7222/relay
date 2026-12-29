@@ -111,6 +111,8 @@ pub struct ExternalProfile {
 
 #[derive(Clone, Deserialize)]
 pub struct PublicProfile {
+    pub picture_id: Option<Uuid>,
+    pub banner_id: Option<Uuid>,
     pub id: Uuid,
     pub username: String,
     #[serde(flatten)]

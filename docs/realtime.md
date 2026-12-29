@@ -27,9 +27,15 @@ Upgrade `GET /api/v1/realtime` using the same bearer session as the REST API. Th
 
 `RealtimeError` contains a stable code. A fatal error ends the connection. Invalid credentials at upgrade return HTTP 401. A revoked or expired session ends an active socket. If channel access changes, the server drops the subscription and sends `subscription_revoked`. An unavailable or inaccessible channel returns `not_found`. Administrative changes and deletes use the existing control API. A future or invalid cursor yields `invalid_cursor`. If that occurs, discard that local checkpoint and reload from history before resuming live delivery.
 
+## Slash command invocation
+
+Read the channel's available commands from `GET /api/v1/communities/{community}/channels/{channel}/commands`. Send `InvokeSlashCommand` with the channel ID, a client-generated message UUID, the lowercase command name, and its argument. The server replies with `TextAccepted` and publishes the result as `TextCreated`. It returns `command_unavailable` when the command is missing, disabled, or outside the caller's role or channel scope. Invalid input produces `invalid_command_argument` or `invalid_command_sides`.
+
+The channel transaction stores the result and invocation together. Retrying with the same UUID and identical invocation returns the original result, even after a configuration change. Reusing that UUID for a different invocation, channel, or plain message conflicts. Messages retain the v1 text wire format. Clients can use the channel catalog to detect support before sending the new request payload.
+
 ## Limits and recovery
 
-A temporary database failure during command processing closes the realtime connection. The SDK reconnects and replays pending commands with their original identifiers. The desktop keeps a durable draft queued until the server acknowledges or rejects the operation.
+A temporary database failure during command processing closes the realtime connection. The SDK reconnects and replays pending commands with their original identifiers. The desktop keeps plain messages in its durable queue until the server acknowledges or rejects them. Submitted slash commands are tracked in memory until the server replies.
 
 The server admits up to 128 realtime sockets, eight per user, and eight subscriptions per socket. It accepts up to 20 commands per second per socket with an initial burst of 40. The frame and message limit is 64 KiB. The server checks active access on delivery and checks idle subscriptions every two seconds. It sends WebSocket pings every 20 seconds and allows ten seconds for the matching pong. A socket that cannot write a frame within two seconds is disconnected. Other connections keep processing independently. The server logs connection counts, timeouts, and commit timings at debug or trace levels without logging message contents or bearer credentials.
 

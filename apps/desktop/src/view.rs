@@ -4,8 +4,12 @@ mod context;
 mod discovery;
 mod federation;
 mod feedback;
+mod identity;
+mod player;
 mod scenery;
 mod settings;
+mod sharing;
+mod slash;
 mod style;
 mod transition;
 mod voice;
@@ -26,14 +30,27 @@ use crate::{
     model::{AdminField, App, Field, MenuTarget, Message, Pane, Pref, device_label, scroll_id},
     remote::Change,
 };
-use art::{avatar, mark};
+#[cfg(windows)]
+pub(crate) use art::avatar_color;
+use art::mark;
 use feedback::{Effect, control};
+use identity::avatar;
 use scenery::landscape;
 use settings::{manage, preferences, sessions};
-pub use style::theme;
 use style::*;
+pub use style::{palette_theme, theme};
 
 type View<'a> = Element<'a, Message>;
+
+pub fn window_view(app: &App, id: iced::window::Id) -> View<'_> {
+    if id == app.windows.main {
+        view(app)
+    } else if app.windows.floating == Some(id) {
+        player::floating(app, id)
+    } else {
+        Space::new().into()
+    }
+}
 
 pub fn view(app: &App) -> View<'_> {
     if app.initializing {
@@ -45,12 +62,22 @@ pub fn view(app: &App) -> View<'_> {
     let body = match app.pane {
         Pane::Chat => chat::conversation(app),
         Pane::Voice => voice::room(app),
-        Pane::Manage | Pane::Channels | Pane::Members => manage(app),
+        Pane::Manage | Pane::Channels | Pane::Commands | Pane::Members | Pane::JoinCommunity => {
+            manage(app)
+        }
         Pane::Preferences | Pane::Appearance => preferences(app),
-        Pane::Sessions => sessions(app),
+        Pane::Profile | Pane::Connections | Pane::Sessions => sessions(app),
         Pane::Discover => discovery::page(app),
     };
-    let mut workspace = column![header(app), divider()].width(Fill).height(Fill);
+    let theater = app.pane == Pane::Voice
+        && app
+            .call
+            .as_ref()
+            .is_some_and(|c| matches!(c.video.panel, crate::video::Panel::Theater(_)));
+    let mut workspace = column![].width(Fill).height(Fill);
+    if !theater {
+        workspace = workspace.push(header(app)).push(divider());
+    }
     if let Some(error) = &app.error {
         workspace = workspace.push(banner(app, error.clone(), None));
     } else if !app.online() {
@@ -90,10 +117,14 @@ pub fn view(app: &App) -> View<'_> {
         }
     }
     if let Some((_, profile)) = &app.federation.peer {
-        workspace = workspace.push(federation::peer_profile(profile.as_ref()));
+        workspace = workspace.push(federation::peer_profile(app, profile.as_ref()));
     }
     workspace = workspace.push(transition::page(app, body));
-    let mut page = column![row![navigation(app), workspace].height(Fill)];
+    let mut main = row![].height(Fill);
+    if !theater {
+        main = main.push(navigation(app));
+    }
+    let mut page = column![main.push(workspace)];
     if let Some(call) = &app.call {
         page = page.push(divider()).push(voice::controls(app, call));
     }
@@ -139,7 +170,13 @@ fn vertical_scroll() -> scrollable::Direction {
     )
 }
 
-fn tool(app: &App, glyph: char, hint: &'static str, action: Message, tone: Tone) -> View<'static> {
+fn tool(
+    app: &App,
+    glyph: char,
+    hint: impl Into<String>,
+    action: Message,
+    tone: Tone,
+) -> View<'static> {
     tooltip(
         control(
             app,
@@ -149,7 +186,7 @@ fn tool(app: &App, glyph: char, hint: &'static str, action: Message, tone: Tone)
             tone,
             Effect::Icon,
         ),
-        text(hint).size(13),
+        text(hint.into()).size(13),
         tooltip::Position::FollowCursor,
     )
     .gap(9)
@@ -464,11 +501,7 @@ fn navigation(app: &App) -> View<'_> {
     let Some(account) = &app.account else {
         return Space::new().into();
     };
-    let selected = account
-        .catalog
-        .communities
-        .iter()
-        .find(|c| Some(c.id) == app.community);
+    let selected = app.selected_community();
     let name = selected.map_or("Communities", |c| c.name.as_str());
     let top = row![
         logo(app),
@@ -477,19 +510,27 @@ fn navigation(app: &App) -> View<'_> {
             app,
             PLUS,
             "Create or join a community",
-            Message::Pane(Pane::Manage),
+            Message::Pane(Pane::JoinCommunity),
             Tone::Quiet
         )
     ]
     .align_y(Alignment::Center);
     let mut selector = column![].width(Fill);
     if !compact(app) && selected.is_some() {
-        selector = selector.push(container(landscape(false)).height(76).width(Fill));
+        selector = selector.push(
+            container(identity::banner(
+                app,
+                selected.and_then(|c| c.banner_id),
+                false,
+            ))
+            .height(76)
+            .width(Fill),
+        );
     }
     let selector = selector.push(
         container(
             row![
-                icon(GLOBE).size(17),
+                identity::community_icon(app, selected.and_then(|c| c.picture_id), 26.),
                 heading(name, 16).width(Fill),
                 art::disclosure(app.show_communities, app.motion_enabled())
             ]
@@ -529,7 +570,7 @@ fn navigation(app: &App) -> View<'_> {
                 PLUS,
                 "Create or join",
                 Tone::Quiet,
-                Message::Pane(Pane::Manage),
+                Message::Pane(Pane::JoinCommunity),
             ))
             .push(divider());
     }
@@ -583,9 +624,12 @@ fn navigation(app: &App) -> View<'_> {
                 for id in &call.roster {
                     if let Some(member) = app.members.iter().find(|m| m.user_id.to_string() == *id)
                     {
-                        let mut participant = row![avatar(id, 21.), quiet(&member.username)]
-                            .spacing(8)
-                            .align_y(Alignment::Center);
+                        let mut participant = row![
+                            avatar(app, id, 21.),
+                            quiet(member.display_name.as_ref().unwrap_or(&member.username))
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center);
                         let speaking = if member.user_id == account.profile.user.id {
                             call.local_speaking()
                         } else {
@@ -623,13 +667,20 @@ fn navigation(app: &App) -> View<'_> {
             SETTINGS_2,
             "Community settings",
             Pane::Manage,
-            matches!(app.pane, Pane::Manage | Pane::Channels | Pane::Members),
+            matches!(
+                app.pane,
+                Pane::Manage
+                    | Pane::Channels
+                    | Pane::Commands
+                    | Pane::Members
+                    | Pane::JoinCommunity
+            ),
         ),
         (
-            MONITOR,
-            "Sessions",
-            Pane::Sessions,
-            app.pane == Pane::Sessions,
+            USER_ROUND,
+            "Profile & sessions",
+            Pane::Profile,
+            matches!(app.pane, Pane::Profile | Pane::Connections | Pane::Sessions),
         ),
     ] {
         let tone = if selected {
@@ -650,9 +701,13 @@ fn navigation(app: &App) -> View<'_> {
     };
     let user = &account.profile.user;
     let profile = row![
-        avatar(&user.id.to_string(), 35.),
+        button(avatar(app, &user.id.to_string(), 35.))
+            .padding(0)
+            .style(button::text)
+            .on_press(Message::Pane(Pane::Profile)),
         column![
-            heading(&user.username, 14),
+            heading(user.display_name.as_ref().unwrap_or(&user.username), 14)
+                .wrapping(text::Wrapping::None),
             quiet(if app.online() { "Online" } else { "Offline" })
                 .size(12)
                 .style(if app.online() {
@@ -697,11 +752,21 @@ fn navigation(app: &App) -> View<'_> {
 }
 
 fn nav_item(app: &App, glyph: char, label: &str, tone: Tone, action: Message) -> View<'static> {
+    let leading = if let Message::Community(id) = &action {
+        let key = app
+            .account
+            .as_ref()
+            .and_then(|a| a.catalog.communities.iter().find(|c| c.id == *id))
+            .and_then(|c| c.picture_id);
+        identity::community_icon(app, key, 22.)
+    } else {
+        icon(glyph).size(18).width(20).into()
+    };
     control(
         app,
         button(
             row![
-                icon(glyph).size(18).width(20),
+                leading,
                 text(label.to_owned()).size(15).font(MEDIUM).width(Fill)
             ]
             .spacing(11)
@@ -729,7 +794,7 @@ fn header(app: &App) -> View<'_> {
                 .and_then(|call| app.account.as_ref()?.catalog.channel(call.handle.channel))
                 .map_or("Voice", |c| c.name.as_str()),
         ),
-        Pane::Manage | Pane::Channels | Pane::Members => (
+        Pane::Manage | Pane::Channels | Pane::Commands | Pane::Members | Pane::JoinCommunity => (
             SETTINGS_2,
             if compact(app) {
                 "Community"
@@ -738,7 +803,7 @@ fn header(app: &App) -> View<'_> {
             },
         ),
         Pane::Preferences | Pane::Appearance => (SETTINGS, "Preferences"),
-        Pane::Sessions => (MONITOR, "Sessions"),
+        Pane::Profile | Pane::Connections | Pane::Sessions => (USER_ROUND, "Profile & sessions"),
         Pane::Discover => (SEARCH, "Discover"),
     };
     let mut bar = row![
@@ -805,7 +870,7 @@ fn header(app: &App) -> View<'_> {
                 },
             ));
         }
-    } else if app.pane == Pane::Sessions {
+    } else if matches!(app.pane, Pane::Profile | Pane::Connections | Pane::Sessions) {
         bar = bar.push(
             button(
                 row![icon(LOG_OUT), text("Sign out").size(14)]
@@ -821,6 +886,12 @@ fn header(app: &App) -> View<'_> {
     } else if app.pane == Pane::Voice {
         if let Some(notice) = voice::notice(app) {
             bar = bar.push(notice);
+        }
+        if let Some(call) = &app.call
+            && call.video.available
+            && call.video.panel == crate::video::Panel::Room
+        {
+            bar = bar.push(sharing::open_button(app, &call.video));
         }
         bar = bar.push(tool(
             app,

@@ -121,9 +121,18 @@ pub(super) fn page(app: &App) -> View<'_> {
                 )
             };
             communities = communities.push(
-                row![text(&community.name).width(Fill), action]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
+                row![
+                    identity::community_icon(app, community.picture_id, 36.),
+                    column![
+                        text(&community.name),
+                        community.description.as_ref().map(quiet)
+                    ]
+                    .spacing(4)
+                    .width(Fill),
+                    action
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
             );
         }
         if let Some(next) = page.next {

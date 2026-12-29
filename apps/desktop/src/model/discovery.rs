@@ -57,7 +57,10 @@ impl App {
                 self.discovery.busy = false;
                 match result {
                     Ok(Output::User(user)) => self.discovery.user_result = Some(user),
-                    Ok(Output::Communities(page)) => self.discovery.communities = Some(page),
+                    Ok(Output::Communities(page)) => {
+                        self.discovery.communities = Some(page);
+                        return self.fetch_pictures();
+                    }
                     Ok(Output::Friends(friends)) => self.discovery.friends = friends,
                     Ok(Output::Joined(id)) => {
                         if let Some(entry) = self

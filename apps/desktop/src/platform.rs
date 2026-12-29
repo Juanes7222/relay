@@ -3,6 +3,8 @@ use std::sync::Arc;
 use relay_media_server::devices::AudioControls;
 use tokio::sync::mpsc;
 
+use crate::voice_shortcuts;
+
 pub fn icon_rgba() -> Vec<u8> {
     let mut pixels = Vec::with_capacity(32 * 32 * 4);
     for y in 0..32 {
@@ -29,12 +31,20 @@ pub fn icon_rgba() -> Vec<u8> {
 pub enum Action {
     Show,
     Quit,
+    #[cfg(windows)]
+    VoiceShortcut {
+        call_id: u64,
+        action: voice_shortcuts::Action,
+    },
 }
 
 #[cfg(windows)]
 mod native {
     use super::*;
-    use std::sync::{Mutex, Weak};
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, Weak},
+    };
 
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
     use tray_icon::{
@@ -47,6 +57,8 @@ mod native {
         current: Option<HotKey>,
         target: Option<Weak<AudioControls>>,
         pressed: bool,
+        call_id: Option<u64>,
+        voice_keys: HashMap<voice_shortcuts::Action, HotKey>,
     }
 
     pub struct Platform {
@@ -57,7 +69,7 @@ mod native {
 
     impl Platform {
         pub fn new(actions: mpsc::Sender<Action>) -> Self {
-            let tray = build_tray(actions).ok();
+            let tray = build_tray(actions.clone()).ok();
             let shortcut = Arc::new(Mutex::new(Shortcut::default()));
             let handler = shortcut.clone();
             GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
@@ -72,6 +84,14 @@ mod native {
                             target.set_talk_key(pressed);
                         }
                     }
+                } else if event.state == HotKeyState::Pressed
+                    && let Some(call_id) = shortcut.call_id
+                    && let Some((&action, _)) = shortcut
+                        .voice_keys
+                        .iter()
+                        .find(|(_, key)| key.id() == event.id)
+                {
+                    let _ = actions.try_send(Action::VoiceShortcut { call_id, action });
                 }
             }));
             Self {
@@ -85,14 +105,72 @@ mod native {
             self.tray.is_some()
         }
 
-        pub fn target(&self, controls: Option<&Arc<AudioControls>>) {
+        pub fn target(&self, target: Option<(u64, &Arc<AudioControls>)>) {
             if let Ok(mut shortcut) = self.shortcut.lock() {
                 if let Some(previous) = shortcut.target.as_ref().and_then(Weak::upgrade) {
                     previous.set_talk_key(false);
                 }
-                shortcut.target = controls.map(Arc::downgrade);
+                shortcut.call_id = target.map(|(id, _)| id);
+                shortcut.target = target.map(|(_, controls)| Arc::downgrade(controls));
                 // A held key must be released before it can activate a new call.
             }
+        }
+
+        pub fn has_global_voice_shortcut(&self, action: voice_shortcuts::Action) -> bool {
+            self.shortcut
+                .lock()
+                .is_ok_and(|state| state.voice_keys.contains_key(&action))
+        }
+
+        pub fn configure_voice_shortcut(
+            &self,
+            action: voice_shortcuts::Action,
+            binding: Option<&str>,
+        ) -> Result<(), &'static str> {
+            let mut state = self
+                .shortcut
+                .lock()
+                .map_err(|_| "Global shortcuts are unavailable.")?;
+            let previous = state.voice_keys.get(&action).copied();
+            let next = binding
+                .map(str::parse::<HotKey>)
+                .transpose()
+                .map_err(|_| "That global shortcut is invalid.")?;
+            if previous == next {
+                return Ok(());
+            }
+            if next.is_some_and(|key| {
+                state.current.is_some_and(|talk| talk.id() == key.id())
+                    || state
+                        .voice_keys
+                        .values()
+                        .any(|registered| registered.id() == key.id())
+            }) {
+                return Err("That shortcut is assigned to another Relay control.");
+            }
+            let keys = self
+                .keys
+                .as_ref()
+                .ok_or("Global shortcuts are unavailable.")?;
+            if let Some(next) = next {
+                keys.register(next).map_err(
+                    |_| "That global shortcut is already in use or reserved by Windows.",
+                )?;
+            }
+            if let Some(previous) = previous
+                && keys.unregister(previous).is_err()
+            {
+                if let Some(next) = next {
+                    let _ = keys.unregister(next);
+                }
+                return Err("Could not release the previous global shortcut.");
+            }
+            if let Some(key) = next {
+                state.voice_keys.insert(action, key);
+            } else {
+                state.voice_keys.remove(&action);
+            }
+            Ok(())
         }
 
         pub fn configure(&self, enabled: bool, key: &str) -> Result<(), &'static str> {
@@ -104,6 +182,18 @@ mod native {
                 .shortcut
                 .lock()
                 .map_err(|_| "Global shortcuts are unavailable.")?;
+            let next = enabled
+                .then(|| key.parse::<HotKey>())
+                .transpose()
+                .map_err(|_| "Enter a shortcut such as F8 or Ctrl+Shift+F8.")?;
+            if next.is_some_and(|key| {
+                shortcut
+                    .voice_keys
+                    .values()
+                    .any(|binding| binding.id() == key.id())
+            }) {
+                return Err("That shortcut is assigned to a call control.");
+            }
             if let Some(previous) = shortcut.current.take() {
                 let _ = keys.unregister(previous);
             }
@@ -111,10 +201,7 @@ mod native {
             if let Some(target) = shortcut.target.as_ref().and_then(Weak::upgrade) {
                 target.set_talk_key(false);
             }
-            if enabled {
-                let key = key
-                    .parse::<HotKey>()
-                    .map_err(|_| "Enter a shortcut such as F8 or Ctrl+Shift+F8.")?;
+            if let Some(key) = next {
                 keys.register(key)
                     .map_err(|_| "That shortcut is already in use. Choose another.")?;
                 shortcut.current = Some(key);
@@ -180,7 +267,21 @@ mod native {
         pub fn supports_tray(&self) -> bool {
             false
         }
-        pub fn target(&self, _: Option<&Arc<AudioControls>>) {}
+        pub fn target(&self, _: Option<(u64, &Arc<AudioControls>)>) {}
+        pub fn has_global_voice_shortcut(&self, _: voice_shortcuts::Action) -> bool {
+            false
+        }
+        pub fn configure_voice_shortcut(
+            &self,
+            _: voice_shortcuts::Action,
+            binding: Option<&str>,
+        ) -> Result<(), &'static str> {
+            if binding.is_some() {
+                Err("Global shortcuts are currently available on Windows.")
+            } else {
+                Ok(())
+            }
+        }
         pub fn configure(&self, enabled: bool, _: &str) -> Result<(), &'static str> {
             if enabled {
                 Err("Global shortcuts are currently available on Windows.")

@@ -10,7 +10,9 @@ mod federation;
 mod health;
 mod identity;
 mod invitations;
+mod pictures;
 mod realtime;
+mod slash;
 mod voice;
 
 #[cfg(test)]

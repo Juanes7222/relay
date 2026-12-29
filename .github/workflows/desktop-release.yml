@@ -78,6 +78,16 @@ jobs:
           }
           & $iscc @compilerArgs packaging/windows/relay.iss
 
+      - name: Prepare matching FFmpeg sources and build instructions
+        shell: pwsh
+        run: |
+          $source = 'target/desktop-release/ffmpeg-8.1.4.tar.xz'
+          Invoke-WebRequest -Uri 'https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz' -OutFile $source -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ine '8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac') {
+            throw 'FFmpeg source archive hash mismatch.'
+          }
+          Compress-Archive -Path apps/desktop/assets/ffmpeg/NOTICE.txt,apps/desktop/assets/ffmpeg/COPYING.LGPLv2.1,apps/desktop/assets/ffmpeg/LICENSE.md,apps/desktop/assets/ffmpeg/CREDITS,apps/desktop/assets/ffmpeg/rebuild.sh -DestinationPath target/desktop-release/ffmpeg-notices.zip
+
       - name: Sign the Windows update manifest
         env:
           RELAY_UPDATE_SIGNING_KEY: ${{ secrets.RELAY_UPDATE_SIGNING_KEY }}
@@ -101,7 +111,7 @@ jobs:
             if (($published | ConvertFrom-Json).isDraft) { throw 'Resolve the incomplete draft release before retrying.' }
             gh release download $release --pattern manifest.json --dir target/desktop-release --clobber
           } else {
-            gh release create $release --verify-tag --title "Relay Desktop $env:RELAY_VERSION" --generate-notes @options $env:RELAY_DESKTOP_BINARY target/desktop-release/RelayDesktopSetup.exe $manifest
+            gh release create $release --verify-tag --title "Relay Desktop $env:RELAY_VERSION" --generate-notes @options $env:RELAY_DESKTOP_BINARY target/desktop-release/RelayDesktopSetup.exe $manifest target/desktop-release/ffmpeg-8.1.4.tar.xz target/desktop-release/ffmpeg-notices.zip
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           gh release view $feed --json tagName 2>$null | Out-Null

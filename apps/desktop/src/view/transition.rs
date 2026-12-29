@@ -72,6 +72,7 @@ pub(super) fn notice_frame(start: Instant, now: Instant, animate: bool) -> (f32,
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Destination {
     Page(Pane),
+    Video(crate::video::Panel),
     Channel(Uuid),
 }
 
@@ -80,7 +81,10 @@ pub(super) fn page<'a>(app: &App, body: View<'a>) -> View<'a> {
         body,
         app.motion_enabled(),
         Effect::Reveal {
-            destination: Destination::Page(app.pane),
+            destination: match (app.pane, &app.call) {
+                (Pane::Voice, Some(call)) => Destination::Video(call.video.panel),
+                _ => Destination::Page(app.pane),
+            },
             waiting: false,
         },
     )
@@ -134,7 +138,7 @@ impl Reveal {
             return false;
         };
         let duration = match destination {
-            Destination::Channel(_) => 0.16,
+            Destination::Channel(_) | Destination::Video(_) => 0.16,
             Destination::Page(_) => 0.20,
         };
         let t = (now.saturating_duration_since(start).as_secs_f32() / duration).min(1.);

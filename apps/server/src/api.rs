@@ -58,6 +58,8 @@ pub(crate) fn public(app: App) -> Router {
                 .merge(crate::federation::routes())
                 .merge(crate::discovery::routes())
                 .merge(crate::communities::routes())
+                .merge(crate::pictures::routes())
+                .merge(crate::slash::routes())
                 .merge(crate::voice::routes())
                 .merge(crate::realtime::routes()),
         )

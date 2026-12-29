@@ -308,21 +308,23 @@ impl Client {
                 {
                     return Err(ApiError::Invalid("invalid_text"));
                 }
-                let started = Instant::now();
-                let (message, inserted) =
-                    store::create(&self.app.pool, &self.actor, channel, key, &input).await?;
-                if inserted {
-                    self.app.realtime.bump(channel);
-                }
-                tracing::trace!(
-                    inserted,
-                    elapsed_us = started.elapsed().as_micros(),
-                    "realtime text committed"
-                );
-                Ok(Payload::TextAccepted(TextAccepted {
-                    client_message_id: key.to_string(),
-                    message: Some(message.wire(channel)),
-                }))
+                self.publish_text(channel, key, store::TextInput::Plain(&input.text))
+                    .await
+            }
+            Some(Payload::InvokeSlashCommand(input)) => {
+                let channel = uuid(&input.channel_id)?;
+                let key = uuid(&input.client_message_id)?;
+                crate::slash::validate_name(&input.name)?;
+                crate::slash::validate_argument(&input.argument)?;
+                self.publish_text(
+                    channel,
+                    key,
+                    store::TextInput::Slash {
+                        name: &input.name,
+                        argument: &input.argument,
+                    },
+                )
+                .await
             }
             Some(Payload::ReadTextHistory(input)) => {
                 let channel = uuid(&input.channel_id)?;
@@ -346,6 +348,29 @@ impl Client {
             }
             _ => Err(ApiError::Invalid("unsupported_command")),
         }
+    }
+
+    async fn publish_text(
+        &self,
+        channel: Uuid,
+        key: Uuid,
+        input: store::TextInput<'_>,
+    ) -> Result<Payload> {
+        let started = Instant::now();
+        let (message, inserted) =
+            store::create(&self.app.pool, &self.actor, channel, key, input).await?;
+        if inserted {
+            self.app.realtime.bump(channel);
+        }
+        tracing::trace!(
+            inserted,
+            elapsed_us = started.elapsed().as_micros(),
+            "realtime text committed"
+        );
+        Ok(Payload::TextAccepted(TextAccepted {
+            client_message_id: key.to_string(),
+            message: Some(message.wire(channel)),
+        }))
     }
 
     async fn flush(

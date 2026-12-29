@@ -142,16 +142,19 @@ fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
     match target {
         MenuTarget::Message(seq) => {
             let line = app.chat.lines.get(&seq)?;
+            let username = app
+                .member(&line.author_id)
+                .map_or(&line.author, |m| &m.username);
             items.push(item(COPY, "Copy message", Message::Copy(line.body.clone())));
             items.push(item(
                 USER_ROUND,
                 "Copy username",
-                Message::Copy(line.author.clone()),
+                Message::Copy(username.clone()),
             ));
             items.push(item(
                 SEARCH,
                 "Search by author",
-                Message::FindAuthor(line.author.clone()),
+                Message::FindAuthor(username.clone()),
             ));
         }
         MenuTarget::Channel(id) => {
@@ -186,7 +189,7 @@ fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
             items.push(
                 container(
                     row![
-                        avatar(&id, 26.),
+                        avatar(app, &id, 26.),
                         heading(username, 15)
                             .width(Fill)
                             .wrapping(text::Wrapping::None)

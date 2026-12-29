@@ -1,0 +1,17 @@
+Relay Desktop includes FFmpeg 8.1.4, Copyright (c) 2000-2026 the FFmpeg developers.
+https://ffmpeg.org/
+
+FFmpeg is a separate command-line program distributed under the GNU Lesser
+General Public License version 2.1 or later, without warranty. See
+COPYING.LGPLv2.1, LICENSE.md and CREDITS. Relay invokes it locally to
+prepare silent profile and community video previews.
+
+The corresponding unmodified source archive ffmpeg-8.1.4.tar.xz and
+rebuild.sh are provided alongside the versioned Relay Desktop release.
+Upstream source https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz
+SHA-256 8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
+
+To build a replacement, run bash rebuild.sh in a writable directory with
+the tools listed in the script. Replace the archive under
+apps/desktop/assets/ffmpeg, update the executable SHA-256 in
+apps/desktop/src/model/thumbnail/input.rs and rebuild Relay Desktop.

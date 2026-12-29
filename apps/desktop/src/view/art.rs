@@ -28,6 +28,7 @@ enum Art {
     Disclosure { open: bool, animate: bool },
     Signal(bool),
     Selection(bool),
+    Saved(bool),
     Portrait(usize),
     Speaker(usize, bool, bool),
 }
@@ -65,6 +66,13 @@ pub fn mark(size: f32, reduce_motion: bool) -> View<'static> {
         .into()
 }
 
+pub fn saved(animate: bool) -> View<'static> {
+    canvas::Canvas::new(Art::Saved(animate))
+        .width(20)
+        .height(20)
+        .into()
+}
+
 pub fn selection(reduce_motion: bool) -> View<'static> {
     canvas::Canvas::new(Art::Selection(reduce_motion))
         .width(5)
@@ -86,7 +94,7 @@ pub(super) fn avatar_seed(id: &str) -> usize {
     })
 }
 
-pub(super) fn avatar_color(id: &str) -> Color {
+pub(crate) fn avatar_color(id: &str) -> Color {
     PAIRS[avatar_seed(id) % PAIRS.len()].1
 }
 
@@ -143,7 +151,7 @@ impl canvas::Program<Message> for Art {
                 open,
                 animate: true,
             } => *open,
-            Self::Signal(false) | Self::Selection(false) => true,
+            Self::Signal(false) | Self::Selection(false) | Self::Saved(true) => true,
             Self::Speaker(_, speaking, false) => *speaking,
             _ => {
                 state.motion = None;
@@ -223,6 +231,19 @@ impl Art {
                 let dy = 2.25 * (1. - 2. * progress);
                 for x in [3., 12.] {
                     stroke(frame, (x, 9. - dy), (7.5, 9. + dy), 1.65, ink);
+                }
+            }
+            Self::Saved(_) => {
+                let ink = super::colors(theme).live;
+                frame.fill(
+                    &Path::circle(Point::new(10., 10.), 10.),
+                    ink.scale_alpha(0.14),
+                );
+                let first = (progress * 3.).min(1.) * 3.;
+                stroke(frame, (5., 10.), (5. + first, 10. + first), 1.9, ink);
+                let last = (progress * 3. - 1.).max(0.) * 3.5;
+                if last > 0. {
+                    stroke(frame, (8., 13.), (8. + last, 13. - last), 1.9, ink);
                 }
             }
             Self::Selection(_) => {
@@ -404,6 +425,28 @@ fn portrait(frame: &mut Frame, seed: usize) {
 mod tests {
     use super::*;
     use iced::widget::canvas::Program;
+
+    #[test]
+    fn saved_check_finishes_once_and_skips_motion_when_disabled() {
+        let mut state = ArtState::default();
+        let start = Instant::now();
+        let mut redraw = |animate, ms| {
+            Art::Saved(animate)
+                .update(
+                    &mut state,
+                    &canvas::Event::Window(iced::window::Event::RedrawRequested(
+                        start + Duration::from_millis(ms),
+                    )),
+                    Rectangle::with_size(iced::Size::new(20., 20.)),
+                    mouse::Cursor::Unavailable,
+                )
+                .is_some()
+        };
+        assert!(!redraw(false, 0));
+        assert!(redraw(true, 10));
+        assert!(!redraw(true, 220));
+        assert!(!redraw(true, 250));
+    }
 
     #[test]
     fn button_arrow_only_requests_frames_while_entering_or_leaving() {

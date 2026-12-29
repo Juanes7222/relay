@@ -27,6 +27,7 @@ message Envelope {
     RealtimeError realtime_error = 29;
     VideoIntent video_intent = 30;
     VideoCatalog video_catalog = 31;
+    InvokeSlashCommand invoke_slash_command = 32;
   }
 }
 
@@ -106,6 +107,14 @@ message CreateText {
   string channel_id = 1;
   string client_message_id = 2;
   string text = 3;
+}
+
+// Publishes one command result. A successful reply is TextAccepted.
+message InvokeSlashCommand {
+  string channel_id = 1;
+  string client_message_id = 2;
+  string name = 3;
+  string argument = 4;
 }
 
 message TextMessage {

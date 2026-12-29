@@ -46,10 +46,17 @@ enum CallState {
 
 impl Call {
     pub fn set_visible(&self, visible: bool) {
-        self.state.send_replace(if visible {
+        let next = if visible {
             CallState::Visible
         } else {
             CallState::Background
+        };
+        self.state.send_if_modified(|state| {
+            if *state == next {
+                return false;
+            }
+            *state = next;
+            true
         });
     }
 }
@@ -161,6 +168,7 @@ async fn run(
                     video.send_modify(|request| {
                         request.capture = [None, None];
                         request.watching.clear();
+                        request.overlay_cameras.clear();
                     });
                     let _ = events
                         .send(Event::Video(video::Event::Available(false)))

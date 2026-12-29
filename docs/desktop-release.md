@@ -14,6 +14,14 @@ Build the Windows x64 release executable with `./packaging/windows/build-desktop
 
 The manifest expires after 90 days. Publish a new patch release or refresh the manifest for the exact same published package before it expires. For a refresh, run `packaging/windows/sign_update.py` with the same version, channel, URL and verified package, then replace only the channel's `manifest.json`. To use a different HTTPS host, build with `RELAY_UPDATE_FEED`, `RELAY_UPDATE_PUBLIC_KEY` and `RELAY_UPDATE_CHANNEL`; serve the signed manifest and package there. Replacing the embedded signing key requires distributing a new trusted installer.
 
+## Bundled video importer
+
+The Windows x64 executable embeds a gzip archive of a restricted LGPL FFmpeg 8.1.4 command-line build. Only video import runs it. The installer copies the [notices and build recipe](../apps/desktop/assets/ffmpeg) into `licenses/ffmpeg`. Ship the matching source archive and notices with each release, including mirrors and single-file update downloads. The release workflow downloads the upstream archive and verifies its SHA-256 before publication. Clients do not fetch this archive.
+
+To update FFmpeg, verify the new upstream archive and its signature against the [FFmpeg release key](https://ffmpeg.org/download.html), then update the version and source SHA-256 in the recipe, notice and release job. Run `bash apps/desktop/assets/ffmpeg/rebuild.sh` on Linux with MinGW-w64 and NASM. Review the resulting codec list, license and imported DLLs. Refresh the matching license files and pin the printed executable SHA-256 in `model/thumbnail/input.rs`. The Rust test `bundled_video_import` exercises this build with a short silent H.264 test pattern. A full developer FFmpeg on PATH is only needed to generate additional fixtures in `cargo test -p relay-desktop --locked import_local_video_formats -- --ignored`.
+
+See the [identity performance report](identity-performance.md) for the release benchmark and its scope.
+
 ## Configure the server origin
 
 Set the GitHub Actions environment variable `RELAY_DESKTOP_SERVER_URL` in `desktop-release` to include a default origin in the installer. Use a public HTTPS origin such as `https://relay.example.com`. The installer writes `relay-server-url.txt` beside the executable. Upgrades preserve a server address already set for that installation.

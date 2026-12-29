@@ -30,9 +30,28 @@ fn author_color(id: &str) -> impl Fn(&iced::Theme) -> text::Style + 'static {
     }
 }
 
+pub(super) fn preview(app: &App, id: &str, name: &str, face: View<'static>) -> View<'static> {
+    let byline = container(
+        heading(name, 14)
+            .font(BOLD)
+            .style(author_color(id))
+            .wrapping(text::Wrapping::None),
+    )
+    .clip(true)
+    .width(Fill);
+    message_group(
+        app,
+        || face,
+        "Hey everyone!",
+        false,
+        Some(byline.into()),
+        false,
+    )
+}
+
 fn message_group<'a>(
     app: &App,
-    id: &str,
+    face: impl FnOnce() -> View<'a>,
     body: &'a str,
     own: bool,
     byline: Option<View<'a>>,
@@ -92,7 +111,7 @@ fn message_group<'a>(
     if grouped {
         return content.into();
     }
-    let face = container(avatar(id, 34.)).width(Fill).align_x(if own {
+    let face = container(face()).width(Fill).align_x(if own {
         Alignment::End
     } else {
         Alignment::Start
@@ -128,7 +147,7 @@ pub(super) fn conversation(app: &App) -> View<'_> {
                 quiet("Choose a text channel, or start a community of your own."),
                 primary(
                     "Create or join a community",
-                    Some(Message::Pane(Pane::Manage))
+                    Some(Message::Pane(Pane::JoinCommunity))
                 ),
             ]
             .spacing(14)
@@ -159,7 +178,14 @@ pub(super) fn conversation(app: &App) -> View<'_> {
     let current = OffsetDateTime::now_utc().to_offset(app.offset);
     let today = current.date();
     for line in app.chat.lines.values() {
-        if !matches_query(&search, &line.author, &line.body) {
+        let member = app.member(&line.author_id);
+        let username = member.map_or(&line.author, |m| &m.username);
+        let label = member
+            .and_then(|m| m.display_name.as_ref())
+            .unwrap_or(username);
+        if !matches_query(&search, username, &line.body)
+            && (search.starts_with("from:") || !matches_query(&search, label, &line.body))
+        {
             continue;
         }
         matches += 1;
@@ -202,7 +228,7 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             let when = timestamp.map_or_else(String::new, |t| {
                 format!("{:02}:{:02}", t.hour(), t.minute())
             });
-            let name = heading(if own { "You" } else { &line.author }, 14).font(BOLD);
+            let name = heading(if own { "You" } else { label }, 14).font(BOLD);
             let clock = quiet(when).size(12);
             let label = if own {
                 row![clock, name.style(text::primary)]
@@ -211,7 +237,14 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             };
             label.spacing(8).align_y(Alignment::Center).into()
         });
-        let entry = message_group(app, &line.author_id, &line.body, own, byline, false);
+        let entry = message_group(
+            app,
+            || avatar(app, &line.author_id, 34.),
+            &line.body,
+            own,
+            byline,
+            false,
+        );
         let entry = quick_action(
             app.motion_enabled(),
             entry,
@@ -276,7 +309,7 @@ pub(super) fn conversation(app: &App) -> View<'_> {
         };
         let entry = message_group(
             app,
-            own_id.as_deref().unwrap_or_default(),
+            || avatar(app, own_id.as_deref().unwrap_or_default(), 34.),
             &pending.body,
             true,
             byline,
@@ -380,22 +413,28 @@ pub(super) fn conversation(app: &App) -> View<'_> {
         // Preserve the history widget when choosing a channel from a filtered chat.
         content = content.push(column![]);
     }
-    let ready = !app.chat.compose.trim().is_empty();
     let online = app.online();
+    let slash = crate::model::slash::input(&app.chat.compose).is_some();
+    let ready =
+        !app.chat.compose.trim().is_empty() && (!slash || (online && !app.slash.invoking()));
     let face = if online {
         art::plane(ready, app.motion_enabled())
-    } else {
+    } else if !slash {
         container(text("Queue").size(13).font(MEDIUM))
             .padding([0, 12])
             .center_y(42)
             .into()
+    } else {
+        art::plane(false, app.motion_enabled())
     };
     let send = tooltip(
         button(face)
             .padding(0)
             .style(send_button)
             .on_press_maybe(ready.then_some(Message::Send)),
-        text(if online {
+        text(if slash {
+            "Run command · Enter"
+        } else if online {
             "Send message · Enter"
         } else {
             "Queue for delivery · Enter"
@@ -428,6 +467,18 @@ pub(super) fn conversation(app: &App) -> View<'_> {
                     ..iced::widget::text_input::default(theme, status)
                 }
             }),
+        (app.chat.compose.is_empty() && online).then(|| {
+            tooltip(
+                button(text("/").font(MEDIUM).size(18))
+                    .padding([6, 10])
+                    .style(paint(Tone::Quiet))
+                    .on_press(Message::Slash(crate::model::slash::Event::Open)),
+                text("Browse commands").size(13),
+                tooltip::Position::Top,
+            )
+            .style(plate)
+            .padding(8)
+        }),
         send,
     ]
     .align_y(Alignment::Center)
@@ -469,10 +520,11 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             .padding(10),
         );
     }
+    let suggestions = super::slash::suggestions(app).unwrap_or_else(|| Space::new().into());
     content = content
         .push(transition::history(app, channel.id, timeline.into()))
         .push(
-            container(composer)
+            container(column![suggestions, composer].spacing(if slash { 6 } else { 0 }))
                 .padding(iced::Padding::new(20.).top(10.))
                 .width(Fill),
         );
@@ -581,13 +633,16 @@ fn people(app: &App) -> View<'_> {
         );
         for member in members {
             let id = member.user_id.to_string();
-            let mut identity = column![heading(&member.username, 14)]
-                .width(Fill)
-                .spacing(2);
+            let mut identity = column![heading(
+                member.display_name.as_ref().unwrap_or(&member.username),
+                14
+            )]
+            .width(Fill)
+            .spacing(2);
             if member.role != Role::Member {
                 identity = identity.push(quiet(member.role.to_string()).size(12));
             }
-            let mut portrait = iced::widget::stack![avatar(&id, 34.)];
+            let mut portrait = iced::widget::stack![avatar(app, &id, 34.)];
             if here {
                 let dot = container(Space::new()).width(12).height(12).style(|theme| {
                     let c = colors(theme);

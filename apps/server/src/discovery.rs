@@ -60,6 +60,10 @@ struct PublicCommunity {
     id: Uuid,
     name: String,
     joined: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picture_id: Option<Uuid>,
 }
 
 async fn find_communities(
@@ -70,7 +74,7 @@ async fn find_communities(
     let name = domain::name(&search.q)?;
     app.discovery_attempts.check(actor.user_id.to_string())?;
     let communities = sqlx::query_as(
-        "SELECT c.id, c.name, (m.user_id IS NOT NULL) AS joined
+        "SELECT c.id, c.name, c.description, c.picture_id, (m.user_id IS NOT NULL) AS joined
          FROM relay.communities c LEFT JOIN relay.memberships m ON m.community_id = c.id AND m.user_id = $1
          WHERE c.is_public AND strpos(lower(c.name), lower($2)) > 0
            AND ($3::uuid IS NULL OR c.id > $3) ORDER BY c.id LIMIT 51",

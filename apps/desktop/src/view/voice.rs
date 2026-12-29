@@ -2,10 +2,19 @@ use super::*;
 use crate::model::ActiveCall;
 use iced::widget::{column, progress_bar};
 use iced::{Color, Theme, color};
-use relay_media_server::video::{MAX_VIDEO_SUBSCRIPTIONS, SourceKind, codec::ProfilePreset};
-use relay_protocol::v1::VideoSourceKind;
+use relay_media_server::video::SourceKind;
 
-use crate::video::{Action as Video, AudioMode, ViewState};
+use crate::video::Action as Video;
+use crate::voice_shortcuts::Action as Shortcut;
+
+fn shortcut_hint(app: &App, action: Shortcut, label: &str) -> String {
+    let shortcut = &app.prefs.voice_shortcuts.get(action).shortcut;
+    if shortcut.is_empty() {
+        label.into()
+    } else {
+        format!("{label} ({shortcut})")
+    }
+}
 
 fn mic_status(app: &App, call: &ActiveCall) -> &'static str {
     if call.deafened {
@@ -110,11 +119,11 @@ pub(super) fn controls<'a>(app: &'a App, call: &'a ActiveCall) -> View<'a> {
         tool(
             app,
             if call.muted { MIC_OFF } else { MIC },
-            if call.muted {
-                "Unmute (Ctrl+Shift+M)"
-            } else {
-                "Mute (Ctrl+Shift+M)"
-            },
+            shortcut_hint(
+                app,
+                Shortcut::Mute,
+                if call.muted { "Unmute" } else { "Mute" }
+            ),
             Message::Mute,
             if call.muted {
                 Tone::Danger
@@ -129,11 +138,11 @@ pub(super) fn controls<'a>(app: &'a App, call: &'a ActiveCall) -> View<'a> {
             } else {
                 HEADPHONES
             },
-            if call.deafened {
-                "Undeafen (Ctrl+Shift+D)"
-            } else {
-                "Deafen (Ctrl+Shift+D)"
-            },
+            shortcut_hint(
+                app,
+                Shortcut::Deafen,
+                if call.deafened { "Undeafen" } else { "Deafen" }
+            ),
             Message::Deafen,
             if call.deafened {
                 Tone::Danger
@@ -144,11 +153,15 @@ pub(super) fn controls<'a>(app: &'a App, call: &'a ActiveCall) -> View<'a> {
         tool(
             app,
             KEYBOARD,
-            if app.prefs.push_to_talk {
-                "Disable push-to-talk"
-            } else {
-                "Enable push-to-talk"
-            },
+            shortcut_hint(
+                app,
+                Shortcut::PushToTalk,
+                if app.prefs.push_to_talk {
+                    "Disable push-to-talk"
+                } else {
+                    "Enable push-to-talk"
+                }
+            ),
             Message::Pref(Pref::PushToTalk(!app.prefs.push_to_talk)),
             if app.prefs.push_to_talk {
                 Tone::Selected
@@ -182,7 +195,7 @@ pub(super) fn controls<'a>(app: &'a App, call: &'a ActiveCall) -> View<'a> {
         tool(
             app,
             PHONE_OFF,
-            "Leave voice room",
+            shortcut_hint(app, Shortcut::Disconnect, "Leave voice room"),
             Message::Leave,
             Tone::Danger,
         )
@@ -250,17 +263,6 @@ pub(super) fn controls<'a>(app: &'a App, call: &'a ActiveCall) -> View<'a> {
         .into()
 }
 
-fn participant_name(app: &App, id: &str) -> String {
-    let uid = uuid::Uuid::parse_str(id).ok();
-    app.members
-        .iter()
-        .find(|member| Some(member.user_id) == uid)
-        .map_or_else(
-            || format!("Guest {}", id.get(..8).unwrap_or(id)),
-            |m| m.username.clone(),
-        )
-}
-
 pub(super) fn notice(app: &App) -> Option<View<'static>> {
     let call = app.call.as_ref()?;
     let change = call.presence_change.as_ref()?;
@@ -271,15 +273,15 @@ pub(super) fn notice(app: &App) -> Option<View<'static>> {
     let first = departed.next();
     let left = usize::from(first.is_some()) + departed.count();
     let (id, label) = match (change.joined.as_slice(), left, first) {
-        ([id], 0, _) => (Some(id), format!("{} joined", participant_name(app, id))),
-        ([], 1, Some(id)) => (Some(id), format!("{} left", participant_name(app, id))),
+        ([id], 0, _) => (Some(id), format!("{} joined", app.participant_name(id))),
+        ([], 1, Some(id)) => (Some(id), format!("{} left", app.participant_name(id))),
         (joined, 0, _) => (None, format!("{} joined", joined.len())),
         ([], left, _) => (None, format!("{left} left")),
         (joined, left, _) => (None, format!("{} joined · {left} left", joined.len())),
     };
     let mut content = row![].spacing(7).align_y(Alignment::Center);
     if let Some(id) = id {
-        content = content.push(avatar(id, 21.));
+        content = content.push(avatar(app, id, 21.));
     }
     let joined = left == 0;
     let notice = container(content.push(text(label).font(MEDIUM).size(13)))
@@ -314,22 +316,27 @@ pub(super) fn room(app: &App) -> View<'_> {
         .center(Fill)
         .into();
     };
+    if let Some(panel) = sharing::panel(app, &call.video) {
+        return panel;
+    }
     let own = account.profile.user.id.to_string();
-    let sources = if call.roster.is_empty() {
-        &call.audio.participants
-    } else {
-        &call.roster
-    };
+    let sources = call.participants();
     let mut cards = vec![participant(
         app,
         call,
         &own,
-        account.profile.user.username.clone(),
+        account
+            .profile
+            .user
+            .display_name
+            .as_ref()
+            .unwrap_or(&account.profile.user.username)
+            .clone(),
         Seat::Local,
     )];
     for id in sources.iter().filter(|id| **id != own) {
         let gain = call.gains.get(id).copied().unwrap_or(1.);
-        let card = participant(app, call, id, participant_name(app, id), Seat::Remote(gain));
+        let card = participant(app, call, id, app.participant_name(id), Seat::Remote(gain));
         let card = feedback::highlight(card, app.motion_enabled(), Effect::Card);
         let Ok(uid) = uuid::Uuid::parse_str(id) else {
             cards.push(card);
@@ -359,7 +366,7 @@ pub(super) fn room(app: &App) -> View<'_> {
         // Hold the previous slots only for the fade. Departures have no menu or slider.
         for (index, id) in change.previous.iter().filter(|id| **id != own).enumerate() {
             if !sources.contains(id) {
-                let card = participant(app, call, id, participant_name(app, id), Seat::Departed);
+                let card = participant(app, call, id, app.participant_name(id), Seat::Departed);
                 cards.insert(
                     (index + 1).min(cards.len()),
                     feedback::highlight(card, true, Effect::Departure(change.at)),
@@ -427,35 +434,37 @@ pub(super) fn room(app: &App) -> View<'_> {
     if !compact(app) && connected && call.network.ice_rtt_ms.is_some() {
         connection = connection.push(text(format!("·  {rtt} RTT")).size(12));
     }
-    let mut content = column![
-        row![
-            heading("In the room", 19),
-            container(quiet(count.to_string()).font(MEDIUM))
-                .padding([3, 9])
-                .style(|theme| surface(colors(theme).hover, 12.)),
-            Space::new().width(Fill),
-            container(connection).padding([6, 11]).style(move |theme| {
-                let c = colors(theme);
-                let ink = if connected { c.live } else { c.accent };
-                container::Style {
-                    text_color: Some(ink),
-                    ..surface(ink.scale_alpha(0.09), 16.)
-                }
-            })
-        ]
-        .spacing(9)
-        .align_y(Alignment::Center),
-        peers,
-    ]
-    .spacing(16)
-    .padding(if compact(app) { 14 } else { 22 });
+    let mut content = column![]
+        .spacing(16)
+        .padding(if compact(app) { 14 } else { 22 });
+    if call.video.available {
+        content = sharing::streams(app, &call.video, content);
+    }
+    content = content
+        .push(
+            row![
+                heading("In the room", 19),
+                container(quiet(count.to_string()).font(MEDIUM))
+                    .padding([3, 9])
+                    .style(|theme| surface(colors(theme).hover, 12.)),
+                Space::new().width(Fill),
+                container(connection).padding([6, 11]).style(move |theme| {
+                    let c = colors(theme);
+                    let ink = if connected { c.live } else { c.accent };
+                    container::Style {
+                        text_color: Some(ink),
+                        ..surface(ink.scale_alpha(0.09), 16.)
+                    }
+                })
+            ]
+            .spacing(9)
+            .align_y(Alignment::Center),
+        )
+        .push(peers);
     if count == 1 && call.status == "Connected" {
         content = content.push(quiet(
             "You’re the first here. Others can join from Voice rooms.",
         ));
-    }
-    if call.video.available {
-        content = content.push(section(video(app, &call.video)));
     }
     if call.audio.waiting_for_output {
         content = content.push(
@@ -468,196 +477,10 @@ pub(super) fn room(app: &App) -> View<'_> {
         content = content.push(section(diagnostics.into()));
     }
     scrollable(container(content.max_width(1000)).center_x(Fill))
+        .id("voice-room")
         .direction(vertical_scroll())
         .height(Fill)
         .into()
-}
-
-fn video<'a>(app: &'a App, state: &'a ViewState) -> View<'a> {
-    let mut panel = column![
-        row![
-            container(icon(MONITOR).size(19).style(text::primary))
-                .center(36)
-                .style(|theme| surface(colors(theme).selected, 12.)),
-            heading(
-                if compact(app) {
-                    "Video"
-                } else {
-                    "Video and screen sharing"
-                },
-                16
-            )
-            .width(Fill),
-            button(
-                text(if state.finding {
-                    "Finding sources…"
-                } else {
-                    "Capture sources"
-                })
-                .size(13)
-            )
-            .padding([8, 12])
-            .style(paint(Tone::Subtle))
-            .on_press_maybe((!state.finding).then_some(Message::Video(Video::FindSources))),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(12);
-    if !state.sources.is_empty() {
-        panel = panel.push(
-            row![
-                pick_list(
-                    state.sources.as_slice(),
-                    None::<&crate::video::Source>,
-                    |source| Message::Video(Video::Pick(source))
-                )
-                .placeholder("Choose a camera, display, or window")
-                .width(Fill),
-                pick_list(ProfilePreset::ALL, Some(state.request.preset), |preset| {
-                    Message::Video(Video::Quality(preset))
-                })
-                .width(160),
-            ]
-            .spacing(10),
-        );
-    }
-    for kind in SourceKind::ALL {
-        let i = kind as usize;
-        if let Some(selection) = &state.request.capture[i] {
-            let start = match kind {
-                SourceKind::Camera => "Enable camera",
-                SourceKind::Screen => "Share this source",
-            };
-            let mut preview = column![
-                heading(selection.source.name.as_str(), 15),
-                quiet(state.status[i].as_str()).size(13),
-            ]
-            .spacing(8);
-            if let Some(image) = &state.previews[i] {
-                preview = preview.push(
-                    iced::widget::image(image.clone())
-                        .height(160)
-                        .width(Fill)
-                        .content_fit(iced::ContentFit::Contain),
-                );
-            }
-            if !selection.live {
-                if kind == SourceKind::Screen {
-                    let mut modes = vec![AudioMode::Off, AudioMode::System];
-                    if selection.source.supports_application_audio() {
-                        modes.push(AudioMode::Application);
-                    }
-                    preview = preview.push(pick_list(modes, Some(selection.audio), |mode| {
-                        Message::Video(Video::Audio(mode))
-                    }));
-                }
-                preview = preview.push(
-                    row![
-                        button(text(start).size(13))
-                            .on_press_maybe(
-                                state.previews[i]
-                                    .is_some()
-                                    .then_some(Message::Video(Video::Confirm(kind)))
-                            )
-                            .style(paint(Tone::Selected)),
-                        command("Cancel", Message::Video(Video::Stop(kind)))
-                            .style(paint(Tone::Subtle)),
-                    ]
-                    .spacing(8),
-                );
-            }
-            if selection.live && selection.audio != AudioMode::Off {
-                preview = preview.push(quiet(selection.audio.to_string()).size(13));
-            }
-            if app.diagnostics && !state.metrics[i].is_empty() {
-                preview = preview.push(quiet(state.metrics[i].as_str()).size(12));
-            }
-            panel = panel.push(preview);
-        }
-    }
-    if let Some(error) = &state.error {
-        panel = panel.push(text(error).size(13).style(text::danger));
-    }
-    let mut stream_grid = column![].spacing(10);
-    let mut stream_row = row![].spacing(10);
-    let columns = if compact(app) { 1 } else { 2 };
-    let mut in_row = 0;
-    for publication in state.catalog.publications.iter().filter(|p| !p.local) {
-        let owner = app
-            .members
-            .iter()
-            .find(|member| member.user_id.to_string() == publication.user_id)
-            .map(|member| member.username.as_str())
-            .unwrap_or(&publication.user_id);
-        let source = if publication.kind == VideoSourceKind::Camera as i32 {
-            "Camera"
-        } else {
-            "Screen"
-        };
-        let subscribed = state.request.watching.contains(&publication.id);
-        let mut card = column![
-            row![
-                heading(format!("{owner} · {source}"), 14).width(Fill),
-                button(text(if subscribed { "Stop watching" } else { "Watch" }).size(13))
-                    .on_press_maybe(
-                        (subscribed || state.request.watching.len() < MAX_VIDEO_SUBSCRIPTIONS)
-                            .then_some(Message::Video(Video::Watch(publication.id)))
-                    )
-                    .style(paint(Tone::Subtle)),
-            ]
-            .align_y(Alignment::Center)
-        ]
-        .spacing(8)
-        .width(Fill);
-        if let Some(image) = state.frames.get(&publication.id) {
-            card = card.push(
-                iced::widget::image(image.clone())
-                    .height(210)
-                    .width(Fill)
-                    .content_fit(iced::ContentFit::Contain),
-            );
-            if app.diagnostics
-                && let Some(decoder) = state.decoders.get(&publication.id)
-            {
-                card = card.push(quiet(*decoder).size(12));
-            }
-        } else if subscribed {
-            card = card.push(quiet("Waiting for video…").size(13));
-        }
-        if subscribed && publication.has_audio {
-            card = card.push(
-                command(
-                    if state.muted_audio.contains(&publication.id) {
-                        "Unmute shared audio"
-                    } else {
-                        "Mute shared audio"
-                    },
-                    Message::Video(Video::MuteShared(publication.id)),
-                )
-                .style(paint(Tone::Subtle)),
-            );
-        }
-        stream_row = stream_row.push(
-            container(card)
-                .width(Fill)
-                .padding(10)
-                .style(|theme| surface(colors(theme).raised, 10.)),
-        );
-        in_row += 1;
-        if in_row == columns {
-            stream_grid = stream_grid.push(stream_row);
-            stream_row = row![].spacing(10);
-            in_row = 0;
-        }
-    }
-    if in_row > 0 {
-        stream_grid = stream_grid.push(stream_row);
-    }
-    if state.catalog.publications.iter().any(|p| !p.local) {
-        panel = panel.push(stream_grid);
-    }
-    panel.into()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -753,7 +576,10 @@ fn participant(app: &App, call: &ActiveCall, id: &str, name: String, seat: Seat)
             .into()
     };
     let card = column![
-        art::speaker(id, talking, !app.motion_enabled()),
+        identity::portrait(app, id, 76.).map_or_else(
+            || art::speaker(id, talking, !app.motion_enabled()),
+            |image| container(image).center_x(174).center_y(94).into()
+        ),
         title,
         state,
         Space::new().height(3),

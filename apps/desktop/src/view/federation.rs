@@ -13,7 +13,7 @@ fn action(event: Event) -> Message {
     Message::Federated(event)
 }
 
-pub(super) fn peer_profile(profile: Option<&PublicProfile>) -> View<'static> {
+pub(super) fn peer_profile(app: &App, profile: Option<&PublicProfile>) -> View<'static> {
     let title = profile.map_or("Loading profile…", |profile| {
         profile
             .profile
@@ -22,7 +22,14 @@ pub(super) fn peer_profile(profile: Option<&PublicProfile>) -> View<'static> {
             .unwrap_or(&profile.username)
     });
     let mut content = column![
+        profile
+            .and_then(|user| user.banner_id)
+            .map(|id| container(identity::banner(app, Some(id), true))
+                .height(150)
+                .max_width(450)
+                .width(Fill)),
         row![
+            profile.map(|user| identity::peer(app, user.id, user.picture_id)),
             heading(title, 16).width(Fill),
             command("Close", action(Event::CloseProfile)),
         ]
@@ -49,7 +56,7 @@ pub(super) fn peer_profile(profile: Option<&PublicProfile>) -> View<'static> {
             .height(Length::Shrink)
             .direction(vertical_scroll()),
     )
-    .max_height(180)
+    .max_height(300)
     .padding([8, 20])
     .width(Fill)
     .into()
@@ -239,7 +246,7 @@ pub(super) fn connected_accounts(app: &App) -> View<'static> {
         }
     }
 
-    let mut profile = column![heading("Relay profile", 15)].spacing(6);
+    let mut profile = column![heading("Connected profile details", 15)].spacing(6);
     if let Some(name) = &accounts.profile.display_name {
         profile = profile.push(text(name.clone()));
     }
@@ -248,7 +255,7 @@ pub(super) fn connected_accounts(app: &App) -> View<'static> {
     }
     if accounts.profile.display_name.is_some() || accounts.profile.avatar_url.is_some() {
         profile = profile.push(primary(
-            "Clear imported Relay profile",
+            "Clear display name and imported avatar",
             idle.then(|| action(Event::Change(AccountChange::ClearRelayProfile))),
         ));
     } else {

@@ -36,6 +36,17 @@ pub const PHONE_OFF: char = '\u{e138}';
 pub const CHEVRON_DOWN: char = '\u{e06d}';
 pub const AUDIO_LINES: char = '\u{e55a}';
 pub const LOG_OUT: char = '\u{e10e}';
+pub const VIDEO: char = '\u{e1a5}';
+pub const APP_WINDOW: char = '\u{e426}';
+pub const MAXIMIZE: char = '\u{e112}';
+pub const MINIMIZE: char = '\u{e11a}';
+pub const REFRESH_CW: char = '\u{e145}';
+pub const MONITOR_UP: char = '\u{e422}';
+pub const PLAY: char = '\u{e13c}';
+pub const CHEVRON_LEFT: char = '\u{e06e}';
+pub const CHEVRON_RIGHT: char = '\u{e06f}';
+pub const ARROW_LEFT: char = '\u{e048}';
+pub const EYE: char = '\u{e0ba}';
 pub const MONITOR: char = '\u{e11d}';
 pub const ACTIVITY: char = '\u{e038}';
 pub const CLOUD_OFF: char = '\u{e08d}';
@@ -104,13 +115,13 @@ pub fn colors(theme: &Theme) -> Colors {
 }
 
 pub fn theme(app: &App) -> Theme {
-    let c = if app.prefs.dark { NIGHT } else { DAY };
+    palette_theme(app.prefs.dark)
+}
+
+pub fn palette_theme(dark: bool) -> Theme {
+    let c = if dark { NIGHT } else { DAY };
     Theme::custom(
-        if app.prefs.dark {
-            "Relay Dusk"
-        } else {
-            "Relay Dawn"
-        },
+        if dark { "Relay Dusk" } else { "Relay Dawn" },
         Palette {
             background: c.base,
             text: c.body,
@@ -379,6 +390,18 @@ mod tests {
             SETTINGS_2,
             PLUS,
             X,
+            MONITOR_UP,
+            VIDEO,
+            REFRESH_CW,
+            ARROW_LEFT,
+            CHEVRON_LEFT,
+            CHEVRON_RIGHT,
+            APP_WINDOW,
+            EYE,
+            MAXIMIZE,
+            MINIMIZE,
+            VOLUME_2,
+            VOLUME_X,
         ] {
             let mut view: crate::view::View<'_> = icon(glyph).size(18).width(36).height(36).into();
             let widget = view.as_widget_mut();

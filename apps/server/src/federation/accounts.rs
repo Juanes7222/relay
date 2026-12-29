@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     api::{App, Body, Ids},
     error::{ApiError, Result},
-    identity::{Actor, User, confirm_session, start_session},
+    identity::{Actor, confirm_session, start_session},
     invitations,
 };
 
@@ -88,6 +88,10 @@ struct PublicAccount {
 #[derive(Serialize)]
 struct PublicProfile {
     id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picture_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    banner_id: Option<Uuid>,
     username: String,
     #[serde(flatten)]
     profile: Profile,
@@ -131,11 +135,7 @@ pub(super) async fn login(
     .ok_or(ApiError::Invalid("external_identity_unlinked"))?;
     lock_user(connection, user).await?;
     verify_link(connection, user, authority, subject).await?;
-    let username = sqlx::query_scalar("SELECT username FROM relay.users WHERE id = $1")
-        .bind(user)
-        .fetch_one(&mut *connection)
-        .await?;
-    let login = start_session(connection, User { id: user, username }).await?;
+    let login = start_session(connection, user).await?;
     Ok((Completed::SignedIn { login }, user))
 }
 
@@ -166,7 +166,7 @@ pub(super) async fn register(
     {
         invitations::add_member(connection, community, user).await?;
     }
-    let login = start_session(connection, User { id: user, username }).await?;
+    let login = start_session(connection, user).await?;
     Ok((Completed::SignedIn { login }, user))
 }
 
@@ -516,8 +516,8 @@ async fn public_profile(
     actor: Actor,
     Ids(user): Ids<Uuid>,
 ) -> Result<Json<PublicProfile>> {
-    let (username, display_name, avatar_url) = sqlx::query_as(
-        "SELECT u.username, u.display_name, u.avatar_url FROM relay.users u WHERE u.id = $1
+    let (username, display_name, avatar_url, picture_id, banner_id) = sqlx::query_as(
+        "SELECT u.username, u.display_name, u.avatar_url, u.picture_id, u.banner_id FROM relay.users u WHERE u.id = $1
            AND (u.id = $2 OR EXISTS (SELECT 1 FROM relay.memberships viewer
                JOIN relay.memberships owner ON owner.community_id = viewer.community_id
                WHERE viewer.user_id = $2 AND owner.user_id = u.id))",
@@ -543,6 +543,8 @@ async fn public_profile(
         .collect();
     Ok(Json(PublicProfile {
         id: user,
+        picture_id,
+        banner_id,
         username,
         profile: Profile {
             display_name,

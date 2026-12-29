@@ -23,6 +23,7 @@ pub(super) enum Effect {
     Row,
     Card,
     Speaking(bool),
+    PlayerControls,
     Participant {
         id: uuid::Uuid,
         joined: Option<Instant>,
@@ -103,13 +104,24 @@ struct Arrival {
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     hover: Option<Animation<bool>>,
-    progress: f32,
+    pub(super) progress: f32,
 }
 
 impl State {
-    fn advance(&mut self, inside: bool, animate: bool, now: Instant) -> bool {
+    fn advance_controls(&mut self, inside: bool, animate: bool, now: Instant) -> bool {
+        if animate && inside && self.hover.is_none() {
+            self.hover = Some(
+                Animation::new(self.progress > 0.)
+                    .duration(Duration::from_millis(180))
+                    .easing(Easing::Custom(super::transition::smoothstep)),
+            );
+        }
+        self.advance(inside, animate, now)
+    }
+
+    pub(super) fn advance(&mut self, inside: bool, animate: bool, now: Instant) -> bool {
         if !animate || (!inside && self.hover.is_none()) {
             self.hover = None;
             self.progress = f32::from(inside);
@@ -135,6 +147,11 @@ impl State {
 }
 
 impl Feedback<'_> {
+    fn controls_hidden(&self, tree: &Tree) -> bool {
+        matches!(self.effect, Effect::PlayerControls)
+            && tree.state.downcast_ref::<State>().progress < 0.85
+    }
+
     fn content_layout<'a>(&self, layout: Layout<'a>) -> Layout<'a> {
         if matches!(self.effect, Effect::Drawer { .. }) {
             layout.child(0)
@@ -251,6 +268,26 @@ impl Widget<Message, Theme, Renderer> for Feedback<'_> {
         {
             return;
         }
+        if matches!(self.effect, Effect::PlayerControls) {
+            // The bar follows the whole player window, including its resize edges.
+            let inside = cursor.position().is_some();
+            let state = tree.state.downcast_mut::<State>();
+            if let Event::Window(window::Event::RedrawRequested(now)) = event {
+                if state.advance_controls(inside, self.animate, *now) {
+                    shell.request_redraw_at(*now + FRAME);
+                }
+            } else if inside
+                != state
+                    .hover
+                    .as_ref()
+                    .map_or(state.progress > 0., Animation::value)
+            {
+                shell.request_redraw();
+            }
+            if self.controls_hidden(tree) {
+                return;
+            }
+        }
         let layout = self.content_layout(layout);
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -263,6 +300,7 @@ impl Widget<Message, Theme, Renderer> for Feedback<'_> {
             viewport,
         );
         match self.effect {
+            Effect::PlayerControls => return,
             Effect::Arrival { .. }
             | Effect::Participant { .. }
             | Effect::Notice(_)
@@ -366,6 +404,9 @@ impl Widget<Message, Theme, Renderer> for Feedback<'_> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        if self.controls_hidden(tree) {
+            return mouse::Interaction::None;
+        }
         let layout = self.content_layout(layout);
         self.content.as_widget().mouse_interaction(
             &tree.children[0],
@@ -384,6 +425,9 @@ impl Widget<Message, Theme, Renderer> for Feedback<'_> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
+        if self.controls_hidden(tree) {
+            return None;
+        }
         let layout = self.content_layout(layout);
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
@@ -415,6 +459,28 @@ impl Widget<Message, Theme, Renderer> for Feedback<'_> {
                 viewport,
             );
         };
+        if matches!(self.effect, Effect::PlayerControls) {
+            let progress = tree.state.downcast_ref::<State>().progress;
+            if progress >= 1. {
+                draw(renderer);
+            } else if progress > 0. {
+                let bounds = layout.bounds();
+                let offset = Vector::new(0., -(bounds.height * (1. - progress)).round());
+                // Limit both the slide and the fade to the toolbar, leaving the video untouched.
+                renderer.with_layer(bounds, |renderer| renderer.with_translation(offset, draw));
+                renderer.with_layer(bounds, |renderer| {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: bounds + offset,
+                            border: Border::default().rounded(12),
+                            ..Default::default()
+                        },
+                        colors(theme).raised.scale_alpha(1. - progress),
+                    );
+                });
+            }
+            return;
+        }
         if matches!(self.effect, Effect::Drawer { .. }) {
             draw(renderer);
             return;
@@ -440,6 +506,7 @@ impl Widget<Message, Theme, Renderer> for Feedback<'_> {
             Effect::Reveal { destination, .. } => {
                 let remaining = tree.state.downcast_ref::<Reveal>().remaining;
                 let travel = match destination {
+                    Destination::Video(_) => 0.,
                     Destination::Channel(_) => 4.,
                     Destination::Page(_) => 7.,
                 };
@@ -574,6 +641,26 @@ impl Widget<Message, Theme, Renderer> for Feedback<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_controls_reverse_smoothly_and_stop_at_rest() {
+        let mut state = State::default();
+        let now = Instant::now();
+        assert!(!state.advance_controls(false, true, now));
+        assert!(state.advance_controls(true, true, now));
+        let mid = now + Duration::from_millis(90);
+        assert!(state.advance_controls(true, true, mid));
+        let opacity = state.progress;
+        assert!((0.4..0.6).contains(&opacity));
+        assert!(state.advance_controls(false, true, mid));
+        assert!((state.progress - opacity).abs() < 0.01);
+        assert!(!state.advance_controls(false, true, mid + Duration::from_millis(200)));
+        assert_eq!(state.progress, 0.);
+        assert!(!state.advance_controls(true, false, now));
+        assert_eq!(state.progress, 1.);
+        assert!(!state.advance_controls(false, false, now));
+        assert_eq!(state.progress, 0.);
+    }
 
     #[test]
     fn hover_can_reverse_and_stops_scheduling_frames_at_rest() {

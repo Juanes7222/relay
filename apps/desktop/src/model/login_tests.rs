@@ -29,7 +29,7 @@ fn hidden_minimized_and_reduced_motion_windows_disable_effects() {
 }
 
 #[derive(Default)]
-struct Labels(HashMap<String, Rectangle>);
+pub(super) struct Labels(HashMap<String, Rectangle>);
 
 impl Operation for Labels {
     fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
@@ -66,8 +66,12 @@ fn login(open: bool) -> App {
 
 // Locate controls by their visible text so these checks survive layout changes.
 fn click(app: &mut App, label: &str) -> Labels {
+    click_in_window(app, label, 540.)
+}
+
+pub(super) fn click_in_window(app: &mut App, label: &str, height: f32) -> Labels {
     let renderer = Renderer::new(Font::DEFAULT, 16.into());
-    let size = Size::new(app.width, 540.);
+    let size = Size::new(app.width, height);
     let mut view = crate::view::view(app);
     let widget = view.as_widget_mut();
     let mut tree = Tree::new(&*widget);

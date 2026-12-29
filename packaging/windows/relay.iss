@@ -18,6 +18,11 @@ WizardStyle=modern
 Source: "{#RelayPackage}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "relay-installation"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\apps\desktop\assets\LICENSE-lucide.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\apps\desktop\assets\ffmpeg\NOTICE.txt"; DestDir: "{app}\licenses\ffmpeg"; Flags: ignoreversion
+Source: "..\..\apps\desktop\assets\ffmpeg\COPYING.LGPLv2.1"; DestDir: "{app}\licenses\ffmpeg"; Flags: ignoreversion
+Source: "..\..\apps\desktop\assets\ffmpeg\CREDITS"; DestDir: "{app}\licenses\ffmpeg"; Flags: ignoreversion
+Source: "..\..\apps\desktop\assets\ffmpeg\LICENSE.md"; DestDir: "{app}\licenses\ffmpeg"; Flags: ignoreversion
+Source: "..\..\apps\desktop\assets\ffmpeg\rebuild.sh"; DestDir: "{app}\licenses\ffmpeg"; Flags: ignoreversion
 #ifdef RelayServerUrlFile
 Source: "{#RelayServerUrlFile}"; DestDir: "{app}"; DestName: "relay-server-url.txt"; Flags: onlyifdoesntexist
 #endif
