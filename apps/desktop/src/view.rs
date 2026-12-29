@@ -3,9 +3,11 @@ mod chat;
 mod context;
 mod discovery;
 mod federation;
+mod feedback;
 mod scenery;
 mod settings;
 mod style;
+mod transition;
 mod voice;
 
 use iced::{
@@ -25,6 +27,7 @@ use crate::{
     remote::Change,
 };
 use art::{avatar, mark};
+use feedback::{Effect, control};
 use scenery::landscape;
 use settings::{manage, preferences, sessions};
 pub use style::theme;
@@ -49,7 +52,7 @@ pub fn view(app: &App) -> View<'_> {
     };
     let mut workspace = column![header(app), divider()].width(Fill).height(Fill);
     if let Some(error) = &app.error {
-        workspace = workspace.push(banner(error.clone(), None));
+        workspace = workspace.push(banner(app, error.clone(), None));
     } else if !app.online() {
         let status = match app.account.as_ref().map(|a| a.status) {
             Some(Status::UnsupportedProtocol) => "Incompatible server. Check for a Relay update.",
@@ -83,13 +86,13 @@ pub fn view(app: &App) -> View<'_> {
             _ => None,
         };
         if let Some(prompt) = prompt {
-            workspace = workspace.push(banner(prompt, Some(Message::Confirm)));
+            workspace = workspace.push(banner(app, prompt, Some(Message::Confirm)));
         }
     }
     if let Some((_, profile)) = &app.federation.peer {
         workspace = workspace.push(federation::peer_profile(profile.as_ref()));
     }
-    workspace = workspace.push(body);
+    workspace = workspace.push(transition::page(app, body));
     let mut page = column![row![navigation(app), workspace].height(Fill)];
     if let Some(call) = &app.call {
         page = page.push(divider()).push(voice::controls(app, call));
@@ -97,14 +100,14 @@ pub fn view(app: &App) -> View<'_> {
     context::layer(app, page.height(Fill).into())
 }
 
-fn banner(label: String, confirm: Option<Message>) -> View<'static> {
+fn banner(app: &App, label: String, confirm: Option<Message>) -> View<'static> {
     let mut content = row![icon(CIRCLE_ALERT), text(label).size(14).width(Fill)]
         .spacing(10)
         .align_y(Alignment::Center);
     if let Some(action) = confirm {
         content = content.push(command("Confirm", action).style(paint(Tone::Danger)));
     }
-    container(content.push(tool(X, "Dismiss", Message::Dismiss, Tone::Quiet)))
+    container(content.push(tool(app, X, "Dismiss", Message::Dismiss, Tone::Quiet)))
         .padding([6, 18])
         .width(Fill)
         .style(|theme| surface(colors(theme).danger.scale_alpha(0.10), 0.))
@@ -136,12 +139,16 @@ fn vertical_scroll() -> scrollable::Direction {
     )
 }
 
-fn tool(glyph: char, hint: &'static str, action: Message, tone: Tone) -> View<'static> {
+fn tool(app: &App, glyph: char, hint: &'static str, action: Message, tone: Tone) -> View<'static> {
     tooltip(
-        button(icon(glyph).width(20).height(20))
-            .padding(7)
-            .on_press(action)
-            .style(paint(tone)),
+        control(
+            app,
+            button(icon(glyph).size(18).width(36).height(36))
+                .padding(0)
+                .on_press(action),
+            tone,
+            Effect::Icon,
+        ),
         text(hint).size(13),
         tooltip::Position::FollowCursor,
     )
@@ -419,7 +426,7 @@ fn login(app: &App) -> View<'_> {
         return form.into();
     }
     row![
-        container(landscape())
+        container(landscape(app.motion_enabled()))
             .width(Length::FillPortion(46))
             .height(Fill),
         container(form).width(Length::FillPortion(54)).height(Fill)
@@ -433,7 +440,7 @@ fn switch_login_method(app: &App) -> View<'static> {
         (false, true) => (LOCK_KEYHOLE, "Use password registration"),
         (false, false) => (LOCK_KEYHOLE, "Use an existing password"),
     };
-    button(
+    let switch = button(
         container(
             row![icon(glyph), text(label).size(15).font(MEDIUM)]
                 .align_y(Alignment::Center)
@@ -441,16 +448,16 @@ fn switch_login_method(app: &App) -> View<'static> {
         )
         .center_x(Fill),
     )
-    .padding(13)
+    .padding([13, 38])
     .style(paint(Tone::Selected))
     .on_press_maybe((!app.busy).then_some(Message::Federated(
         crate::model::federation::Event::ToggleLegacy,
-    )))
-    .into()
+    )));
+    art::with_arrow(switch, !app.busy && app.motion_enabled())
 }
 
 fn compact(app: &App) -> bool {
-    app.width * 100. / f32::from(app.prefs.scale) < 830.
+    !app.people_available()
 }
 
 fn navigation(app: &App) -> View<'_> {
@@ -467,6 +474,7 @@ fn navigation(app: &App) -> View<'_> {
         logo(app),
         Space::new().width(Fill),
         tool(
+            app,
             PLUS,
             "Create or join a community",
             Message::Pane(Pane::Manage),
@@ -474,37 +482,41 @@ fn navigation(app: &App) -> View<'_> {
         )
     ]
     .align_y(Alignment::Center);
-    let selector = button(
-        row![
-            icon(GLOBE).size(17),
-            heading(name, 16).width(Fill),
-            icon(if app.show_communities {
-                X
-            } else {
-                CHEVRON_DOWN
-            })
-            .size(15)
-        ]
-        .align_y(Alignment::Center)
-        .spacing(7),
-    )
-    .padding([11, 12])
-    .width(Fill)
-    .style(paint(if app.show_communities {
-        Tone::Selected
-    } else {
-        Tone::Quiet
-    }))
-    .on_press(Message::ToggleCommunities);
-    let mut items = column![].spacing(3);
+    let mut selector = column![].width(Fill);
     if !compact(app) && selected.is_some() {
-        items = items.push(container(landscape()).height(76).width(Fill));
+        selector = selector.push(container(landscape(false)).height(76).width(Fill));
     }
-    items = items.push(container(selector).style(plate));
+    let selector = selector.push(
+        container(
+            row![
+                icon(GLOBE).size(17),
+                heading(name, 16).width(Fill),
+                art::disclosure(app.show_communities, app.motion_enabled())
+            ]
+            .align_y(Alignment::Center)
+            .spacing(7),
+        )
+        .padding([11, 12]),
+    );
+    let selector = control(
+        app,
+        button(selector)
+            .padding(0)
+            .width(Fill)
+            .on_press(Message::ToggleCommunities),
+        if app.show_communities {
+            Tone::Selected
+        } else {
+            Tone::Quiet
+        },
+        Effect::Control,
+    );
+    let mut items = column![container(selector).style(plate)].spacing(3);
     if app.show_communities {
         for community in &account.catalog.communities {
             let active = Some(community.id) == app.community;
             items = items.push(nav_item(
+                app,
                 if active { CHECK } else { GLOBE },
                 &community.name,
                 if active { Tone::Selected } else { Tone::Quiet },
@@ -513,6 +525,7 @@ fn navigation(app: &App) -> View<'_> {
         }
         items = items
             .push(nav_item(
+                app,
                 PLUS,
                 "Create or join",
                 Tone::Quiet,
@@ -555,7 +568,7 @@ fn navigation(app: &App) -> View<'_> {
                 )
             };
             let item = context::area(
-                nav_item(glyph, &channel.name, tone, action),
+                nav_item(app, glyph, &channel.name, tone, action),
                 MenuTarget::Channel(channel.id),
             );
             if matches!(tone, Tone::Selected) {
@@ -573,12 +586,15 @@ fn navigation(app: &App) -> View<'_> {
                         let mut participant = row![avatar(id, 21.), quiet(&member.username)]
                             .spacing(8)
                             .align_y(Alignment::Center);
+                        let speaking = if member.user_id == account.profile.user.id {
+                            call.local_speaking()
+                        } else {
+                            call.audible(id)
+                        };
                         if call.gains.get(id) == Some(&0.) {
                             participant =
                                 participant.push(icon(VOLUME_X).size(14).style(text::danger));
-                        } else if call.audio.audible.contains(id)
-                            || (member.user_id == account.profile.user.id && call.audio.talking)
-                        {
+                        } else if speaking {
                             participant =
                                 participant.push(icon(AUDIO_LINES).size(14).style(text::success));
                         }
@@ -622,9 +638,9 @@ fn navigation(app: &App) -> View<'_> {
             Tone::Quiet
         };
         if compact(app) {
-            tools = tools.push(tool(glyph, label, Message::Pane(pane), tone));
+            tools = tools.push(tool(app, glyph, label, Message::Pane(pane), tone));
         } else {
-            menu = menu.push(nav_item(glyph, label, tone, Message::Pane(pane)));
+            menu = menu.push(nav_item(app, glyph, label, tone, Message::Pane(pane)));
         }
     }
     let menu: View = if compact(app) {
@@ -648,6 +664,7 @@ fn navigation(app: &App) -> View<'_> {
         .spacing(2)
         .width(Fill),
         tool(
+            app,
             SETTINGS,
             "Preferences",
             Message::Pane(Pane::Preferences),
@@ -679,20 +696,23 @@ fn navigation(app: &App) -> View<'_> {
     .into()
 }
 
-fn nav_item(glyph: char, label: &str, tone: Tone, action: Message) -> View<'static> {
-    button(
-        row![
-            icon(glyph).width(20),
-            text(label.to_owned()).size(15).font(MEDIUM).width(Fill)
-        ]
-        .spacing(11)
-        .align_y(Alignment::Center),
+fn nav_item(app: &App, glyph: char, label: &str, tone: Tone, action: Message) -> View<'static> {
+    control(
+        app,
+        button(
+            row![
+                icon(glyph).size(18).width(20),
+                text(label.to_owned()).size(15).font(MEDIUM).width(Fill)
+            ]
+            .spacing(11)
+            .align_y(Alignment::Center),
+        )
+        .width(Fill)
+        .padding([7, 10])
+        .on_press(action),
+        tone,
+        Effect::Navigation,
     )
-    .width(Fill)
-    .padding([7, 10])
-    .on_press(action)
-    .style(paint(tone))
-    .into()
 }
 
 fn header(app: &App) -> View<'_> {
@@ -739,23 +759,29 @@ fn header(app: &App) -> View<'_> {
             );
         }
         if !compact(app) && app.search.is_none() {
-            bar = bar.push(
+            bar = bar.push(control(
+                app,
                 button(
                     row![
-                        icon(SEARCH).size(15),
-                        text("Search").size(14),
-                        Space::new().width(20),
-                        quiet("Ctrl F").size(12)
+                        icon(SEARCH).size(16),
+                        text("Search").size(14).font(MEDIUM),
+                        Space::new().width(16),
+                        container(quiet("Ctrl F").font(MEDIUM).size(11))
+                            .padding([2, 6])
+                            .style(|theme| surface(colors(theme).base, 5.))
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
                 )
-                .style(paint(Tone::Subtle))
-                .padding([8, 12])
+                .padding([7, 10])
+                .height(36)
                 .on_press(Message::Find),
-            );
+                Tone::Subtle,
+                Effect::Control,
+            ));
         } else {
             bar = bar.push(tool(
+                app,
                 SEARCH,
                 "Find in loaded messages",
                 Message::ToggleSearch,
@@ -768,6 +794,7 @@ fn header(app: &App) -> View<'_> {
         }
         if !compact(app) {
             bar = bar.push(tool(
+                app,
                 USERS,
                 "Toggle members",
                 Message::TogglePeople,
@@ -792,7 +819,11 @@ fn header(app: &App) -> View<'_> {
     } else if matches!(app.pane, Pane::Preferences | Pane::Appearance) {
         bar = bar.push(command("Quit Relay", Message::Quit));
     } else if app.pane == Pane::Voice {
+        if let Some(notice) = voice::notice(app) {
+            bar = bar.push(notice);
+        }
         bar = bar.push(tool(
+            app,
             ACTIVITY,
             "Connection diagnostics",
             Message::Diagnostics,

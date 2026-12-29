@@ -17,15 +17,18 @@ fn selector_style(theme: &iced::Theme, status: pick_list::Status) -> pick_list::
     }
 }
 
-fn tab(label: &str, pane: Pane, active: Pane) -> View<'static> {
-    command(label, Message::Pane(pane))
-        .padding([8, 11])
-        .style(paint(if pane == active {
-            Tone::Selected
-        } else {
-            Tone::Quiet
-        }))
-        .into()
+fn tab(app: &App, label: &str, pane: Pane) -> View<'static> {
+    let tone = if pane == app.pane {
+        Tone::Selected
+    } else {
+        Tone::Quiet
+    };
+    control(
+        app,
+        command(label, Message::Pane(pane)).padding([8, 11]),
+        tone,
+        Effect::Control,
+    )
 }
 
 fn settings_page<'a>(tabs: View<'a>, body: View<'a>) -> View<'a> {
@@ -49,7 +52,8 @@ fn settings_page<'a>(tabs: View<'a>, body: View<'a>) -> View<'a> {
     .into()
 }
 
-fn theme_choice(dark: bool, active: bool) -> View<'static> {
+fn theme_choice(app: &App, dark: bool) -> View<'static> {
+    let active = dark == app.prefs.dark;
     let palette = if dark { NIGHT } else { DAY };
     let mut label = row![heading(if dark { "Dusk" } else { "Dawn" }, 15).width(Fill)]
         .align_y(Alignment::Center);
@@ -85,26 +89,29 @@ fn theme_choice(dark: bool, active: bool) -> View<'static> {
         .padding(10)
     ]
     .align_y(Alignment::Center);
-    button(
-        column![
-            container(sample)
-                .style(move |_| surface(palette.base, 6.))
-                .width(Fill),
-            label
-        ]
-        .spacing(8),
+    control(
+        app,
+        button(
+            column![
+                container(sample)
+                    .style(move |_| surface(palette.base, 6.))
+                    .width(Fill),
+                label
+            ]
+            .spacing(8),
+        )
+        .padding(10)
+        .width(Fill)
+        .on_press(Message::Pref(Pref::Dark(dark))),
+        if active { Tone::Selected } else { Tone::Subtle },
+        Effect::Control,
     )
-    .padding(10)
-    .width(Fill)
-    .style(paint(if active { Tone::Selected } else { Tone::Subtle }))
-    .on_press(Message::Pref(Pref::Dark(dark)))
-    .into()
 }
 
 pub(super) fn preferences(app: &App) -> View<'_> {
     let tabs = row![
-        tab("Audio & shortcuts", Pane::Preferences, app.pane),
-        tab("Appearance & window", Pane::Appearance, app.pane)
+        tab(app, "Audio & shortcuts", Pane::Preferences),
+        tab(app, "Appearance & window", Pane::Appearance)
     ]
     .spacing(6);
     let mut sections = if app.pane == Pane::Appearance {
@@ -204,11 +211,7 @@ fn appearance(app: &App) -> iced::widget::Column<'_, Message> {
         row![icon(PALETTE), heading("Appearance", 18)]
             .spacing(10)
             .align_y(Alignment::Center),
-        row![
-            theme_choice(false, !app.prefs.dark),
-            theme_choice(true, app.prefs.dark)
-        ]
-        .spacing(10),
+        row![theme_choice(app, false), theme_choice(app, true)].spacing(10),
         text(format!("Interface scale {}%", app.prefs.scale)).size(13),
         slider(85..=135, app.prefs.scale, |value| Message::Pref(
             Pref::Scale(value)
@@ -271,12 +274,12 @@ pub(super) fn manage(app: &App) -> View<'_> {
     let online = app.online();
     let role = app.community_role();
     let manager = role.is_some_and(|role| role >= Role::Admin);
-    let mut tabs = row![tab("Overview", Pane::Manage, app.pane)].spacing(5);
+    let mut tabs = row![tab(app, "Overview", Pane::Manage)].spacing(5);
     if manager {
-        tabs = tabs.push(tab("Channels", Pane::Channels, app.pane));
+        tabs = tabs.push(tab(app, "Channels", Pane::Channels));
     }
     if app.community.is_some() {
-        tabs = tabs.push(tab("Members", Pane::Members, app.pane));
+        tabs = tabs.push(tab(app, "Members", Pane::Members));
     }
     let mut panels = column![].spacing(14);
     if app.pane == Pane::Manage
@@ -387,6 +390,7 @@ pub(super) fn manage(app: &App) -> View<'_> {
                             .spacing(2)
                             .width(Fill),
                             tool(
+                                app,
                                 PENCIL,
                                 "Edit channel",
                                 Message::EditChannel(channel.id),

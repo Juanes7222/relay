@@ -78,7 +78,7 @@ pub(super) fn sign_in_options(app: &App) -> View<'_> {
     let mut options = column![].spacing(12);
     if let Some(directory) = &app.federation.directory {
         for provider in &directory.providers {
-            options = options.push(
+            options = options.push(art::with_arrow(
                 button(
                     container(
                         row![
@@ -93,10 +93,11 @@ pub(super) fn sign_in_options(app: &App) -> View<'_> {
                     .center_x(Fill),
                 )
                 .style(provider_button)
-                .padding(14)
+                .padding([14, 38])
                 .width(Fill)
                 .on_press_maybe((!app.busy).then(|| action(Event::SignIn(provider.id.clone())))),
-            );
+                !app.busy && app.motion_enabled(),
+            ));
         }
         if directory.providers.is_empty() {
             options = options.push(quiet("This server has no external sign-in providers."));

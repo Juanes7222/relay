@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -22,6 +22,8 @@ use uuid::Uuid;
 
 pub(crate) mod discovery;
 pub(crate) mod federation;
+#[cfg(test)]
+mod login_tests;
 
 use crate::{
     cache::{Catalog, Line, Pending, Profile, Scope, Timeline},
@@ -60,6 +62,7 @@ pub enum Message {
     MenuAction(Box<Message>),
     FindAuthor(String),
     TogglePeople,
+    PeopleSettled(bool),
     ToggleSearch,
     Find,
     Latest,
@@ -249,12 +252,21 @@ impl Default for Draft {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChatRow {
+    Outgoing(Uuid),
+    Posted(u64),
+}
+
 #[derive(Default)]
 pub struct Chat {
     pub lines: BTreeMap<u64, Line>,
     pub pending: Vec<Pending>,
     requests: HashMap<String, Uuid>,
     queued: HashSet<Uuid>,
+    // Keep the durable outbox entry until SQLite records the acknowledgement.
+    accepted: HashMap<Uuid, u64>,
+    arrivals: VecDeque<(ChatRow, Instant)>,
     pub online: HashSet<String>,
     pub before: Option<u64>,
     loaded_history: bool,
@@ -263,6 +275,43 @@ pub struct Chat {
     pub compose: String,
     drafts: HashMap<Uuid, String>,
     saving: bool,
+}
+
+impl Chat {
+    fn arrive(&mut self, row: ChatRow, at: Instant) {
+        const MAX_ARRIVALS: usize = 6;
+        if self.arrivals.len() == MAX_ARRIVALS {
+            self.arrivals.pop_front();
+        }
+        self.arrivals.push_back((row, at));
+    }
+
+    pub fn arrival(&self, row: ChatRow) -> Option<Instant> {
+        self.arrivals
+            .iter()
+            .rev()
+            .find_map(|&(id, at)| (id == row).then_some(at))
+    }
+
+    fn accept(&mut self, key: Uuid, sequence: u64) {
+        if self.pending.iter().any(|item| item.key == key) {
+            self.accepted.insert(key, sequence);
+        }
+        // Keep the original animation clock even if the acknowledgement is instant.
+        if let Some(start) = self.arrival(ChatRow::Outgoing(key)) {
+            self.arrivals.retain(|(id, _)| {
+                *id != ChatRow::Posted(sequence) && *id != ChatRow::Outgoing(key)
+            });
+            self.arrive(ChatRow::Posted(sequence), start);
+        }
+    }
+
+    pub fn shows_pending(&self, key: Uuid) -> bool {
+        !self
+            .accepted
+            .get(&key)
+            .is_some_and(|seq| self.lines.contains_key(seq))
+    }
 }
 
 pub struct ActiveCall {
@@ -275,7 +324,68 @@ pub struct ActiveCall {
     pub network: NetworkStats,
     pub gains: HashMap<String, f32>,
     pub roster: Vec<String>,
+    pub presence_change: Option<PresenceChange>,
     pub video: crate::video::ViewState,
+}
+
+pub struct PresenceChange {
+    pub at: Instant,
+    pub joined: Vec<String>,
+    pub previous: Vec<String>,
+}
+
+impl PresenceChange {
+    pub fn left<'a>(&'a self, current: &'a [String]) -> impl Iterator<Item = &'a String> {
+        self.previous.iter().filter(|id| !current.contains(id))
+    }
+}
+
+impl ActiveCall {
+    pub fn local_speaking(&self) -> bool {
+        self.status == "Connected"
+            && self.microphone
+            && !self.muted
+            && !self.deafened
+            && self.audio.input.is_some()
+            && !self.audio.waiting_for_input
+            && self.audio.talking
+            && self.handle.controls.can_transmit()
+    }
+
+    pub fn audible(&self, id: &str) -> bool {
+        self.status == "Connected"
+            && !self.deafened
+            && self.gains.get(id) != Some(&0.)
+            && self.audio.audible.iter().any(|user| user == id)
+    }
+
+    fn update_roster(&mut self, mut users: Vec<String>, initial: bool, at: Instant) {
+        users.sort_unstable();
+        users.dedup();
+        // The SFU sorts by ID. Keep existing seats in order and append newcomers.
+        users.sort_by_key(|id| {
+            self.roster
+                .iter()
+                .position(|old| old == id)
+                .unwrap_or(usize::MAX)
+        });
+        // The initial watch value can be empty before the first server snapshot.
+        if initial || users.is_empty() || self.roster.is_empty() || self.status != "Connected" {
+            self.presence_change = None;
+        } else if users != self.roster {
+            let joined = users
+                .iter()
+                .filter(|id| !self.roster.contains(id))
+                .cloned()
+                .collect();
+            self.presence_change = Some(PresenceChange {
+                at,
+                joined,
+                previous: std::mem::take(&mut self.roster),
+            });
+        }
+        self.roster = users;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -339,6 +449,7 @@ pub struct App {
     pub width: f32,
     pub show_communities: bool,
     pub people: Option<bool>,
+    pub people_animating: bool,
     pub search: Option<String>,
     pub diagnostics: bool,
     pub confirmation: Option<remote::Change>,
@@ -411,6 +522,7 @@ impl App {
             width: 1160.0,
             show_communities: false,
             people: None,
+            people_animating: false,
             search: None,
             diagnostics: false,
             confirmation: None,
@@ -447,6 +559,10 @@ impl App {
             .is_some_and(|a| a.verified && a.catalog_ready && a.status == Status::Ready)
     }
 
+    pub fn motion_enabled(&self) -> bool {
+        !self.prefs.reduce_motion && !self.hidden && !self.minimized
+    }
+
     pub fn community_role(&self) -> Option<Role> {
         self.account
             .as_ref()?
@@ -463,12 +579,31 @@ impl App {
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         let task = self.update_inner(msg);
+        if !self.chat.arrivals.is_empty()
+            && (!self.motion_enabled()
+                || self.pane != Pane::Chat
+                || self.search.is_some()
+                || !self.chat.follows_live)
+        {
+            self.chat.arrivals.clear();
+        }
+        if self.people_animating
+            && (self.pane != Pane::Chat
+                || self.channel.is_none()
+                || !self.motion_enabled()
+                || !self.people_available())
+        {
+            self.people_animating = false;
+        }
         #[cfg(windows)]
         if let Some(updates) = &self.updates {
             updates.set_call_active(self.call.is_some() || self.quitting);
         }
         if let Some(call) = &mut self.call {
             let visible = self.pane == Pane::Voice && !self.hidden && !self.minimized;
+            if !visible || call.status != "Connected" {
+                call.presence_change = None;
+            }
             if call.video.request.visible != visible {
                 call.video.request.visible = visible;
                 if !visible {
@@ -659,7 +794,18 @@ impl App {
             }
             Message::Diagnostics => self.diagnostics = !self.diagnostics,
             Message::ToggleCommunities => self.show_communities = !self.show_communities,
-            Message::TogglePeople => self.people = Some(!self.people_visible()),
+            Message::TogglePeople => {
+                self.people = Some(!self.people_visible());
+                self.people_animating = self.motion_enabled();
+            }
+            Message::PeopleSettled(open) => {
+                if self.people_animating && open == self.people_visible() {
+                    self.people_animating = false;
+                    if self.chat.follows_live && self.search.is_none() {
+                        return scroll_bottom();
+                    }
+                }
+            }
             Message::ToggleSearch if self.search.is_some() => return self.close_search(),
             Message::ToggleSearch | Message::Find
                 if self.pane == Pane::Chat && self.channel.is_some() =>
@@ -758,9 +904,19 @@ impl App {
                 self.chat.saving = false;
                 match result {
                     Ok(()) => {
+                        let visible = self.pane == Pane::Chat
+                            && self.channel == Some(pending.channel)
+                            && self.search.is_none();
+                        if visible && self.motion_enabled() {
+                            self.chat
+                                .arrive(ChatRow::Outgoing(pending.key), Instant::now());
+                        }
                         self.chat.pending.push(pending);
                         self.flush_pending();
-                        return scroll_bottom();
+                        if visible {
+                            self.chat.follows_live = true;
+                            return scroll_bottom();
+                        }
                     }
                     Err(error) => {
                         if self.channel == Some(pending.channel) && self.chat.compose.is_empty() {
@@ -772,6 +928,7 @@ impl App {
             }
             Message::AckRecorded(generation, key, result) if generation == self.generation => {
                 self.chat.queued.remove(&key);
+                self.chat.accepted.remove(&key);
                 self.chat.requests.retain(|_, value| *value != key);
                 match result {
                     Ok(()) => {
@@ -836,7 +993,9 @@ impl App {
                             call.audio = *audio;
                             call.network = network;
                         }
-                        call::Event::Roster(roster) => call.roster = roster,
+                        call::Event::Roster { users, initial } => {
+                            call.update_roster(users, initial, Instant::now())
+                        }
                         call::Event::Video(event) => {
                             let update = matches!(
                                 event,
@@ -1286,9 +1445,15 @@ impl App {
         )
     }
 
+    pub fn people_available(&self) -> bool {
+        self.width * 100. / f32::from(self.prefs.scale) >= 830.
+    }
+
     pub fn people_visible(&self) -> bool {
-        let width = self.width * 100. / f32::from(self.prefs.scale);
-        width >= 830. && self.people.unwrap_or(width >= 1040.)
+        self.people_available()
+            && self
+                .people
+                .unwrap_or(self.width * 100. / f32::from(self.prefs.scale) >= 1040.)
     }
 
     fn close_search(&mut self) -> Task<Message> {
@@ -1326,6 +1491,7 @@ impl App {
             .unwrap_or_default();
         self.chat_select(None);
         self.channel = channel;
+        self.chat.arrivals.clear();
         self.chat.lines.clear();
         self.chat.online.clear();
         self.chat.before = None;
@@ -1519,7 +1685,7 @@ impl App {
                     && self.search.is_none()
                     && self.chat.follows_live;
                 if self.channel == Some(channel) {
-                    self.insert(line.clone(), false);
+                    self.insert_live(line.clone(), follow);
                 }
                 Task::batch([
                     self.record(channel, vec![line], Some(cursor), None),
@@ -1546,6 +1712,7 @@ impl App {
                 }
                 let line = Line::from(message);
                 if self.channel == Some(channel) {
+                    self.chat.accept(key, line.sequence);
                     self.insert(line.clone(), false);
                 }
                 self.record(channel, vec![line], None, Some(key))
@@ -1666,6 +1833,7 @@ impl App {
             return Task::none();
         };
         self.chat_select(None);
+        self.chat.arrivals.clear();
         self.chat.lines.clear();
         self.chat.before = None;
         self.chat.loaded_history = false;
@@ -1686,6 +1854,23 @@ impl App {
             },
             move |result| Message::LocalLine(generation, channel, result),
         )
+    }
+
+    fn insert_live(&mut self, line: Line, follow: bool) {
+        // Server echoes can follow an acknowledgement that already inserted this sequence.
+        if follow
+            && self.pane == Pane::Chat
+            && self.motion_enabled()
+            && self
+                .chat
+                .lines
+                .last_key_value()
+                .is_none_or(|(&last, _)| line.sequence > last)
+        {
+            self.chat
+                .arrive(ChatRow::Posted(line.sequence), Instant::now());
+        }
+        self.insert(line, false);
     }
 
     fn insert(&mut self, line: Line, older: bool) {
@@ -1816,6 +2001,7 @@ impl App {
                     network: NetworkStats::default(),
                     gains: HashMap::new(),
                     roster: Vec::new(),
+                    presence_change: None,
                     video: crate::video::ViewState::default(),
                 });
                 self.pane = Pane::Voice;
@@ -2222,6 +2408,238 @@ fn describe(error: Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn voice_room() -> App {
+        use relay_client_sdk::control::{Community, Session};
+        let mut app = App::new(None);
+        let community = Uuid::new_v4();
+        let room = Uuid::new_v4();
+        let profile = Profile {
+            origin: "https://example.org".into(),
+            voice_origin: "wss://example.org".into(),
+            user: User {
+                id: Uuid::new_v4(),
+                username: "Mira".into(),
+            },
+            session: Session {
+                id: Uuid::new_v4(),
+                expires_at: 0,
+            },
+        };
+        let catalog = Catalog {
+            communities: vec![Community {
+                id: community,
+                name: "Club".into(),
+                role: Role::Member,
+                is_public: false,
+            }],
+            channels: [(
+                community,
+                vec![Channel {
+                    id: room,
+                    community_id: community,
+                    name: "Lounge".into(),
+                    kind: Kind::Voice,
+                    minimum_role: Role::Member,
+                }],
+            )]
+            .into(),
+        };
+        drop(app.activate(
+            Login {
+                profile,
+                secret: "x".repeat(43),
+                remember: false,
+            },
+            catalog,
+        ));
+        let account = app.account.as_mut().unwrap();
+        account.verified = true;
+        account.catalog_ready = true;
+        account.status = Status::Ready;
+        drop(app.update(Message::Join(room)));
+        drop(app.update(Message::Call(app.call_id, call::Event::Connected)));
+        app
+    }
+
+    #[test]
+    fn room_changes_preserve_seat_order_and_ignore_initial_or_duplicate_snapshots() {
+        let mut app = voice_room();
+        let call = app.call.as_mut().unwrap();
+        let start = Instant::now();
+        let ids = |values: &[&str]| values.iter().map(|id| id.to_string()).collect();
+        call.update_roster(vec![], true, start);
+        call.update_roster(ids(&["b", "c"]), false, start);
+        assert!(call.presence_change.is_none());
+        call.update_roster(ids(&["a", "b", "c", "c"]), false, start);
+        assert_eq!(call.roster, ["b", "c", "a"]);
+        assert_eq!(call.presence_change.as_ref().unwrap().joined, ["a"]);
+        call.update_roster(ids(&["b", "a", "c"]), false, start + Duration::from_secs(1));
+        assert_eq!(call.presence_change.as_ref().unwrap().at, start);
+        call.update_roster(ids(&["a", "b"]), false, start);
+        assert!(
+            call.presence_change
+                .as_ref()
+                .unwrap()
+                .left(&call.roster)
+                .eq(["c"])
+        );
+        call.update_roster(ids(&["a", "d"]), true, start);
+        assert!(call.presence_change.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_speaking_stops_on_key_release_even_before_the_next_audio_snapshot() {
+        let mut app = voice_room();
+        let call = app.call.as_mut().unwrap();
+        call.audio.input = Some("wasapi:test".parse().unwrap());
+        call.microphone = true;
+        call.audio.talking = true;
+        call.handle.controls.set_connected(true);
+        call.handle.controls.set_push_to_talk(true);
+        assert!(!call.local_speaking());
+        call.handle.controls.set_talk_key(true);
+        assert!(call.local_speaking());
+        call.handle.controls.set_talk_key(false);
+        assert!(!call.local_speaking());
+    }
+
+    #[test]
+    fn room_hides_stale_voice_activity_and_does_not_replay_changes_after_navigation() {
+        let mut app = voice_room();
+        let call = app.call.as_mut().unwrap();
+        call.audio.audible.push("a".into());
+        assert!(call.audible("a"));
+        call.deafened = true;
+        assert!(!call.audible("a"));
+        call.deafened = false;
+        call.gains.insert("a".into(), 0.);
+        assert!(!call.audible("a"));
+        call.audio.talking = true;
+        assert!(!call.local_speaking());
+        call.update_roster(vec!["a".into()], true, Instant::now());
+        call.update_roster(vec!["a".into(), "b".into()], false, Instant::now());
+        assert!(call.presence_change.is_some());
+        drop(app.update(Message::Pane(Pane::Chat)));
+        assert!(app.call.as_ref().unwrap().presence_change.is_none());
+    }
+
+    #[test]
+    fn only_new_live_messages_start_an_entry() {
+        let mut app = App::new(None);
+        let line = |sequence| Line {
+            sequence,
+            id: sequence.to_string(),
+            author_id: "2".into(),
+            author: "Theo".into(),
+            body: "Good evening".into(),
+            unix_ms: 0,
+        };
+        app.insert(line(1), false);
+        app.insert_live(line(2), false);
+        assert!(app.chat.arrivals.is_empty());
+        app.insert_live(line(3), true);
+        let first = app.chat.arrival(ChatRow::Posted(3));
+        assert!(first.is_some());
+        app.insert_live(line(3), true);
+        app.insert_live(line(1), true);
+        assert_eq!(app.chat.arrival(ChatRow::Posted(3)), first);
+        app.prefs.reduce_motion = true;
+        app.insert_live(line(4), true);
+        assert_eq!(app.chat.arrivals.len(), 1);
+        assert_eq!(app.chat.lines.len(), 4);
+    }
+
+    #[test]
+    fn fast_confirmation_keeps_the_original_entry_and_never_renders_two_copies() {
+        let mut app = App::new(None);
+        let channel = Uuid::new_v4();
+        app.channel = Some(channel);
+        let key = Uuid::new_v4();
+        let pending = Pending {
+            channel,
+            key,
+            body: "Hello".into(),
+            failed: false,
+        };
+        drop(app.update(Message::Queued(app.generation, pending, Ok(()))));
+        let started = app.chat.arrival(ChatRow::Outgoing(key));
+        assert!(started.is_some());
+        assert!(app.chat.shows_pending(key));
+        app.chat.accept(key, 5);
+        app.insert(
+            Line {
+                sequence: 5,
+                body: "Hello".into(),
+                id: "5".into(),
+                author_id: "1".into(),
+                author: "Mira".into(),
+                unix_ms: 0,
+            },
+            false,
+        );
+        assert!(!app.chat.shows_pending(key));
+        assert_eq!(app.chat.arrival(ChatRow::Outgoing(key)), None);
+        assert_eq!(app.chat.arrival(ChatRow::Posted(5)), started);
+        drop(app.update(Message::AckRecorded(app.generation, key, Ok(()))));
+        assert!(app.chat.pending.is_empty());
+        assert_eq!(app.chat.arrival(ChatRow::Posted(5)), started);
+    }
+
+    #[test]
+    fn bursts_are_bounded_and_leaving_live_chat_cancels_entries() {
+        let mut app = App::new(None);
+        app.chat.follows_live = true;
+        for sequence in 1..=200 {
+            app.chat.arrive(ChatRow::Posted(sequence), Instant::now());
+        }
+        assert_eq!(app.chat.arrivals.len(), 6);
+        assert!(app.chat.arrival(ChatRow::Posted(1)).is_none());
+        assert!(app.chat.arrival(ChatRow::Posted(200)).is_some());
+        drop(app.update(Message::Scrolled(false)));
+        assert!(app.chat.arrivals.is_empty());
+        app.chat.arrive(ChatRow::Posted(201), Instant::now());
+        drop(app.update(Message::Channel(Uuid::new_v4())));
+        assert!(app.chat.arrivals.is_empty());
+    }
+
+    #[test]
+    fn queueing_in_another_channel_cannot_move_the_current_history() {
+        let mut app = App::new(None);
+        app.channel = Some(Uuid::new_v4());
+        let pending = Pending {
+            channel: Uuid::new_v4(),
+            key: Uuid::new_v4(),
+            body: "Hello".into(),
+            failed: false,
+        };
+        drop(app.update(Message::Queued(app.generation, pending, Ok(()))));
+        assert!(app.chat.arrivals.is_empty());
+        assert!(!app.chat.follows_live);
+        assert_eq!(app.chat.pending.len(), 1);
+    }
+
+    #[test]
+    fn member_toggle_ignores_stale_completions_and_stops_when_hidden() {
+        let mut app = App::new(None);
+        app.channel = Some(Uuid::new_v4());
+        app.people = Some(true);
+        drop(app.update(Message::TogglePeople));
+        assert!(app.people_animating && !app.people_visible());
+        drop(app.update(Message::TogglePeople));
+        drop(app.update(Message::PeopleSettled(false)));
+        assert!(app.people_animating && app.people_visible());
+        drop(app.update(Message::PeopleSettled(true)));
+        assert!(!app.people_animating);
+        drop(app.update(Message::TogglePeople));
+        drop(app.update(Message::WindowResized(760.)));
+        assert!(!app.people_animating && !app.people_visible());
+        drop(app.update(Message::WindowResized(1160.)));
+        app.prefs.reduce_motion = true;
+        drop(app.update(Message::TogglePeople));
+        assert!(app.people_visible() && !app.people_animating);
+    }
 
     #[test]
     fn context_menu_closes_before_search_and_stops_animating() {

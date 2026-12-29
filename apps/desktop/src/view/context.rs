@@ -114,25 +114,29 @@ pub(super) fn layer<'a>(app: &App, page: View<'a>) -> View<'a> {
     layers.into()
 }
 
-fn item(glyph: char, label: &str, action: Message) -> View<'static> {
-    button(
-        row![
-            icon(glyph).size(16).width(20),
-            text(label.to_owned()).size(14).font(MEDIUM)
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+fn item(app: &App, glyph: char, label: &str, action: Message) -> View<'static> {
+    control(
+        app,
+        button(
+            row![
+                icon(glyph).size(16).width(20),
+                text(label.to_owned()).size(14).font(MEDIUM)
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .width(Fill)
+        .height(36)
+        .padding([8, 10])
+        .on_press(Message::MenuAction(Box::new(action))),
+        Tone::Menu,
+        Effect::Navigation,
     )
-    .width(Fill)
-    .height(36)
-    .padding([8, 10])
-    .style(paint(Tone::Menu))
-    .on_press(Message::MenuAction(Box::new(action)))
-    .into()
 }
 
 fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
     let account = app.account.as_ref()?;
+    let item = |glyph, label, action| item(app, glyph, label, action);
     let mut items = Vec::new();
     let mut extra = 0.;
     match target {
