@@ -192,6 +192,27 @@ fn shortcut_directory_restores_previous_binding_on_cancel() {
 }
 
 #[test]
+fn clicking_the_keys_records_a_replacement_and_waits_for_save() {
+    use crate::voice_shortcuts::Action;
+    for width in [760., 1156.] {
+        let mut app = owner();
+        app.width = width;
+        app.pane = Pane::Shortcuts;
+        click_in_window(&mut app, "Toggle mute", 540.);
+        click_in_window(&mut app, "M", 540.);
+        assert!(app.voice_shortcut_editor.recording);
+        drop(app.update(Message::VoiceShortcut("F9".parse().unwrap())));
+        assert_eq!(
+            app.prefs.voice_shortcuts.get(Action::Mute).shortcut,
+            "Ctrl+M"
+        );
+        click_in_window(&mut app, "Save shortcut", 540.);
+        assert!(!app.voice_shortcut_editor.open);
+        assert_eq!(app.prefs.voice_shortcuts.get(Action::Mute).shortcut, "F9");
+    }
+}
+
+#[test]
 fn theme_selection_scale_reset_and_motion_are_independent() {
     let mut app = owner();
     app.pane = Pane::Appearance;

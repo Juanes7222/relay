@@ -105,6 +105,8 @@ pub enum Message {
     Mute,
     Deafen,
     VoiceShortcut(crate::voice_shortcuts::Chord),
+    ShortcutModifiers(iced::keyboard::Modifiers),
+    UnsupportedShortcutKey,
     EditVoiceShortcut(voice_shortcuts::Edit),
     Gain(String, f32),
     Pref(Pref),
@@ -694,9 +696,19 @@ impl App {
         {
             return self.player_action(id, action);
         }
+        let was_recording = self.voice_shortcut_editor.recording;
         let task = self.update_inner(msg);
         if self.pane != Pane::Shortcuts {
             self.voice_shortcut_editor.recording = false;
+        }
+        let recording = self.voice_shortcut_editor.recording;
+        if was_recording && !recording {
+            self.voice_shortcut_editor.error = None;
+        }
+        if was_recording != recording
+            && let Some(platform) = &self.platform
+        {
+            platform.record_voice_shortcut(recording);
         }
         if !self.chat.arrivals.is_empty()
             && (!self.motion_enabled()
@@ -1009,6 +1021,7 @@ impl App {
             Message::CheckMinimized(id) => {
                 self.pictures.paused = true;
                 self.voice_shortcut_editor.recording = false;
+                self.voice_shortcut_editor.modifiers = iced::keyboard::Modifiers::empty();
                 return window::is_minimized(id)
                     .map(|value| Message::Minimized(value.unwrap_or(false)));
             }
@@ -1030,6 +1043,9 @@ impl App {
                 }
             }
             Message::ToggleSearch if self.search.is_some() => return self.close_search(),
+            Message::Find if self.voice_shortcut_editor.recording => {
+                self.voice_shortcut_editor.error = Some("Ctrl+F is reserved for search.".into());
+            }
             Message::ToggleSearch | Message::Find
                 if self.pane == Pane::Chat && self.channel.is_some() =>
             {
@@ -1261,6 +1277,15 @@ impl App {
                 }
             }
             Message::VoiceShortcut(chord) => return self.focused_voice_shortcut(chord),
+            Message::ShortcutModifiers(modifiers) => {
+                self.voice_shortcut_editor.modifiers = modifiers;
+            }
+            Message::UnsupportedShortcutKey if self.voice_shortcut_editor.recording => {
+                self.voice_shortcut_editor.error = Some(
+                    "Try Ctrl or Alt with a letter, number or symbol, or press a function key."
+                        .into(),
+                );
+            }
             Message::EditVoiceShortcut(edit) => return self.edit_voice_shortcut(edit),
             Message::Gain(id, gain) => {
                 if let Some(call) = &mut self.call {
@@ -1474,6 +1499,22 @@ impl App {
                     .chain(window::gain_focus(id));
             }
             Message::Platform(platform::Action::Quit) | Message::Quit => return self.quit(),
+            #[cfg(windows)]
+            Message::Platform(platform::Action::RecordVoiceShortcut(action)) => {
+                if self.voice_shortcut_editor.recording
+                    && let Ok(chord) = self.prefs.voice_shortcuts.get(action).shortcut.parse()
+                {
+                    self.capture_voice_shortcut(chord);
+                }
+            }
+            #[cfg(windows)]
+            Message::Platform(platform::Action::RecordHoldToTalk) => {
+                if self.voice_shortcut_editor.recording
+                    && let Ok(chord) = self.prefs.shortcut.parse()
+                {
+                    self.capture_voice_shortcut(chord);
+                }
+            }
             #[cfg(windows)]
             Message::Platform(platform::Action::VoiceShortcut { call_id, action }) => {
                 if self

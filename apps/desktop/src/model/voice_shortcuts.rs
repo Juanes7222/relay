@@ -13,8 +13,6 @@ use super::{App, Message, Pane, Pref};
 pub enum Edit {
     Select(Action),
     Cancel,
-    Shortcut(String),
-    Global(bool),
     Record,
     Clear,
     Reset,
@@ -26,7 +24,9 @@ pub struct Editor {
     pub action: Action,
     pub draft: Binding,
     pub recording: bool,
-    pub error: Option<&'static str>,
+    pub captured: bool,
+    pub modifiers: iced::keyboard::Modifiers,
+    pub error: Option<String>,
 }
 
 impl Default for Editor {
@@ -36,6 +36,8 @@ impl Default for Editor {
             action: Action::Mute,
             draft: Action::Mute.binding(),
             recording: false,
+            captured: false,
+            modifiers: iced::keyboard::Modifiers::empty(),
             error: None,
         }
     }
@@ -47,7 +49,7 @@ impl App {
         if let Some(platform) = &self.platform {
             for &action in Action::ALL {
                 let binding = self.prefs.voice_shortcuts.get(action);
-                if binding.global
+                if cfg!(windows)
                     && !binding.shortcut.is_empty()
                     && let Err(error) =
                         platform.configure_voice_shortcut(action, Some(&binding.shortcut))
@@ -66,8 +68,7 @@ impl App {
 
     pub(super) fn focused_voice_shortcut(&mut self, chord: Chord) -> Task<Message> {
         if self.pane == Pane::Shortcuts && self.voice_shortcut_editor.recording {
-            self.voice_shortcut_editor.draft.shortcut = chord.to_string();
-            self.voice_shortcut_editor.recording = false;
+            self.capture_voice_shortcut(chord);
             return Task::none();
         }
         if let Some(action) = self.prefs.voice_shortcuts.find_shortcut(chord)
@@ -76,6 +77,19 @@ impl App {
             return self.run_voice_shortcut(action);
         }
         Task::none()
+    }
+
+    pub(super) fn capture_voice_shortcut(&mut self, chord: Chord) {
+        let action = self.voice_shortcut_editor.action;
+        match self.validate_voice_shortcut(action, chord) {
+            Ok(()) => {
+                self.voice_shortcut_editor.draft.shortcut = chord.to_string();
+                self.voice_shortcut_editor.recording = false;
+                self.voice_shortcut_editor.captured = true;
+                self.voice_shortcut_editor.error = None;
+            }
+            Err(error) => self.voice_shortcut_editor.error = Some(error),
+        }
     }
 
     pub(super) fn run_voice_shortcut(&mut self, action: Action) -> Task<Message> {
@@ -132,6 +146,8 @@ impl App {
             action,
             draft: self.prefs.voice_shortcuts.get(action).clone(),
             recording: false,
+            captured: false,
+            modifiers: self.voice_shortcut_editor.modifiers,
             error: None,
         };
     }
@@ -151,14 +167,15 @@ impl App {
                 self.select_shortcut(action);
                 return super::settings_top();
             }
-            Edit::Shortcut(value) => editor.draft.shortcut = value,
-            Edit::Global(value) => editor.draft.global = value,
             Edit::Record => editor.recording = !was_recording,
             Edit::Clear => {
+                editor.captured = false;
                 editor.draft.shortcut.clear();
-                editor.draft.global = false;
             }
-            Edit::Reset => editor.draft = editor.action.binding(),
+            Edit::Reset => {
+                editor.captured = false;
+                editor.draft = editor.action.binding();
+            }
             Edit::Apply => match self.apply_voice_shortcut() {
                 Ok(()) => {
                     self.voice_shortcut_editor.open = false;
@@ -170,32 +187,38 @@ impl App {
         Task::none()
     }
 
-    fn apply_voice_shortcut(&mut self) -> Result<(), &'static str> {
+    fn validate_voice_shortcut(&self, action: Action, chord: Chord) -> Result<(), String> {
+        let owner = match self.prefs.voice_shortcuts.find_shortcut(chord) {
+            Some(assigned) if assigned != action => assigned.label(),
+            _ if self.prefs.shortcut.parse() == Ok(chord) => "hold-to-talk",
+            _ => return Ok(()),
+        };
+        let shortcut = chord
+            .to_string()
+            .split('+')
+            .map(crate::voice_shortcuts::keycap)
+            .collect::<Vec<_>>()
+            .join(" + ");
+        Err(format!(
+            "{shortcut} is used by {owner}. Try another combination."
+        ))
+    }
+
+    fn apply_voice_shortcut(&mut self) -> Result<(), String> {
         let action = self.voice_shortcut_editor.action;
         let mut binding = self.voice_shortcut_editor.draft.clone();
         if binding.shortcut.trim().is_empty() {
             binding.shortcut.clear();
         } else {
             let chord: Chord = binding.shortcut.parse()?;
-            if self
-                .prefs
-                .voice_shortcuts
-                .find_shortcut(chord)
-                .is_some_and(|assigned| assigned != action)
-            {
-                return Err("That shortcut is assigned to another call control.");
-            }
-            if self.prefs.shortcut.parse() == Ok(chord) {
-                return Err("That shortcut is assigned to hold-to-talk.");
-            }
+            self.validate_voice_shortcut(action, chord)?;
             binding.shortcut = chord.to_string();
         }
+        binding.global = cfg!(windows);
         let global =
-            (binding.global && !binding.shortcut.is_empty()).then_some(binding.shortcut.as_str());
+            (cfg!(windows) && !binding.shortcut.is_empty()).then_some(binding.shortcut.as_str());
         if let Some(platform) = &self.platform {
             platform.configure_voice_shortcut(action, global)?;
-        } else if global.is_some() {
-            return Err("Global shortcuts are unavailable.");
         }
         self.prefs.voice_shortcuts.set(action, binding.clone());
         self.voice_shortcut_editor.draft = binding;
@@ -243,7 +266,24 @@ mod tests {
     fn recording_and_rebinding_does_not_toggle_the_call_until_used() {
         let mut app = crate::model::tests::voice_room();
         let original = "Ctrl+M".parse().unwrap();
-        let replacement = "Ctrl+Alt+K".parse().unwrap();
+        use iced::keyboard::{
+            Key, Modifiers,
+            key::{Code, Physical},
+        };
+
+        let replacement = Chord::from_key(
+            &Key::Character("|".into()),
+            Physical::Code(Code::IntlBackslash),
+            Modifiers::CTRL,
+        )
+        .unwrap();
+        #[cfg(windows)]
+        assert!(
+            replacement
+                .to_string()
+                .parse::<global_hotkey::hotkey::HotKey>()
+                .is_ok()
+        );
         update(&mut app, Message::Pane(Pane::Shortcuts));
         update(
             &mut app,
@@ -252,7 +292,15 @@ mod tests {
         update(&mut app, Message::EditVoiceShortcut(Edit::Record));
         update(&mut app, Message::VoiceShortcut(replacement));
         assert!(!app.call.as_ref().unwrap().muted);
-        assert_eq!(app.voice_shortcut_editor.draft.shortcut, "Ctrl+Alt+K");
+        assert_eq!(
+            app.voice_shortcut_editor.draft.shortcut,
+            replacement.to_string()
+        );
+        assert_eq!(
+            app.prefs.voice_shortcuts.get(Action::Mute).shortcut,
+            "Ctrl+M"
+        );
+        assert!(!app.voice_shortcut_editor.recording);
 
         update(&mut app, Message::EditVoiceShortcut(Edit::Apply));
         update(&mut app, Message::VoiceShortcut(original));
@@ -264,18 +312,58 @@ mod tests {
     #[test]
     fn duplicate_and_hold_to_talk_bindings_keep_the_previous_shortcut() {
         let mut app = App::new(None);
-        for shortcut in ["shift+control+d", "f8"] {
-            update(
-                &mut app,
-                Message::EditVoiceShortcut(Edit::Shortcut(shortcut.into())),
+        update(&mut app, Message::Pane(Pane::Shortcuts));
+        update(
+            &mut app,
+            Message::EditVoiceShortcut(Edit::Select(Action::Mute)),
+        );
+        update(&mut app, Message::EditVoiceShortcut(Edit::Record));
+        for (shortcut, owner) in [("shift+control+d", "Toggle deafen"), ("f8", "hold-to-talk")] {
+            update(&mut app, Message::VoiceShortcut(shortcut.parse().unwrap()));
+            assert!(app.voice_shortcut_editor.recording);
+            assert!(
+                app.voice_shortcut_editor
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains(owner)
             );
-            update(&mut app, Message::EditVoiceShortcut(Edit::Apply));
-            assert!(app.voice_shortcut_editor.error.is_some());
             assert_eq!(
                 app.prefs.voice_shortcuts.get(Action::Mute).shortcut,
                 "Ctrl+M"
             );
         }
+        update(&mut app, Message::Dismiss);
+        assert!(!app.voice_shortcut_editor.recording);
+        assert!(app.voice_shortcut_editor.error.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registered_shortcut_is_captured_instead_of_running_while_recording() {
+        let mut app = crate::model::tests::voice_room();
+        update(&mut app, Message::Pane(Pane::Shortcuts));
+        update(
+            &mut app,
+            Message::EditVoiceShortcut(Edit::Select(Action::Mute)),
+        );
+        update(&mut app, Message::EditVoiceShortcut(Edit::Record));
+        update(
+            &mut app,
+            Message::Platform(platform::Action::RecordVoiceShortcut(Action::Deafen)),
+        );
+        assert!(app.voice_shortcut_editor.recording);
+        assert!(app.voice_shortcut_editor.error.is_some());
+        assert!(!app.call.as_ref().unwrap().deafened);
+
+        update(
+            &mut app,
+            Message::Platform(platform::Action::RecordVoiceShortcut(Action::Mute)),
+        );
+        assert!(!app.voice_shortcut_editor.recording);
+        assert!(app.voice_shortcut_editor.error.is_none());
+        assert_eq!(app.voice_shortcut_editor.draft.shortcut, "Ctrl+M");
+        assert!(!app.call.as_ref().unwrap().muted);
     }
 
     #[test]
@@ -285,12 +373,11 @@ mod tests {
             &mut app,
             Message::EditVoiceShortcut(Edit::Select(Action::Disconnect)),
         );
-        update(
-            &mut app,
-            Message::EditVoiceShortcut(Edit::Shortcut("Ctrl+Alt+L".into())),
-        );
-        update(&mut app, Message::EditVoiceShortcut(Edit::Apply));
         let chord = "Ctrl+Alt+L".parse().unwrap();
+        update(&mut app, Message::Pane(Pane::Shortcuts));
+        update(&mut app, Message::EditVoiceShortcut(Edit::Record));
+        update(&mut app, Message::VoiceShortcut(chord));
+        update(&mut app, Message::EditVoiceShortcut(Edit::Apply));
         update(&mut app, Message::VoiceShortcut(chord));
         assert!(app.call.is_none());
         update(&mut app, Message::VoiceShortcut(chord));

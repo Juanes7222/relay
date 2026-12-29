@@ -1,6 +1,9 @@
 use std::{fmt, str::FromStr};
 
-use iced::keyboard::{Key, Modifiers, key::Named};
+use iced::keyboard::{
+    Key, Modifiers,
+    key::{Code, Named, Physical},
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -51,11 +54,7 @@ impl Action {
         };
         Binding {
             shortcut: shortcut.into(),
-            global: cfg!(windows)
-                && matches!(
-                    self,
-                    Self::StopScreenShare | Self::ToggleCamera | Self::ToggleOverlay
-                ),
+            global: cfg!(windows),
         }
     }
 }
@@ -69,6 +68,7 @@ impl fmt::Display for Action {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Binding {
     pub shortcut: String,
+    // Keep the persisted field for earlier desktop versions.
     pub global: bool,
 }
 
@@ -162,9 +162,44 @@ const FUNCTION_KEYS: [Named; 24] = [
     Named::F24,
 ];
 
+pub(crate) const SYMBOL_KEYS: &[(Code, u32, &str, &str)] = &[
+    (Code::Backquote, 0x29, "Backquote", "`"),
+    (Code::Minus, 0x0c, "Minus", "-"),
+    (Code::Equal, 0x0d, "Equal", "="),
+    (Code::BracketLeft, 0x1a, "BracketLeft", "["),
+    (Code::BracketRight, 0x1b, "BracketRight", "]"),
+    (Code::Backslash, 0x2b, "Backslash", "\\"),
+    (Code::IntlBackslash, 0x56, "IntlBackslash", "|"),
+    (Code::Semicolon, 0x27, "Semicolon", ";"),
+    (Code::Quote, 0x28, "Quote", "'"),
+    (Code::Comma, 0x33, "Comma", ","),
+    (Code::Period, 0x34, "Period", "."),
+    (Code::Slash, 0x35, "Slash", "/"),
+];
+
+pub(crate) fn keycap(key: &str) -> String {
+    SYMBOL_KEYS
+        .iter()
+        .find(|(_, _, name, _)| *name == key)
+        .map_or_else(
+            || key.to_owned(),
+            |(_, _, name, fallback)| {
+                crate::platform::shortcut_symbol_label(name)
+                    .map_or_else(|| (*fallback).to_owned(), |symbol| symbol.to_string())
+            },
+        )
+}
+
+pub(crate) const MODIFIER_LABELS: [(Modifiers, &str); 3] = [
+    (Modifiers::CTRL, "Ctrl"),
+    (Modifiers::ALT, "Alt"),
+    (Modifiers::SHIFT, "Shift"),
+];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ShortcutKey {
     Character(u8),
+    Symbol(&'static str),
     Function(usize),
 }
 
@@ -186,13 +221,21 @@ pub struct Chord {
 }
 
 impl Chord {
-    pub fn from_key(key: &Key, modifiers: Modifiers) -> Option<Self> {
-        let key = match key {
-            Key::Character(text) => ShortcutKey::character(text)?,
-            Key::Named(named) => {
-                ShortcutKey::Function(FUNCTION_KEYS.iter().position(|key| key == named)? + 1)
+    pub fn from_key(key: &Key, physical: Physical, modifiers: Modifiers) -> Option<Self> {
+        let symbol = match physical {
+            Physical::Code(code) => SYMBOL_KEYS.iter().find(|(key, _, _, _)| *key == code),
+            _ => None,
+        };
+        let key = if let Some((_, scan, name, _)) = symbol {
+            ShortcutKey::Symbol(crate::platform::shortcut_symbol(*scan, name)?)
+        } else {
+            match key {
+                Key::Character(text) => ShortcutKey::character(text)?,
+                Key::Named(named) => {
+                    ShortcutKey::Function(FUNCTION_KEYS.iter().position(|key| key == named)? + 1)
+                }
+                _ => return None,
             }
-            _ => return None,
         };
         Self::new(key, modifiers)
     }
@@ -200,9 +243,9 @@ impl Chord {
     fn new(key: ShortcutKey, modifiers: Modifiers) -> Option<Self> {
         let allowed = Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT;
         if !allowed.contains(modifiers)
-            || (matches!(key, ShortcutKey::Character(_))
+            || (matches!(key, ShortcutKey::Character(_) | ShortcutKey::Symbol(_))
                 && !modifiers.intersects(Modifiers::CTRL | Modifiers::ALT))
-            || (key == ShortcutKey::Character(b'F') && modifiers.command())
+            || (key == ShortcutKey::Character(b'F') && modifiers == Modifiers::CTRL)
         {
             return None;
         }
@@ -214,11 +257,16 @@ impl FromStr for Chord {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        const INVALID: &str =
-            "Use a shortcut such as Ctrl+Shift+M or F9. Ctrl+F is reserved for search.";
+        const INVALID: &str = "Use Ctrl or Alt with a letter, number or symbol, or use a function key. Ctrl+F opens search.";
         let mut parts = value.rsplit('+').map(str::trim);
         let name = parts.next().ok_or(INVALID)?;
         let key = ShortcutKey::character(name)
+            .or_else(|| {
+                SYMBOL_KEYS
+                    .iter()
+                    .find(|(_, _, code, symbol)| name.eq_ignore_ascii_case(code) || name == *symbol)
+                    .map(|(_, _, code, _)| ShortcutKey::Symbol(code))
+            })
             .or_else(|| {
                 let number = name.strip_prefix(['f', 'F'])?.parse::<usize>().ok()?;
                 (1..=FUNCTION_KEYS.len())
@@ -245,18 +293,15 @@ impl FromStr for Chord {
 
 impl fmt::Display for Chord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (key, label) in [
-            (Modifiers::CTRL, "Ctrl+"),
-            (Modifiers::ALT, "Alt+"),
-            (Modifiers::SHIFT, "Shift+"),
-        ] {
+        for (key, label) in MODIFIER_LABELS {
             if self.modifiers.contains(key) {
-                f.write_str(label)?;
+                write!(f, "{label}+")?;
             }
         }
         match self.key {
             ShortcutKey::Character(byte) => write!(f, "{}", char::from(byte)),
             ShortcutKey::Function(number) => write!(f, "F{number}"),
+            ShortcutKey::Symbol(name) => f.write_str(name),
         }
     }
 }

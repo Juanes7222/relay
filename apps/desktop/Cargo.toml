@@ -44,7 +44,7 @@ windows-capture = "2.0.1"
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }
 wasapi = "0.29"
 windows-core = "0.101"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 iced_tiny_skia = { version = "0.14.1", default-features = false }
@@ -54,5 +54,5 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints.rust]
-# The native overlay is the only module allowed to call Win32 directly.
+# Keep Win32 calls in the native overlay and platform modules.
 unsafe_code = "deny"

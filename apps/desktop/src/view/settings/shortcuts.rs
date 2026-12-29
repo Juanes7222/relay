@@ -1,16 +1,24 @@
+mod recorder;
+
 use super::*;
-use crate::{model::voice_shortcuts::Edit, voice_shortcuts::Action};
+use crate::{
+    model::voice_shortcuts::Edit,
+    voice_shortcuts::{Action, MODIFIER_LABELS, keycap},
+};
 use iced::widget::column;
 
 fn keys(binding: &str) -> View<'static> {
     if binding.is_empty() {
-        return quiet("Unassigned").into();
+        return row![icon(PLUS).size(14), text("Assign").font(MEDIUM).size(14)]
+            .spacing(5)
+            .align_y(Alignment::Center)
+            .into();
     }
     let mut keys = row![].spacing(4).align_y(Alignment::Center);
     for key in binding.split('+') {
         keys = keys.push(
-            container(text(key.to_owned()).font(iced::Font::MONOSPACE).size(13))
-                .padding([4, 8])
+            container(text(keycap(key)).font(MEDIUM).size(14))
+                .padding([4, 9])
                 .style(|theme| {
                     let c = colors(theme);
                     container::Style {
@@ -49,9 +57,13 @@ pub(super) fn page(app: &App) -> View<'static> {
     }
     let mut content = column![intro(
         "Call shortcuts",
-        "Select an action to record or type a shortcut for this device."
+        if cfg!(windows) {
+            "Choose an action to set a shortcut that works even when Relay is in the background."
+        } else {
+            "Choose an action to set a shortcut for the Relay window."
+        }
     )]
-    .spacing(6);
+    .spacing(3);
     for &action in Action::ALL {
         if action == Action::Mute || action == Action::StopScreenShare {
             content = content
@@ -73,45 +85,49 @@ pub(super) fn page(app: &App) -> View<'static> {
         let mut name = column![heading(action.label(), 15).wrapping(text::Wrapping::WordOrGlyph)]
             .spacing(2)
             .width(Fill);
-        if binding.global && !binding.shortcut.is_empty() {
-            name = name.push(
-                quiet(if app.global_voice_shortcut(action) {
-                    "Works in the background"
-                } else {
-                    "Background unavailable · Relay only"
-                })
-                .size(12),
-            );
+        if unavailable(app, action) {
+            name = name.push(quiet("Background shortcut unavailable").size(12));
         }
-        let info = row![icon(glyph(action)).size(17).width(20), name]
-            .spacing(12)
-            .align_y(Alignment::Center);
+        let assigned = !binding.shortcut.is_empty();
+        let badge = container(icon(glyph(action)).size(16))
+            .center(32)
+            .style(move |theme| {
+                let c = colors(theme);
+                let ink = match action {
+                    Action::Disconnect => c.danger,
+                    Action::ToggleCamera | Action::ToggleOverlay | Action::StopScreenShare => {
+                        if c.base == DAY.base {
+                            iced::color!(0x7053b0)
+                        } else {
+                            iced::color!(0xc9b7ff)
+                        }
+                    }
+                    _ => c.accent,
+                };
+                container::Style {
+                    text_color: Some(ink),
+                    ..surface(ink.scale_alpha(0.1), 10.)
+                }
+            });
         let key = keys(&binding.shortcut);
-        let entry: View = if compact(app) && !binding.shortcut.is_empty() {
-            column![
-                info,
-                container(key).padding(iced::Padding::default().left(32.))
-            ]
-            .spacing(6)
-            .width(Fill)
-            .into()
+        let control = row![key, assigned.then(|| icon(PENCIL).size(14))]
+            .align_y(Alignment::Center)
+            .spacing(14);
+        let entry: View = if app.width * 100. / f32::from(app.prefs.scale) < 700. && assigned {
+            column![name, control].spacing(6).width(Fill).into()
         } else {
-            row![info, key]
+            row![name, control]
                 .spacing(10)
                 .align_y(Alignment::Center)
                 .width(Fill)
                 .into()
         };
         content = content.push(
-            button(
-                row![entry, icon(CHEVRON_RIGHT).size(15)]
-                    .spacing(14)
-                    .align_y(Alignment::Center),
-            )
-            .width(Fill)
-            .style(paint(Tone::Quiet))
-            .padding([9, 10])
-            .on_press(Message::EditVoiceShortcut(Edit::Select(action))),
+            button(row![badge, entry].spacing(12).align_y(Alignment::Center))
+                .width(Fill)
+                .style(paint(Tone::Quiet))
+                .padding([7, 10])
+                .on_press(Message::EditVoiceShortcut(Edit::Select(action))),
         );
     }
     content
@@ -126,59 +142,162 @@ pub(super) fn page(app: &App) -> View<'static> {
         .into()
 }
 
+fn unavailable(app: &App, action: Action) -> bool {
+    cfg!(windows)
+        && app.platform.is_some()
+        && !app.prefs.voice_shortcuts.get(action).shortcut.is_empty()
+        && !app.global_voice_shortcut(action)
+}
+
 fn editor(app: &App) -> View<'static> {
     let editor = &app.voice_shortcut_editor;
-    let binding = app.prefs.voice_shortcuts.get(editor.action);
+    let action = editor.action;
+    let saved = &app.prefs.voice_shortcuts.get(action).shortcut;
+    let draft = &editor.draft.shortcut;
+    let changed = draft != saved;
+    let recording = editor.recording;
+    let small = compact(app);
+    let retry = unavailable(app, action);
     let edit = Message::EditVoiceShortcut;
-    let save = (!editor.recording
-        && (&editor.draft != binding
-            || (binding.global
-                && !binding.shortcut.is_empty()
-                && !app.global_voice_shortcut(editor.action))))
-    .then_some(edit(Edit::Apply));
-    let mut form = column![
-        row![symbol(glyph(editor.action)),intro(editor.action.label(),"This shortcut works during an active call.")].spacing(12).align_y(Alignment::Center),
-        row![quiet("Current shortcut"), keys(&binding.shortcut)].spacing(12).align_y(Alignment::Center),
-        divider(),
-        column![
-            heading("New shortcut",15),
-            row![
-                field("Ctrl+Shift+M or F9",&editor.draft.shortcut).icon(field_icon(KEYBOARD))
-                    .on_input_maybe((!editor.recording).then_some(|s| Message::EditVoiceShortcut(Edit::Shortcut(s))))
-                    .on_submit_maybe(save.clone()),
-                command(if editor.recording {"Stop recording"} else {"Record"},edit(Edit::Record))
-                    .style(paint(if editor.recording {Tone::Selected} else {Tone::Subtle}))
-            ].align_y(Alignment::Center).spacing(10),
-            quiet(if editor.recording { "Press a combination or function key. Esc cancels recording." }
-                else if editor.draft.shortcut.is_empty() && !binding.shortcut.is_empty() { "Apply to remove this shortcut." }
-                else {"Use Ctrl or Alt with a letter or digit, or a function key. Ctrl+F is reserved for search."}),
-            editor.error.map(|error|text(error).size(14).style(text::danger)),
-            row![
-                command("Clear",edit(Edit::Clear)).style(paint(Tone::Quiet)),
-                command("Restore default",edit(Edit::Reset)).style(paint(Tone::Link))
-            ].spacing(6)
-        ].spacing(9)
-    ].spacing(20);
-    if cfg!(windows) {
-        form = form.push(
-            checkbox(editor.draft.global)
-                .label("Work when Relay is in the background")
-                .style(session_checkbox)
-                .text_size(15)
-                .size(17)
-                .spacing(10)
-                .on_toggle(move |value| edit(Edit::Global(value))),
-        );
-    }
-    form.push(divider())
-        .push(
-            row![
-                Space::new().width(Fill),
-                command("Cancel", edit(Edit::Cancel)).style(paint(Tone::Quiet)),
-                primary("Apply shortcut", save)
-            ]
-            .align_y(Alignment::Center)
-            .spacing(8),
+    let (label, help) = if recording {
+        (
+            "Recording",
+            "Press a combination or a function key. Esc stops recording.",
         )
+    } else if changed && draft.is_empty() {
+        (
+            "Remove shortcut?",
+            "Your current shortcut will keep working until you save.",
+        )
+    } else if changed {
+        (
+            "New shortcut",
+            "Save this combination to use it during calls.",
+        )
+    } else if retry {
+        (
+            "Shortcut unavailable",
+            "Windows could not register this shortcut. Retry or record a new one.",
+        )
+    } else if editor.captured {
+        (
+            "Current shortcut",
+            "This combination is already saved for this action.",
+        )
+    } else if saved.is_empty() {
+        ("No shortcut yet", "Select Record, then try Ctrl + | or F9.")
+    } else {
+        (
+            "Current shortcut",
+            "Click the keys or select Record to change this shortcut.",
+        )
+    };
+
+    let held = if recording {
+        MODIFIER_LABELS
+            .into_iter()
+            .filter(|(modifier, _)| editor.modifiers.contains(*modifier))
+            .map(|(_, label)| label)
+            .chain(["…"])
+            .collect::<Vec<_>>()
+            .join("+")
+    } else {
+        draft.clone()
+    };
+    let title = row![
+        symbol(glyph(action)),
+        column![
+            quiet(if saved.is_empty() {
+                "Set shortcut"
+            } else {
+                "Edit shortcut"
+            })
+            .font(MEDIUM),
+            heading(action.label(), if small { 21 } else { 26 })
+                .font(BOLD)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(2)
+        .width(Fill),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    let hint: View = if let Some(error) = &editor.error {
+        row![
+            icon(CIRCLE_ALERT).style(text::danger),
+            text(error.clone()).style(text::danger).size(14)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        quiet(help).size(14).center().into()
+    };
+    let record = command(
+        if recording {
+            "Stop recording"
+        } else if changed || editor.captured {
+            "Record again"
+        } else {
+            "Record"
+        },
+        edit(Edit::Record),
+    )
+    .style(paint(if changed || recording || retry {
+        Tone::Subtle
+    } else {
+        Tone::Primary
+    }));
+    let mut actions = row![
+        command("Cancel", edit(Edit::Cancel)).style(paint(Tone::Quiet)),
+        record,
+    ]
+    .align_y(Alignment::Center)
+    .spacing(8);
+    if !recording && (changed || retry) {
+        actions = actions.push(primary(
+            if changed { "Save shortcut" } else { "Retry" },
+            Some(edit(Edit::Apply)),
+        ));
+    }
+
+    let mut content = column![
+        title,
+        recorder::stage(label, &held, recording, small),
+        container(hint).center_x(Fill),
+        container(actions.wrap()).center_x(Fill),
+    ]
+    .spacing(if small { 12 } else { 18 });
+    let default = action.binding().shortcut;
+    let restore = !default.is_empty() && *draft != default;
+    if !recording && (!saved.is_empty() || !draft.is_empty() || restore) {
+        let mut tools = row![].spacing(6).align_y(Alignment::Center);
+        if !draft.is_empty() {
+            tools = tools.push(command("Clear", edit(Edit::Clear)).style(paint(Tone::Quiet)));
+        }
+        if restore {
+            tools =
+                tools.push(command("Restore default", edit(Edit::Reset)).style(paint(Tone::Link)));
+        }
+        let mut details = row![].spacing(10).align_y(Alignment::Center);
+        if changed && !saved.is_empty() {
+            details = details.push(quiet("Saved shortcut")).push(keys(saved));
+        } else if cfg!(windows) && !retry && !draft.is_empty() {
+            details = details
+                .push(icon(MONITOR).size(15))
+                .push(quiet("Works in the background during calls"));
+        }
+        let footer: View = if app.width * 100. / f32::from(app.prefs.scale) < 700. {
+            column![details.wrap(), tools].spacing(6).into()
+        } else {
+            row![container(details.wrap()).width(Fill), tools]
+                .align_y(Alignment::Center)
+                .into()
+        };
+        content = content.push(divider()).push(footer);
+    }
+    container(content.width(Fill).max_width(640))
+        .center_x(Fill)
         .into()
 }

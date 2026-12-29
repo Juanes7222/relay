@@ -94,11 +94,14 @@ fn run(#[cfg(windows)] updates: Option<updates::Session>) -> iced::Result {
                             modifiers,
                             repeat: false,
                             ..
-                        }) if modifiers.command() && key.eq_ignore_ascii_case("f") => {
+                        }) if modifiers == keyboard::Modifiers::CTRL
+                            && key.eq_ignore_ascii_case("f") =>
+                        {
                             Some(Message::Find)
                         }
                         iced::Event::Keyboard(keyboard::Event::KeyPressed {
                             key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                            repeat: false,
                             ..
                         }) => Some(Message::Dismiss),
                         iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -112,17 +115,45 @@ fn run(#[cfg(windows)] updates: Option<updates::Session>) -> iced::Result {
                         }),
                         iced::Event::Keyboard(keyboard::Event::KeyPressed {
                             key,
+                            physical_key,
                             modifiers,
                             repeat: false,
                             ..
-                        }) => voice_shortcuts::Chord::from_key(&key, modifiers)
-                            .map(Message::VoiceShortcut),
+                        }) => {
+                            use keyboard::key::Named;
+                            if matches!(
+                                key,
+                                keyboard::Key::Named(
+                                    Named::Control
+                                        | Named::Shift
+                                        | Named::Alt
+                                        | Named::AltGraph
+                                        | Named::Super
+                                )
+                            ) {
+                                None
+                            } else {
+                                Some(
+                                    voice_shortcuts::Chord::from_key(&key, physical_key, modifiers)
+                                        .map_or(
+                                            Message::UnsupportedShortcutKey,
+                                            Message::VoiceShortcut,
+                                        ),
+                                )
+                            }
+                        }
+                        iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                            Some(Message::ShortcutModifiers(modifiers))
+                        }
                         _ => None,
                     }?;
                     Some((id, msg))
                 })
-                .with(app.windows.main)
-                .filter_map(|(main, (id, msg))| (id == main).then_some(msg)),
+                .with((app.windows.main, app.voice_shortcut_editor.recording))
+                .filter_map(|((main, recording), (id, msg))| {
+                    (id == main && (recording || !matches!(msg, Message::UnsupportedShortcutKey)))
+                        .then_some(msg)
+                }),
             ])
         })
         .scale_factor(|app, id| {

@@ -12,7 +12,11 @@ fn shortcut_hint(app: &App, action: Shortcut, label: &str) -> String {
     if shortcut.is_empty() {
         label.into()
     } else {
-        format!("{label} ({shortcut})")
+        let keys = shortcut
+            .split('+')
+            .map(crate::voice_shortcuts::keycap)
+            .collect::<Vec<_>>();
+        format!("{label} ({})", keys.join("+"))
     }
 }
 
