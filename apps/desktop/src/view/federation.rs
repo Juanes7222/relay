@@ -162,7 +162,11 @@ pub(super) fn browser_attempt(waiting: &Waiting, notice: Option<&str>) -> View<'
 
 pub(super) fn connected_accounts(app: &App) -> View<'static> {
     let federation = &app.federation;
-    let mut content = column![heading("Connected accounts", 18)].spacing(12);
+    let mut content = column![settings::intro(
+        "Connected accounts",
+        "Choose how you sign in and which accounts other members can see."
+    )]
+    .spacing(18);
     if let Some(waiting) = &federation.waiting {
         content = content.push(browser_attempt(waiting, federation.notice.as_deref()));
     } else if federation.starting {
@@ -172,7 +176,14 @@ pub(super) fn connected_accounts(app: &App) -> View<'static> {
     }
     let Some(accounts) = &federation.accounts else {
         return content
-            .push(quiet("Connected accounts are unavailable."))
+            .push(quiet(
+                if app.online() && app.error.is_none() && federation.notice.is_none() {
+                    "Loading accounts…"
+                } else {
+                    "Connected accounts unavailable."
+                },
+            ))
+            .push(command("Refresh", Message::Pane(Pane::Connections)))
             .into();
     };
     let idle = app.account.as_ref().is_some_and(|account| account.verified)
@@ -213,10 +224,10 @@ pub(super) fn connected_accounts(app: &App) -> View<'static> {
                 .spacing(8),
             );
         }
-        content = content.push(verify);
+        content = content.push(container(verify).width(Fill).padding(15).style(plate));
     }
     for account in &accounts.accounts {
-        content = content.push(divider()).push(account_row(
+        content = content.push(account_row(
             account,
             idle,
             accounts.recently_verified,
@@ -225,25 +236,52 @@ pub(super) fn connected_accounts(app: &App) -> View<'static> {
     }
 
     if !accounts.providers.is_empty() {
-        content = content
-            .push(divider())
-            .push(heading("Connect another account", 15))
-            .push(
-                checkbox(federation.integration_only)
-                    .label("Connect for profile integration only")
-                    .on_toggle(|value| action(Event::IntegrationOnly(value))),
-            );
+        let mut providers = row![].spacing(10);
         for provider in &accounts.providers {
-            content = content.push(primary(
-                format!("Connect {}", provider.label),
-                (idle && accounts.recently_verified).then(|| {
+            providers = providers.push(
+                button(
+                    row![
+                        provider_icon(&provider.label),
+                        text(format!("Connect {}", provider.label))
+                            .font(MEDIUM)
+                            .size(14)
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(9),
+                )
+                .style(provider_button)
+                .padding([11, 16])
+                .on_press_maybe((idle && accounts.recently_verified).then(|| {
                     action(Event::Verify(AccountVerification::Link {
                         provider: provider.id.clone(),
                         sign_in_enabled: !federation.integration_only,
                     }))
-                }),
-            ));
+                })),
+            );
         }
+        content = content.push(
+            column![
+                heading(
+                    if accounts.accounts.is_empty() {
+                        "Connect an account"
+                    } else {
+                        "Connect another account"
+                    },
+                    18
+                ),
+                checkbox(federation.integration_only)
+                    .label("Use for profile details only, without sign-in")
+                    .style(session_checkbox)
+                    .size(17)
+                    .text_size(14)
+                    .spacing(9)
+                    .on_toggle(|value| action(Event::IntegrationOnly(value))),
+                providers.wrap()
+            ]
+            .spacing(13),
+        );
+    } else if accounts.accounts.is_empty() {
+        content = content.push(quiet("This server has no available providers."));
     }
 
     let mut profile = column![heading("Connected profile details", 15)].spacing(6);
@@ -254,14 +292,15 @@ pub(super) fn connected_accounts(app: &App) -> View<'static> {
         profile = profile.push(quiet("An imported avatar is set."));
     }
     if accounts.profile.display_name.is_some() || accounts.profile.avatar_url.is_some() {
-        profile = profile.push(primary(
-            "Clear display name and imported avatar",
-            idle.then(|| action(Event::Change(AccountChange::ClearRelayProfile))),
-        ));
+        profile = profile.push(
+            primary(
+                "Clear display name and imported avatar",
+                idle.then(|| action(Event::Change(AccountChange::ClearRelayProfile))),
+            )
+            .style(paint(Tone::Danger)),
+        );
     } else {
-        profile = profile.push(quiet(
-            "Import a connected profile, then select fields to use in Relay.",
-        ));
+        return content.into();
     }
     content.push(divider()).push(profile).into()
 }
@@ -276,16 +315,25 @@ fn account_row(
     let available = account.provider.is_some();
     let mut content = column![
         row![
-            heading(&account.label, 15).width(Fill),
-            quiet(if available {
-                "Connected"
+            provider_icon(&account.label),
+            heading(&account.label, 17)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Fill),
+            if available {
+                text("Connected").size(13).font(MEDIUM).style(text::success)
             } else {
-                "Provider unavailable"
-            })
+                quiet("Provider unavailable")
+            }
         ]
-        .spacing(8),
+        .align_y(Alignment::Center)
+        .spacing(10),
+        divider(),
         checkbox(account.sign_in_enabled)
-            .label("Allow sign-in")
+            .label(format!("Sign in with {}", account.label))
+            .size(17)
+            .text_size(14)
+            .spacing(9)
+            .style(session_checkbox)
             .on_toggle_maybe(
                 (idle && verified && (available || account.sign_in_enabled)).then_some(
                     move |enabled| action(Event::Change(AccountChange::SignIn(id, enabled)))
@@ -293,68 +341,113 @@ fn account_row(
             ),
         checkbox(account.visible)
             .label("Show to people in shared communities")
+            .size(17)
+            .text_size(14)
+            .spacing(9)
+            .style(session_checkbox)
             .on_toggle_maybe(idle.then_some(move |visible| action(Event::Change(
                 AccountChange::Visibility(id, visible)
             )))),
+        divider()
     ]
-    .spacing(7);
+    .spacing(13);
     if account.profile_imported {
         if let Some(name) = &account.profile.name {
             content = content.push(
                 row![
-                    text(name.clone()).width(Fill),
+                    heading(name, 15)
+                        .width(Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                     primary(
-                        "Use as Relay display name",
+                        "Use as display name",
                         idle.then(|| action(Event::Change(AccountChange::ApplyName(id))))
-                    ),
+                    )
+                    .style(paint(Tone::Subtle))
                 ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .spacing(8),
             );
         }
+        let mut actions = row![].spacing(6);
         if account.profile.avatar_url.is_some() {
-            content = content.push(primary(
-                "Use as Relay avatar",
-                idle.then(|| action(Event::Change(AccountChange::ApplyAvatar(id)))),
-            ));
+            actions = actions.push(
+                primary(
+                    "Use as avatar",
+                    idle.then(|| action(Event::Change(AccountChange::ApplyAvatar(id)))),
+                )
+                .style(paint(Tone::Subtle)),
+            );
         }
         if let Some(url) = &account.profile.url {
-            content = content.push(command(
-                "Copy external profile link",
-                Message::Copy(url.clone()),
-            ));
+            actions = actions.push(
+                command("Copy profile link", Message::Copy(url.clone())).style(paint(Tone::Link)),
+            );
         }
-        content = content.push(primary(
-            "Clear imported external profile",
-            idle.then(|| action(Event::Change(AccountChange::ClearExternalProfile(id)))),
+        content = content.push(
+            actions
+                .push(
+                    primary(
+                        "Clear imported details",
+                        idle.then(|| {
+                            action(Event::Change(AccountChange::ClearExternalProfile(id)))
+                        }),
+                    )
+                    .style(paint(Tone::Quiet)),
+                )
+                .wrap(),
+        );
+    } else {
+        content = content.push(quiet(
+            "Import a profile to choose which details to use in Relay.",
         ));
     }
-    content = content.push(primary(
+    let import = primary(
         if account.profile_imported {
-            "Refresh external profile"
+            "Refresh profile"
         } else {
-            "Import external profile"
+            "Import profile"
         },
         (idle && available)
             .then(|| action(Event::Verify(AccountVerification::Profile { account: id }))),
-    ));
-    if confirm == Some(id) {
-        content = content.push(
-            row![
-                primary(
-                    "Confirm disconnect",
-                    (idle && verified).then(|| action(Event::Change(AccountChange::Unlink(id))))
-                )
-                .style(paint(Tone::Danger)),
-                command("Cancel", action(Event::ConfirmUnlink(None))),
-            ]
-            .spacing(8),
-        );
+    )
+    .style(paint(Tone::Subtle));
+    content = if confirm == Some(id) {
+        content
+            .push(heading(
+                format!("Disconnect {} from Relay?", account.label),
+                15,
+            ))
+            .push(
+                row![
+                    command("Cancel", action(Event::ConfirmUnlink(None))),
+                    primary(
+                        "Confirm disconnect",
+                        (idle && verified)
+                            .then(|| action(Event::Change(AccountChange::Unlink(id))))
+                    )
+                    .style(paint(Tone::Danger))
+                ]
+                .spacing(8)
+                .wrap(),
+            )
     } else {
-        content = content.push(primary(
-            "Disconnect",
-            (idle && verified).then(|| action(Event::ConfirmUnlink(Some(id)))),
-        ));
-    }
-    content.into()
+        content.push(
+            row![
+                import,
+                Space::new().width(Fill),
+                primary(
+                    "Disconnect",
+                    (idle && verified).then(|| action(Event::ConfirmUnlink(Some(id))))
+                )
+                .style(paint(Tone::Danger))
+            ]
+            .align_y(Alignment::Center)
+            .spacing(8),
+        )
+    };
+    container(content)
+        .width(Fill)
+        .padding(18)
+        .style(settings::panel)
+        .into()
 }

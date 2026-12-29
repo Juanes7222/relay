@@ -36,7 +36,9 @@ pub enum ViewData {
     Manage(Uuid, Vec<Member>, Vec<Invitation>),
     Sessions(Sessions),
     Updated,
-    Invitation(Invitation),
+    Invitation(Uuid, Invitation),
+    Entered(Uuid),
+    ChannelSaved(Uuid),
 }
 
 #[derive(Clone, Debug)]
@@ -78,15 +80,37 @@ pub async fn sessions(api: Control, token: String) -> Result<ViewData, Error> {
 
 pub async fn change(api: Control, token: String, change: Change) -> Result<ViewData, Error> {
     use Method as M;
+    let result = match &change {
+        Change::SaveChannel(id, ..) => ViewData::ChannelSaved(*id),
+        _ => ViewData::Updated,
+    };
     let (method, path, body) = match change {
         Change::CreateCommunity(name) => {
-            (M::POST, "communities".into(), Some(json!({"name": name})))
+            let community: Community = api
+                .send(
+                    M::POST,
+                    "communities",
+                    Some(&token),
+                    Some(json!({"name": name})),
+                )
+                .await?;
+            return Ok(ViewData::Entered(community.id));
         }
-        Change::Redeem(token) => (
-            M::POST,
-            "invitations/redeem".into(),
-            Some(json!({"token": token})),
-        ),
+        Change::Redeem(code) => {
+            #[derive(serde::Deserialize)]
+            struct Membership {
+                community_id: Uuid,
+            }
+            let membership: Membership = api
+                .send(
+                    M::POST,
+                    "invitations/redeem",
+                    Some(&token),
+                    Some(json!({"token": code})),
+                )
+                .await?;
+            return Ok(ViewData::Entered(membership.community_id));
+        }
         Change::CommunityVisibility(id, is_public) => (
             M::PUT,
             format!("communities/{id}/visibility"),
@@ -126,7 +150,7 @@ pub async fn change(api: Control, token: String, change: Change) -> Result<ViewD
                     None,
                 )
                 .await?;
-            return Ok(ViewData::Invitation(invitation));
+            return Ok(ViewData::Invitation(community, invitation));
         }
         Change::RevokeInvitation(community, invitation) => (
             M::DELETE,
@@ -136,5 +160,5 @@ pub async fn change(api: Control, token: String, change: Change) -> Result<ViewD
         Change::RevokeSession(session) => (M::DELETE, format!("sessions/{session}"), None),
     };
     api.send::<Value>(method, &path, Some(&token), body).await?;
-    Ok(ViewData::Updated)
+    Ok(result)
 }

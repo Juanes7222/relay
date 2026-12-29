@@ -1,7 +1,9 @@
 mod controls;
+mod cues;
 pub use controls::{
     AudioControls, AudioDevice, AudioSettings, AudioState, DeviceSelection, list_devices,
 };
+pub use cues::{CallCue, CallSounds};
 
 use std::{
     sync::{

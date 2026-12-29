@@ -195,8 +195,8 @@ pub(super) fn editor(app: &App, target: Target) -> View<'static> {
         "Community identity"
     };
     column![
-        divider(),
-        heading(title, 22).font(BOLD),
+        setup.map(|_| divider()),
+        heading(title, if setup.is_some() { 22 } else { 26 }).font(BOLD),
         setup.map(|_| quiet("Your display name, photo and banner are optional.")),
         layout,
         divider(),

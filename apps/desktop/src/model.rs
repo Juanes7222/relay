@@ -14,7 +14,9 @@ use relay_client_sdk::{
 use relay_media_server::{
     ProcessingOptions,
     client::NetworkStats,
-    devices::{self, AudioControls, AudioSettings, AudioState, DeviceSelection},
+    devices::{
+        self, AudioControls, AudioSettings, AudioState, CallCue, CallSounds, DeviceSelection,
+    },
 };
 use relay_protocol::v1::{MAX_TEXT_BYTES, envelope::Payload};
 use tokio::sync::{Mutex, mpsc};
@@ -26,6 +28,8 @@ pub(crate) mod identity;
 #[cfg(test)]
 mod login_tests;
 pub(crate) mod player;
+#[cfg(test)]
+mod settings_tests;
 pub(crate) mod slash;
 pub(crate) mod thumbnail;
 pub(crate) mod voice_shortcuts;
@@ -119,6 +123,9 @@ pub enum Message {
     DropImage(std::path::PathBuf),
     Remote(remote::Change),
     RemoteDone(u64, Result<remote::ViewData, Error>),
+    Changed(u64, Result<remote::ViewData, Error>),
+    NewChannel(Kind),
+    UseInvite(bool),
     AdminField(AdminField, String),
     ChannelKind(Kind),
     ChannelRole(Role),
@@ -126,6 +133,7 @@ pub enum Message {
     CancelEdit,
     SubmitChannel,
     Copy(String),
+    CopyInvite,
     LocalResult(u64, Result<(), String>),
     PrefSaved(Result<(), String>),
     Logout,
@@ -158,7 +166,9 @@ pub enum Pane {
     Commands,
     Members,
     Preferences,
+    Shortcuts,
     Appearance,
+    Desktop,
     Profile,
     Connections,
     Sessions,
@@ -260,9 +270,18 @@ pub struct Account {
     pub status: Status,
 }
 
+pub struct IssuedInvite {
+    pub id: Uuid,
+    pub code: String,
+    pub copied: bool,
+}
+
 pub struct Draft {
     pub community: String,
     pub invitation: String,
+    pub use_invite: bool,
+    pub entering: Option<Uuid>,
+    pub creating_channel: bool,
     pub channel: String,
     pub editing: Option<Uuid>,
     pub kind: Kind,
@@ -274,11 +293,24 @@ impl Default for Draft {
         Self {
             community: String::new(),
             invitation: String::new(),
+            use_invite: false,
+            entering: None,
+            creating_channel: false,
             channel: String::new(),
             editing: None,
             kind: Kind::Text,
             minimum: Role::Member,
         }
+    }
+}
+
+impl Draft {
+    fn reset_channel(&mut self) {
+        self.creating_channel = false;
+        self.editing = None;
+        self.channel.clear();
+        self.kind = Kind::Text;
+        self.minimum = Role::Member;
     }
 }
 
@@ -347,6 +379,7 @@ impl Chat {
 pub struct ActiveCall {
     pub handle: call::Call,
     pub status: &'static str,
+    connected_once: bool,
     pub microphone: bool,
     pub muted: bool,
     pub deafened: bool,
@@ -371,6 +404,10 @@ impl PresenceChange {
 }
 
 impl ActiveCall {
+    fn output(&self) -> DeviceSelection {
+        self.handle.controls.settings().borrow().output.clone()
+    }
+
     pub fn participants(&self) -> &[String] {
         if self.roster.is_empty() {
             &self.audio.participants
@@ -480,13 +517,15 @@ pub struct App {
     pub chat: Chat,
     pub slash: slash::State,
     pub call: Option<ActiveCall>,
+    call_sounds: CallSounds,
     pub members: Vec<Member>,
     pub invitations: Vec<Invitation>,
-    pub issued: Option<String>,
+    pub issued: Option<IssuedInvite>,
     pub sessions: Option<Sessions>,
     pub draft: Draft,
     pub pictures: identity::Pictures,
     pub devices: Vec<devices::AudioDevice>,
+    pub refreshing_devices: bool,
     pub shortcut: String,
     pub voice_shortcut_editor: voice_shortcuts::Editor,
     pub width: f32,
@@ -504,7 +543,8 @@ pub struct App {
     generation: u64,
     call_id: u64,
     notified: Option<Instant>,
-    remote_busy: bool,
+    pub remote_busy: bool,
+    catalog_revision: u64,
     prefs_dirty: bool,
     prefs_saving: bool,
     next_sync: Instant,
@@ -559,6 +599,7 @@ impl App {
             chat: Chat::default(),
             slash: slash::State::default(),
             call: None,
+            call_sounds: CallSounds::default(),
             members: Vec::new(),
             invitations: Vec::new(),
             issued: None,
@@ -566,6 +607,7 @@ impl App {
             draft: Draft::default(),
             pictures: identity::Pictures::default(),
             devices: Vec::new(),
+            refreshing_devices: false,
             shortcut: "F8".into(),
             voice_shortcut_editor: voice_shortcuts::Editor::default(),
             width: 1160.0,
@@ -584,6 +626,7 @@ impl App {
             call_id: 0,
             notified: None,
             remote_busy: false,
+            catalog_revision: 0,
             prefs_dirty: false,
             prefs_saving: false,
             next_sync: Instant::now(),
@@ -647,7 +690,7 @@ impl App {
             return self.player_action(id, action);
         }
         let task = self.update_inner(msg);
-        if self.pane != Pane::Preferences {
+        if self.pane != Pane::Shortcuts {
             self.voice_shortcut_editor.recording = false;
         }
         if !self.chat.arrivals.is_empty()
@@ -945,8 +988,8 @@ impl App {
                 }
             }
             Message::Catalog(generation, revision, result) if generation == self.generation => {
-                // A catalog read started before a successful edit may contain the previous identity.
-                if revision != self.pictures.revision
+                // A read started before a successful edit may contain stale data.
+                if revision != self.catalog_revision
                     && let Some(account) = self.account.as_mut()
                 {
                     account.refreshing = false;
@@ -1010,6 +1053,17 @@ impl App {
                 if self.confirmation.take().is_none() && self.error.take().is_none() {
                     if self.show_communities {
                         self.show_communities = false;
+                    } else if self.pane == Pane::Shortcuts && self.voice_shortcut_editor.open {
+                        return self.edit_voice_shortcut(voice_shortcuts::Edit::Cancel);
+                    } else if self.pane == Pane::Channels
+                        && !self.remote_busy
+                        && (self.draft.creating_channel || self.draft.editing.is_some())
+                    {
+                        return self.update_inner(Message::CancelEdit);
+                    } else if self.pane == Pane::Commands
+                        && (self.slash.creating || self.slash.editor.editing)
+                    {
+                        return self.slash_event(slash::Event::Edit(None));
                     } else if self.pane == Pane::Chat && self.search.is_some() {
                         return self.close_search();
                     }
@@ -1038,6 +1092,9 @@ impl App {
                 self.confirmation = None;
                 self.show_communities = false;
                 self.pane = pane;
+                if pane != Pane::JoinCommunity {
+                    self.draft.entering = None;
+                }
                 self.error = None;
                 let load = match pane {
                     Pane::Manage | Pane::Channels | Pane::Members => self.manage(),
@@ -1052,7 +1109,7 @@ impl App {
                     Pane::Sessions => self.sessions(),
                     Pane::Connections => self.load_external_accounts(),
                     Pane::Discover => self.discover(discovery::Event::RefreshFriends),
-                    Pane::Preferences => Task::perform(list_devices(), Message::Devices),
+                    Pane::Preferences => self.refresh_devices(),
                     _ => Task::none(),
                 };
                 return Task::batch([load, settings_top()]);
@@ -1178,12 +1235,24 @@ impl App {
                 if let Some(call) = &mut self.call {
                     call.muted = !call.muted;
                     call.handle.controls.set_muted(call.muted);
+                    let cue = if call.muted {
+                        CallCue::Mute
+                    } else {
+                        CallCue::Unmute
+                    };
+                    self.call_sounds.play(call.output(), cue);
                 }
             }
             Message::Deafen => {
                 if let Some(call) = &mut self.call {
                     call.deafened = !call.deafened;
                     call.handle.controls.set_deafened(call.deafened);
+                    let cue = if call.deafened {
+                        CallCue::Deafen
+                    } else {
+                        CallCue::Undeafen
+                    };
+                    self.call_sounds.play(call.output(), cue);
                 }
             }
             Message::VoiceShortcut(chord) => return self.focused_voice_shortcut(chord),
@@ -1200,7 +1269,12 @@ impl App {
                 if let Some(call) = &mut self.call {
                     match event {
                         call::Event::Joining => call.status = "Joining",
-                        call::Event::Connected => call.status = "Connected",
+                        call::Event::Connected => {
+                            call.status = "Connected";
+                            if !std::mem::replace(&mut call.connected_once, true) {
+                                self.call_sounds.play(call.output(), CallCue::Join);
+                            }
+                        }
                         call::Event::Recovering => call.status = "Recovering",
                         call::Event::Stats(audio, network) => {
                             call.audio = *audio;
@@ -1223,11 +1297,14 @@ impl App {
                 self.end_call()
             }
             Message::Pref(preference) => return self.preference(preference),
-            Message::Devices(result) => match result {
-                Ok(devices) => self.devices = devices,
-                Err(error) => self.error = Some(error),
-            },
-            Message::RefreshDevices => return Task::perform(list_devices(), Message::Devices),
+            Message::Devices(result) => {
+                self.refreshing_devices = false;
+                match result {
+                    Ok(devices) => self.devices = devices,
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            Message::RefreshDevices => return self.refresh_devices(),
             Message::Remote(
                 change @ (remote::Change::DeleteChannel(..)
                 | remote::Change::RemoveMember(..)
@@ -1275,9 +1352,31 @@ impl App {
                 AdminField::Channel => self.draft.channel = value,
                 AdminField::Shortcut => self.shortcut = value,
             },
-            Message::ChannelKind(kind) => self.draft.kind = kind,
+            Message::UseInvite(join) => {
+                self.draft.use_invite = join;
+                self.error = None;
+                return iced::widget::operation::focus(iced::widget::Id::new("community-input"));
+            }
+            Message::NewChannel(kind)
+                if self.community_role() >= Some(Role::Admin) && !self.remote_busy =>
+            {
+                if !self.draft.creating_channel {
+                    self.draft.reset_channel();
+                }
+                self.draft.kind = kind;
+                self.draft.creating_channel = true;
+                self.pane = Pane::Channels;
+                self.show_communities = false;
+                self.error = None;
+                self.confirmation = None;
+                return Task::batch([
+                    settings_top(),
+                    iced::widget::operation::focus(iced::widget::Id::new("channel-name")),
+                ]);
+            }
+            Message::ChannelKind(kind) if self.draft.editing.is_none() => self.draft.kind = kind,
             Message::ChannelRole(role) => self.draft.minimum = role,
-            Message::EditChannel(channel) => {
+            Message::EditChannel(channel) if !self.remote_busy => {
                 if let Some(channel) = self
                     .account
                     .as_ref()
@@ -1285,6 +1384,7 @@ impl App {
                 {
                     self.pane = Pane::Channels;
                     self.confirmation = None;
+                    self.draft.creating_channel = false;
                     self.draft.editing = Some(channel.id);
                     self.draft.channel.clone_from(&channel.name);
                     self.draft.kind = channel.kind;
@@ -1296,13 +1396,19 @@ impl App {
                 }
             }
             Message::CancelEdit => {
-                self.draft.editing = None;
-                self.draft.channel.clear();
-                self.draft.kind = Kind::Text;
-                self.draft.minimum = Role::Member;
+                self.draft.reset_channel();
+                self.error = None;
+                return settings_top();
+            }
+            Message::Changed(generation, result) if generation == self.generation => {
+                self.remote_busy = false;
+                return self.remote_done(result);
             }
             Message::SubmitChannel => {
-                if let Some(community) = self.community {
+                if let Some(community) = self.community
+                    && (self.draft.creating_channel || self.draft.editing.is_some())
+                    && self.community_role() >= Some(self.draft.minimum.max(Role::Admin))
+                {
                     return self.change(remote::Change::SaveChannel(
                         community,
                         self.draft.editing,
@@ -1310,6 +1416,12 @@ impl App {
                         self.draft.kind,
                         self.draft.minimum,
                     ));
+                }
+            }
+            Message::CopyInvite => {
+                if let Some(invite) = &mut self.issued {
+                    invite.copied = true;
+                    return iced::clipboard::write(invite.code.clone());
                 }
             }
             Message::Copy(value) => return iced::clipboard::write(value),
@@ -1549,7 +1661,7 @@ impl App {
         account.refreshing = true;
         self.next_sync = Instant::now() + Duration::from_secs(15);
         let generation = self.generation;
-        let revision = self.pictures.revision;
+        let revision = self.catalog_revision;
         Task::perform(
             remote::catalog(account.api.clone(), account.secret.clone()),
             move |result| Message::Catalog(generation, revision, result),
@@ -1565,7 +1677,11 @@ impl App {
             Ok(catalog) => catalog,
             Err(error) if error.unauthorized() => return self.expired(),
             Err(error) => {
-                self.error = Some(describe(error));
+                self.error = Some(if self.draft.entering.is_some() {
+                    "Membership confirmed. Relay will retry loading the community.".into()
+                } else {
+                    describe(error)
+                });
                 return Task::none();
             }
         };
@@ -1609,6 +1725,21 @@ impl App {
         let save = self
             .write(move |store, scope| async move { store.save_catalog(&scope, &catalog).await });
         let previous_community = self.community;
+        if let Some(id) = self.draft.entering.take()
+            && self.pane == Pane::JoinCommunity
+            && self
+                .account
+                .as_ref()
+                .is_some_and(|a| a.catalog.communities.iter().any(|c| c.id == id))
+        {
+            self.error = None;
+            self.community = Some(id);
+            self.pane = if self.community_role() == Some(Role::Owner) {
+                Pane::Channels
+            } else {
+                Pane::Chat
+            };
+        }
         if self.community.is_none_or(|id| {
             !self.account.as_ref().is_some_and(|account| {
                 account
@@ -1628,11 +1759,14 @@ impl App {
             || previous_community != self.community
         {
             self.pictures.community = Default::default();
+            self.issued = None;
+            self.invitations.clear();
+        }
+        if self.selected_community().is_some_and(|c| c.is_public) {
+            self.issued = None;
         }
         if previous_community != self.community {
             self.members.clear();
-            self.invitations.clear();
-            self.issued = None;
             self.draft = Draft::default();
             self.slash.reset_management();
             self.confirmation = None;
@@ -1655,7 +1789,10 @@ impl App {
         };
         let active = self.channel;
         let desired = self.community.and_then(|id| self.first_text(id));
-        let repair = if gone || (active.is_none() && desired.is_some()) {
+        let repair = if gone
+            || previous_community != self.community
+            || (active.is_none() && desired.is_some())
+        {
             let pane = self.pane;
             let task = self.open_channel(desired);
             self.pane = pane;
@@ -2281,6 +2418,7 @@ impl App {
                 self.call = Some(ActiveCall {
                     handle,
                     status: "Joining",
+                    connected_once: false,
                     microphone: false,
                     muted: false,
                     deafened: false,
@@ -2307,7 +2445,12 @@ impl App {
         if let Some(platform) = &self.platform {
             platform.target(None);
         }
-        self.call = None;
+        if let Some(call) = self.call.take()
+            && call.connected_once
+            && !self.quitting
+        {
+            self.call_sounds.play(call.output(), CallCue::Leave);
+        }
     }
 
     fn processing(&self) -> ProcessingOptions {
@@ -2316,6 +2459,14 @@ impl App {
             echo_cancellation: self.prefs.echo,
             ..ProcessingOptions::default()
         }
+    }
+
+    fn refresh_devices(&mut self) -> Task<Message> {
+        if self.refreshing_devices {
+            return Task::none();
+        }
+        self.refreshing_devices = true;
+        Task::perform(list_devices(), Message::Devices)
     }
 
     fn preference(&mut self, preference: Pref) -> Task<Message> {
@@ -2452,17 +2603,23 @@ impl App {
         let generation = self.generation;
         Task::perform(
             remote::change(account.api.clone(), account.secret.clone(), change),
-            move |result| Message::RemoteDone(generation, result),
+            move |result| Message::Changed(generation, result),
         )
     }
 
     fn remote_done(&mut self, result: Result<remote::ViewData, Error>) -> Task<Message> {
-        self.remote_busy = false;
         match result {
             Ok(remote::ViewData::Manage(id, members, invitations))
                 if Some(id) == self.community =>
             {
                 self.members = members;
+                if self.issued.as_ref().is_some_and(|issued| {
+                    invitations
+                        .iter()
+                        .any(|i| i.id == issued.id && i.status != "active")
+                }) {
+                    self.issued = None;
+                }
                 self.invitations = invitations;
                 self.fetch_pictures()
             }
@@ -2470,13 +2627,38 @@ impl App {
                 self.sessions = Some(sessions);
                 Task::none()
             }
-            Ok(remote::ViewData::Invitation(invitation)) => {
-                self.issued = invitation.token;
+            Ok(remote::ViewData::Invitation(id, invitation))
+                if self
+                    .selected_community()
+                    .is_some_and(|c| c.id == id && !c.is_public && c.role >= Role::Admin) =>
+            {
+                self.issued = invitation.token.map(|code| IssuedInvite {
+                    id: invitation.id,
+                    code,
+                    copied: false,
+                });
                 self.manage()
+            }
+            Ok(remote::ViewData::Entered(id)) => {
+                self.error = None;
+                self.draft.community.clear();
+                self.draft.invitation.clear();
+                if self.pane == Pane::JoinCommunity {
+                    self.draft.entering = Some(id);
+                }
+                self.catalog_revision += 1;
+                self.refresh_catalog()
+            }
+            Ok(remote::ViewData::ChannelSaved(id)) => {
+                if Some(id) == self.community {
+                    self.draft.reset_channel();
+                    self.error = None;
+                }
+                self.catalog_revision += 1;
+                self.refresh_catalog()
             }
             Ok(remote::ViewData::Updated) => {
                 self.error = None;
-                self.draft = Draft::default();
                 if self.pane == Pane::Sessions {
                     return self.sessions();
                 }
@@ -2521,6 +2703,7 @@ impl App {
         self.members.clear();
         self.invitations.clear();
         self.issued = None;
+        self.remote_busy = false;
         self.sessions = None;
         self.federation.accounts = None;
         self.federation.updating = false;
@@ -2718,6 +2901,7 @@ mod tests {
     pub(super) fn voice_room() -> App {
         use relay_client_sdk::control::{Community, Session};
         let mut app = App::new(None);
+        app.prefs.output = "Off".into();
         let community = Uuid::new_v4();
         let room = Uuid::new_v4();
         let profile = Profile {

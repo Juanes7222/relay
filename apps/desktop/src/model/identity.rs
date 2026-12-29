@@ -24,7 +24,6 @@ pub struct Pictures {
     pending: HashSet<Uuid>,
     failed: HashMap<Uuid, Instant>,
     fetching: HashSet<Uuid>,
-    pub(super) revision: u64,
 }
 
 impl Pictures {
@@ -560,7 +559,7 @@ impl App {
         let Some(account) = &mut self.account else {
             return Task::none();
         };
-        self.pictures.revision += 1;
+        self.catalog_revision += 1;
         let banner_id = match &value {
             Saved::Profile(u) => u.banner_id,
             Saved::Community(c) => c.banner_id,

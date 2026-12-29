@@ -15,7 +15,7 @@ The floating player reuses the selected decoder and displays one stream at a red
 
 Capture failures and removed sources appear in the voice room. The Windows permission and source controls apply to each source individually. Window capture selects one window, including when the audio option covers its wider application process tree. Protected surfaces depend on Windows capture policy.
 
-Assign **Stop sharing screen** or **Toggle camera** under **Preferences → Audio & shortcuts → Call shortcuts**. With **Work when Relay is in the background** selected, the shortcuts also work while another app is focused. Stop sharing withdraws the screen and its audio. The first camera toggle opens the camera picker for preview and confirmation. After confirmation, the shortcut can stop and restart that camera within the same media session. A new call or full media rejoin requires a fresh confirmation.
+Assign **Stop sharing screen** or **Toggle camera** under **Preferences → Shortcuts**. With **Work when Relay is in the background** selected, the shortcuts also work while another app is focused. Stop sharing withdraws the screen and its audio. The first camera toggle opens the camera picker for preview and confirmation. After confirmation, the shortcut can stop and restart that camera within the same media session. A new call or full media rejoin requires a fresh confirmation.
 
 ## Quality and compatibility
 

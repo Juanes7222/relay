@@ -29,6 +29,207 @@ pub fn landscape(animate: bool) -> View<'static> {
     .into()
 }
 
+pub(super) fn station(compact: bool) -> View<'static> {
+    let scale = if compact { 0.55 } else { 1. };
+    canvas::Canvas::new(Station)
+        .width(288. * scale)
+        .height(148. * scale)
+        .into()
+}
+
+struct Station;
+
+impl canvas::Program<Message> for Station {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        frame.scale(bounds.width / 288.);
+        let dark = super::colors(theme).base == super::NIGHT.base;
+        let ink = if dark {
+            color!(0xb9afe9)
+        } else {
+            color!(0x393456)
+        };
+        let sun = Point::new(138., 81.);
+        for radius in [56., 66.] {
+            frame.stroke(
+                &Path::circle(sun, radius),
+                Stroke::default()
+                    .with_width(1.)
+                    .with_color(color!(0xff9b6d).scale_alpha(0.35)),
+            );
+        }
+        frame.fill(
+            &Path::circle(sun, 46.),
+            gradient::Linear::new(Point::new(138., 35.), Point::new(138., 120.))
+                .add_stop(0., color!(0xff817b))
+                .add_stop(0.82, color!(0xffd183)),
+        );
+        let line = |f: &mut Frame, a, b, width, color| {
+            f.stroke(
+                &Path::line(a, b),
+                Stroke::default()
+                    .with_width(width)
+                    .with_color(color)
+                    .with_line_cap(canvas::LineCap::Round),
+            );
+        };
+        for (x, y, w) in [
+            (44., 69., 66.),
+            (54., 76., 23.),
+            (145., 54., 48.),
+            (173., 48., 29.),
+        ] {
+            line(
+                &mut frame,
+                Point::new(x, y),
+                Point::new(x + w, y),
+                3.,
+                if dark {
+                    color!(0xfcc5ba)
+                } else {
+                    color!(0xffdfcd)
+                },
+            );
+        }
+        for (x, y, h) in [
+            (50., 37., 4.),
+            (248., 81., 5.),
+            (164., 14., 3.),
+            (80., 51., 2.),
+            (229., 21., 2.),
+        ] {
+            line(
+                &mut frame,
+                Point::new(x - h, y),
+                Point::new(x + h, y),
+                1.5,
+                ink,
+            );
+            line(
+                &mut frame,
+                Point::new(x, y - h),
+                Point::new(x, y + h),
+                1.5,
+                ink,
+            );
+        }
+        for (color, points) in [
+            (
+                color!(0xc2b0e7),
+                [
+                    (25., 119.),
+                    (73., 91.),
+                    (108., 102.),
+                    (153., 83.),
+                    (215., 108.),
+                    (254., 120.),
+                ],
+            ),
+            (
+                color!(0x8879be),
+                [
+                    (12., 124.),
+                    (62., 103.),
+                    (112., 117.),
+                    (197., 90.),
+                    (229., 102.),
+                    (276., 124.),
+                ],
+            ),
+            (
+                color!(0x403960),
+                [
+                    (25., 125.),
+                    (59., 112.),
+                    (135., 123.),
+                    (184., 111.),
+                    (219., 107.),
+                    (266., 125.),
+                ],
+            ),
+        ] {
+            frame.fill(
+                &Path::new(|p| {
+                    p.move_to(Point::new(points[0].0, points[0].1));
+                    for (x, y) in &points[1..] {
+                        p.line_to(Point::new(*x, *y));
+                    }
+                    p.close();
+                }),
+                color,
+            );
+        }
+        for (x, y, h) in [
+            (60., 114., 26.),
+            (73., 117., 18.),
+            (209., 111., 21.),
+            (220., 111., 30.),
+            (233., 117., 19.),
+        ] {
+            frame.fill(
+                &Path::new(|p| {
+                    p.move_to(Point::new(x, y - h));
+                    p.line_to(Point::new(x - 6., y));
+                    p.line_to(Point::new(x + 6., y));
+                    p.close();
+                }),
+                color!(0x403960),
+            );
+        }
+        let beacon = Point::new(196., 47.);
+        for side in [-1., 1.] {
+            line(
+                &mut frame,
+                beacon,
+                Point::new(196. + side * 8., 103.),
+                3.,
+                ink,
+            );
+            for radius in [12., 20., 28.] {
+                let arc = Path::new(|p| {
+                    for step in -10..=10 {
+                        let angle = step as f32 * 0.075;
+                        let point = Point::new(
+                            beacon.x + side * radius * angle.cos(),
+                            beacon.y + radius * angle.sin(),
+                        );
+                        if step == -10 {
+                            p.move_to(point);
+                        } else {
+                            p.line_to(point);
+                        }
+                    }
+                });
+                frame.stroke(
+                    &arc,
+                    Stroke::default()
+                        .with_color(ink)
+                        .with_width(2.)
+                        .with_line_cap(canvas::LineCap::Round),
+                );
+            }
+        }
+        line(
+            &mut frame,
+            Point::new(190., 88.),
+            Point::new(202., 88.),
+            2.,
+            ink,
+        );
+        frame.fill(&Path::circle(beacon, 5.), color!(0xff817b));
+        vec![frame.into_geometry()]
+    }
+}
+
 struct Backdrop;
 
 impl canvas::Program<Message> for Backdrop {

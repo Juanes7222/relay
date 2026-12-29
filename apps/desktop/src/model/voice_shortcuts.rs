@@ -12,6 +12,7 @@ use super::{App, Message, Pane, Pref};
 #[derive(Clone)]
 pub enum Edit {
     Select(Action),
+    Cancel,
     Shortcut(String),
     Global(bool),
     Record,
@@ -21,6 +22,7 @@ pub enum Edit {
 }
 
 pub struct Editor {
+    pub open: bool,
     pub action: Action,
     pub draft: Binding,
     pub recording: bool,
@@ -30,6 +32,7 @@ pub struct Editor {
 impl Default for Editor {
     fn default() -> Self {
         Self {
+            open: false,
             action: Action::Mute,
             draft: Action::Mute.binding(),
             recording: false,
@@ -62,7 +65,7 @@ impl App {
     }
 
     pub(super) fn focused_voice_shortcut(&mut self, chord: Chord) -> Task<Message> {
-        if self.pane == Pane::Preferences && self.voice_shortcut_editor.recording {
+        if self.pane == Pane::Shortcuts && self.voice_shortcut_editor.recording {
             self.voice_shortcut_editor.draft.shortcut = chord.to_string();
             self.voice_shortcut_editor.recording = false;
             return Task::none();
@@ -125,6 +128,7 @@ impl App {
 
     fn select_shortcut(&mut self, action: Action) {
         self.voice_shortcut_editor = Editor {
+            open: false,
             action,
             draft: self.prefs.voice_shortcuts.get(action).clone(),
             recording: false,
@@ -137,7 +141,16 @@ impl App {
         editor.error = None;
         let was_recording = std::mem::replace(&mut editor.recording, false);
         match edit {
-            Edit::Select(action) => self.select_shortcut(action),
+            Edit::Select(action) => {
+                self.select_shortcut(action);
+                self.voice_shortcut_editor.open = true;
+                return super::settings_top();
+            }
+            Edit::Cancel => {
+                let action = editor.action;
+                self.select_shortcut(action);
+                return super::settings_top();
+            }
             Edit::Shortcut(value) => editor.draft.shortcut = value,
             Edit::Global(value) => editor.draft.global = value,
             Edit::Record => editor.recording = !was_recording,
@@ -147,7 +160,10 @@ impl App {
             }
             Edit::Reset => editor.draft = editor.action.binding(),
             Edit::Apply => match self.apply_voice_shortcut() {
-                Ok(()) => return self.save_prefs(),
+                Ok(()) => {
+                    self.voice_shortcut_editor.open = false;
+                    return Task::batch([self.save_prefs(), super::settings_top()]);
+                }
                 Err(error) => self.voice_shortcut_editor.error = Some(error),
             },
         }
@@ -228,7 +244,11 @@ mod tests {
         let mut app = crate::model::tests::voice_room();
         let original = "Ctrl+M".parse().unwrap();
         let replacement = "Ctrl+Alt+K".parse().unwrap();
-        update(&mut app, Message::Pane(Pane::Preferences));
+        update(&mut app, Message::Pane(Pane::Shortcuts));
+        update(
+            &mut app,
+            Message::EditVoiceShortcut(Edit::Select(Action::Mute)),
+        );
         update(&mut app, Message::EditVoiceShortcut(Edit::Record));
         update(&mut app, Message::VoiceShortcut(replacement));
         assert!(!app.call.as_ref().unwrap().muted);
