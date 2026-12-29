@@ -47,6 +47,7 @@ pub enum Message {
     Video(crate::video::Action),
     VideoThumbnail(u64, crate::video::Thumbnail),
     VideoSources(u64, Result<Vec<crate::video::Source>, String>),
+    OpenShortcutCamera(u64),
     Boot(Result<Box<Boot>, String>),
     AuthField(Field, String),
     ToggleRegister,
@@ -745,15 +746,19 @@ impl App {
             Message::Video(action) => {
                 use crate::video::Action;
                 if let Some(call) = &mut self.call {
-                    if matches!(action, Action::FindSources) {
-                        if call.video.finding
-                            || !call.video.available
+                    if matches!(action, Action::FindSources | Action::FindCameras) {
+                        if !call.video.available
                             || !call.video.request.visible
+                            || (call.video.finding && matches!(action, Action::FindSources))
                         {
                             return Task::none();
                         }
                         let id = call.handle.id;
+                        let already_finding = call.video.finding;
                         call.video.act(action);
+                        if already_finding {
+                            return Task::none();
+                        }
                         return Task::perform(
                             async {
                                 tokio::task::spawn_blocking(crate::video::sources)
@@ -802,6 +807,12 @@ impl App {
                     }
                     return previews;
                 }
+            }
+            Message::OpenShortcutCamera(id)
+                if self.pane == Pane::Voice
+                    && self.call.as_ref().is_some_and(|call| call.handle.id == id) =>
+            {
+                return self.update_inner(Message::Video(crate::video::Action::FindCameras));
             }
             Message::VideoThumbnail(id, tile) => {
                 if let Some(call) = self.call.as_mut().filter(|call| call.handle.id == id) {

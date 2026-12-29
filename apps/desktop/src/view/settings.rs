@@ -258,7 +258,10 @@ fn voice_shortcuts(app: &App) -> View<'_> {
     }
     if let Some(error) = editor.error {
         settings = settings.push(text(error).size(13).style(text::danger));
-    } else if binding.global && !app.global_voice_shortcut(editor.action) {
+    } else if binding.global
+        && !binding.shortcut.is_empty()
+        && !app.global_voice_shortcut(editor.action)
+    {
         settings = settings.push(quiet(
             "Global shortcut unavailable. This shortcut works when Relay is focused.",
         ));

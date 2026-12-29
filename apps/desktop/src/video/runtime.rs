@@ -317,7 +317,7 @@ async fn capture(
     let mut encoder: Option<PreferredEncoder> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(160));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut previewed = false;
+    let mut source_ready = false;
     let mut pressure_until = Instant::now();
     let mut budget = None;
     let mut upgraded = Instant::now();
@@ -345,7 +345,7 @@ async fn capture(
             }
             return Ok(());
         }
-        if !previewed && started.elapsed() > Duration::from_secs(8) {
+        if !source_ready && started.elapsed() > Duration::from_secs(8) {
             anyhow::bail!(
                 "No frames from the selected source. Check permissions and open the source again."
             );
@@ -386,7 +386,11 @@ async fn capture(
                 force_next = true;
             }
         }
-        let quality = if current.live { budget } else { Some(PREVIEW) };
+        let quality = if current.live && source_ready {
+            budget
+        } else {
+            Some(PREVIEW)
+        };
         if current.live {
             let status = match (active, budget) {
                 (false, _) => "Waiting for viewers".to_owned(),
@@ -472,9 +476,17 @@ async fn capture(
                     Handle::from_rgba(frame.frame.width, frame.frame.height, frame.frame.pixels);
                 let event = CallEvent::Video(Event::Preview(kind, selection.revision, handle));
                 if env.events.try_send(event).is_ok() {
-                    previewed = true;
+                    source_ready = true;
                     env.ready.send_replace(Some(selection.revision));
                 }
+            }
+            continue;
+        }
+        if !source_ready {
+            // A camera resumed by shortcut already has consent, but must produce a fresh frame before publication.
+            if captured.is_some() {
+                source_ready = true;
+                env.ready.send_replace(Some(selection.revision));
             }
             continue;
         }
@@ -646,7 +658,7 @@ mod tests {
             })
             .expect("capture source");
         state.capture[SourceKind::Screen.index()] = Some(Selection {
-            source,
+            source: source.clone(),
             revision: 1,
             live: false,
             audio: AudioMode::Off,
@@ -743,6 +755,26 @@ mod tests {
         )
         .await
         .unwrap()
+        .unwrap();
+
+        // An already authorized source can be restarted with the room hidden.
+        control.send_modify(|request| {
+            request.visible = false;
+            request.capture[SourceKind::Screen.index()] = Some(Selection {
+                source,
+                revision: 2,
+                live: true,
+                audio: AudioMode::Off,
+            });
+        });
+        tokio::time::timeout(
+            LIMIT,
+            remote
+                .catalog
+                .wait_for(|catalog| catalog.publications.len() == 1),
+        )
+        .await
+        .expect("the resumed source should publish after probing a frame")
         .unwrap();
         stop.send_replace(true);
         worker.await.unwrap();

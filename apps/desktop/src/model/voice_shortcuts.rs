@@ -1,6 +1,11 @@
 use iced::Task;
+use relay_media_server::video::SourceKind;
 
-use crate::voice_shortcuts::{Action, Binding, Chord};
+use crate::{
+    platform,
+    video::{Action as Video, Panel, SourceGroup},
+    voice_shortcuts::{Action, Binding, Chord},
+};
 
 use super::{App, Message, Pane, Pref};
 
@@ -37,7 +42,7 @@ impl App {
     pub(super) fn restore_voice_shortcuts(&mut self) {
         self.select_shortcut(Action::Mute);
         if let Some(platform) = &self.platform {
-            for action in Action::ALL {
+            for &action in Action::ALL {
                 let binding = self.prefs.voice_shortcuts.get(action);
                 if binding.global
                     && !binding.shortcut.is_empty()
@@ -71,15 +76,49 @@ impl App {
     }
 
     pub(super) fn run_voice_shortcut(&mut self, action: Action) -> Task<Message> {
-        if self.call.is_none() || self.quitting {
+        let Some(call) = self.call.as_ref().filter(|_| !self.quitting) else {
             return Task::none();
-        }
+        };
         let message = match action {
             Action::Mute => Message::Mute,
             Action::Deafen => Message::Deafen,
             Action::Microphone => Message::Mic,
             Action::PushToTalk => Message::Pref(Pref::PushToTalk(!self.prefs.push_to_talk)),
             Action::Disconnect => Message::Leave,
+            Action::StopScreenShare => Message::Video(Video::Stop(SourceKind::Screen)),
+            Action::ToggleCamera => {
+                let video = &call.video;
+                if video.request.capture[SourceKind::Camera.index()].is_some() {
+                    Message::Video(Video::Stop(SourceKind::Camera))
+                } else if !video.available || call.status != "Connected" {
+                    self.error =
+                        Some("Camera controls are available when the call is connected.".into());
+                    return Task::none();
+                } else if video.can_resume_camera() {
+                    Message::Video(Video::ResumeCamera)
+                } else {
+                    if video.panel == Panel::Sources(SourceGroup::Camera)
+                        && self.pane == Pane::Voice
+                        && !self.hidden
+                        && !self.minimized
+                    {
+                        return Task::none();
+                    }
+                    let id = call.handle.id;
+                    self.pane = Pane::Voice;
+                    self.show_communities = false;
+                    self.confirmation = None;
+                    self.menu.target = None;
+                    let show = self.update_inner(Message::Platform(platform::Action::Show));
+                    return show.chain(Task::done(Message::OpenShortcutCamera(id)));
+                }
+            }
+            #[cfg(windows)]
+            Action::ToggleOverlay => {
+                Message::Pref(Pref::OverlayEnabled(!self.prefs.overlay.enabled))
+            }
+            #[cfg(not(windows))]
+            Action::ToggleOverlay => return Task::none(),
         };
         self.update_inner(message)
     }
@@ -120,7 +159,6 @@ impl App {
         let mut binding = self.voice_shortcut_editor.draft.clone();
         if binding.shortcut.trim().is_empty() {
             binding.shortcut.clear();
-            binding.global = false;
         } else {
             let chord: Chord = binding.shortcut.parse()?;
             if self
@@ -136,10 +174,11 @@ impl App {
             }
             binding.shortcut = chord.to_string();
         }
-        let global = binding.global.then_some(binding.shortcut.as_str());
+        let global =
+            (binding.global && !binding.shortcut.is_empty()).then_some(binding.shortcut.as_str());
         if let Some(platform) = &self.platform {
             platform.configure_voice_shortcut(action, global)?;
-        } else if binding.global {
+        } else if global.is_some() {
             return Err("Global shortcuts are unavailable.");
         }
         self.prefs.voice_shortcuts.set(action, binding.clone());
@@ -236,5 +275,122 @@ mod tests {
         assert!(app.call.is_none());
         update(&mut app, Message::VoiceShortcut(chord));
         assert!(app.error.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn screen_stop_clears_the_share_and_its_audio_without_affecting_camera() {
+        use crate::video::{
+            AudioMode, Selection,
+            sharing_tests::{camera, display},
+        };
+
+        let mut app = crate::model::tests::voice_room();
+        let screen = SourceKind::Screen.index();
+        let camera_index = SourceKind::Camera.index();
+        let call = app.call.as_mut().unwrap();
+        call.video.request.capture[screen] = Some(Selection {
+            revision: 1,
+            source: display(),
+            live: true,
+            audio: AudioMode::System,
+        });
+        call.video.request.capture[camera_index] = Some(Selection {
+            revision: 2,
+            source: camera(),
+            live: true,
+            audio: AudioMode::Off,
+        });
+        app.hidden = true;
+        app.sync_call_presentation();
+        let chord = "Ctrl+Alt+S".parse().unwrap();
+        app.prefs.voice_shortcuts.set(
+            Action::StopScreenShare,
+            Binding {
+                shortcut: "Ctrl+Alt+S".into(),
+                global: false,
+            },
+        );
+        update(&mut app, Message::VoiceShortcut(chord));
+        let call = app.call.as_ref().unwrap();
+        let request = call.handle.video.borrow();
+        assert!(request.capture[screen].is_none());
+        assert!(request.capture[camera_index].as_ref().unwrap().live);
+        assert!(app.hidden);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn camera_shortcut_opens_setup_once_and_toggles_the_confirmed_camera_in_background() {
+        use crate::video::{
+            Event,
+            sharing_tests::{camera, frame},
+        };
+
+        let mut app = crate::model::tests::voice_room();
+        let kind = SourceKind::Camera;
+        let index = kind.index();
+        let id = app.call.as_ref().unwrap().handle.id;
+        update(
+            &mut app,
+            Message::Call(id, crate::call::Event::Video(Event::Available(true))),
+        );
+        app.pane = Pane::Chat;
+        app.hidden = true;
+        drop(app.run_voice_shortcut(Action::ToggleCamera));
+        assert!(app.pane == Pane::Voice);
+        assert!(!app.hidden);
+        assert!(app.call.as_ref().unwrap().video.request.capture[index].is_none());
+        app.sync_call_presentation();
+        update(&mut app, Message::OpenShortcutCamera(id));
+        update(&mut app, Message::VideoSources(id, Ok(vec![camera()])));
+        update(&mut app, Message::Video(Video::Pick(camera())));
+        let revision = app.call.as_ref().unwrap().video.request.capture[index]
+            .as_ref()
+            .unwrap()
+            .revision;
+        update(
+            &mut app,
+            Message::Call(
+                id,
+                crate::call::Event::Video(Event::Preview(kind, revision, frame())),
+            ),
+        );
+        update(&mut app, Message::Video(Video::Confirm(kind)));
+
+        app.hidden = true;
+        app.pane = Pane::Chat;
+        let chord = "Ctrl+Alt+C".parse().unwrap();
+        app.prefs.voice_shortcuts.set(
+            Action::ToggleCamera,
+            Binding {
+                shortcut: "Ctrl+Alt+C".into(),
+                global: false,
+            },
+        );
+        update(&mut app, Message::VoiceShortcut(chord));
+        assert!(app.call.as_ref().unwrap().handle.video.borrow().capture[index].is_none());
+        update(&mut app, Message::VoiceShortcut(chord));
+        let call = app.call.as_ref().unwrap();
+        assert!(
+            call.handle.video.borrow().capture[index]
+                .as_ref()
+                .unwrap()
+                .live
+        );
+        assert!(app.hidden);
+        assert!(app.pane == Pane::Chat);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overlay_shortcut_switches_visibility_for_the_active_call() {
+        let mut app = crate::model::tests::voice_room();
+        app.hidden = true;
+        drop(app.run_voice_shortcut(Action::ToggleOverlay));
+        assert!(crate::overlay::Scene::for_app(&app).is_some());
+        drop(app.run_voice_shortcut(Action::ToggleOverlay));
+        assert!(crate::overlay::Scene::for_app(&app).is_none());
+        assert!(app.hidden);
     }
 }

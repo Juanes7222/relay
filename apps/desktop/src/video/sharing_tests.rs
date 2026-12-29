@@ -8,7 +8,7 @@ fn room() -> ViewState {
     state
 }
 
-fn display() -> Source {
+pub(crate) fn display() -> Source {
     Source {
         #[cfg(windows)]
         device: platform::Device::Monitor(1),
@@ -18,8 +18,58 @@ fn display() -> Source {
     }
 }
 
-fn frame() -> Handle {
+pub(crate) fn frame() -> Handle {
     Handle::from_rgba(1, 1, vec![0, 0, 0, 255])
+}
+
+#[cfg(windows)]
+pub(crate) fn camera() -> Source {
+    Source {
+        device: platform::Device::Camera(
+            nokhwa::utils::CameraIndex::Index(0),
+            "test-camera".into(),
+        ),
+        name: "Camera · Test".into(),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_background_resume_requires_a_camera_confirmed_in_this_media_session() {
+    let mut state = room();
+    let kind = SourceKind::Camera;
+    let index = kind.index();
+    state.act(Action::FindCameras);
+    state.act(Action::Sources(Ok(vec![display(), camera()])));
+    assert_eq!(state.panel, Panel::Sources(SourceGroup::Camera));
+    state.act(Action::Pick(camera()));
+    let first = state.request.capture[index].as_ref().unwrap().revision;
+    state.act(Action::Confirm(kind));
+    state.present(false, false, false);
+    state.act(Action::ResumeCamera);
+    assert!(state.request.capture[index].is_none());
+
+    state.present(true, false, false);
+    state.act(Action::FindCameras);
+    state.act(Action::Sources(Ok(vec![camera()])));
+    state.act(Action::Pick(camera()));
+    let confirmed = state.request.capture[index].as_ref().unwrap().revision;
+    state.event(Event::Preview(kind, first, frame()));
+    assert!(state.previews[index].is_none());
+    state.event(Event::Preview(kind, confirmed, frame()));
+    state.act(Action::Confirm(kind));
+    state.act(Action::Stop(kind));
+    state.present(false, false, false);
+    state.act(Action::ResumeCamera);
+    let resumed = state.request.capture[index].as_ref().unwrap();
+    assert!(resumed.live);
+    assert_eq!(resumed.source, camera());
+    assert!(resumed.revision > confirmed);
+
+    state.event(Event::Available(false));
+    state.event(Event::Available(true));
+    state.act(Action::ResumeCamera);
+    assert!(state.request.capture[index].is_none());
 }
 
 #[test]

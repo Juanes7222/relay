@@ -10,15 +10,24 @@ pub enum Action {
     Microphone,
     PushToTalk,
     Disconnect,
+    StopScreenShare,
+    ToggleCamera,
+    ToggleOverlay,
 }
 
 impl Action {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: &'static [Self] = &[
         Self::Mute,
         Self::Deafen,
         Self::Microphone,
         Self::PushToTalk,
         Self::Disconnect,
+        #[cfg(windows)]
+        Self::StopScreenShare,
+        #[cfg(windows)]
+        Self::ToggleCamera,
+        #[cfg(windows)]
+        Self::ToggleOverlay,
     ];
 
     pub fn label(self) -> &'static str {
@@ -28,6 +37,9 @@ impl Action {
             Self::Microphone => "Toggle microphone capture",
             Self::PushToTalk => "Toggle push-to-talk mode",
             Self::Disconnect => "Leave the call",
+            Self::StopScreenShare => "Stop sharing screen",
+            Self::ToggleCamera => "Toggle camera",
+            Self::ToggleOverlay => "Toggle game overlay",
         }
     }
 
@@ -39,7 +51,11 @@ impl Action {
         };
         Binding {
             shortcut: shortcut.into(),
-            global: false,
+            global: cfg!(windows)
+                && matches!(
+                    self,
+                    Self::StopScreenShare | Self::ToggleCamera | Self::ToggleOverlay
+                ),
         }
     }
 }
@@ -64,6 +80,9 @@ pub struct Bindings {
     microphone: Binding,
     push_to_talk: Binding,
     disconnect: Binding,
+    stop_screen_share: Binding,
+    toggle_camera: Binding,
+    toggle_overlay: Binding,
 }
 
 impl Default for Bindings {
@@ -74,6 +93,9 @@ impl Default for Bindings {
             microphone: Action::Microphone.binding(),
             push_to_talk: Action::PushToTalk.binding(),
             disconnect: Action::Disconnect.binding(),
+            stop_screen_share: Action::StopScreenShare.binding(),
+            toggle_camera: Action::ToggleCamera.binding(),
+            toggle_overlay: Action::ToggleOverlay.binding(),
         }
     }
 }
@@ -86,6 +108,9 @@ impl Bindings {
             Action::Microphone => &self.microphone,
             Action::PushToTalk => &self.push_to_talk,
             Action::Disconnect => &self.disconnect,
+            Action::StopScreenShare => &self.stop_screen_share,
+            Action::ToggleCamera => &self.toggle_camera,
+            Action::ToggleOverlay => &self.toggle_overlay,
         }
     }
 
@@ -96,12 +121,16 @@ impl Bindings {
             Action::Microphone => &mut self.microphone,
             Action::PushToTalk => &mut self.push_to_talk,
             Action::Disconnect => &mut self.disconnect,
+            Action::StopScreenShare => &mut self.stop_screen_share,
+            Action::ToggleCamera => &mut self.toggle_camera,
+            Action::ToggleOverlay => &mut self.toggle_overlay,
         } = binding;
     }
 
     pub fn find_shortcut(&self, chord: Chord) -> Option<Action> {
         Action::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .find(|&action| self.get(action).shortcut.parse() == Ok(chord))
     }
 }

@@ -9,7 +9,7 @@ mod runtime;
 mod thumbnails;
 pub use thumbnails::{PAGE_SIZE, Thumbnail};
 #[cfg(test)]
-mod sharing_tests;
+pub(crate) mod sharing_tests;
 
 pub use platform::{AudioMode, Source, SourceGroup, sources};
 pub use runtime::run;
@@ -74,10 +74,12 @@ pub enum Action {
     Close,
     Expand(u64),
     FindSources,
+    FindCameras,
     Sources(Result<Vec<Source>, String>),
     Pick(Source),
     Confirm(SourceKind),
     Stop(SourceKind),
+    ResumeCamera,
     Quality(ProfilePreset),
     Watch(u64),
     Audio(AudioMode),
@@ -113,11 +115,16 @@ pub struct ViewState {
     pub metrics: [String; 2],
     pub error: Option<String>,
     pub muted_audio: HashSet<u64>,
+    confirmed_camera: Option<Source>,
     revision: u64,
     focused: Option<u64>,
 }
 
 impl ViewState {
+    pub fn can_resume_camera(&self) -> bool {
+        self.confirmed_camera.is_some()
+    }
+
     pub fn next_floating(&mut self) {
         let watching = &self.request.watching;
         if let Some(index) = watching
@@ -169,8 +176,13 @@ impl ViewState {
 
     pub fn act(&mut self, action: Action) {
         match action {
-            Action::FindSources if self.available && self.request.visible => {
-                if self.panel == Panel::Room {
+            Action::FindSources | Action::FindCameras if self.available && self.request.visible => {
+                if matches!(action, Action::FindCameras) {
+                    self.cancel_preview();
+                    self.filter.clear();
+                    self.tiles.open(SourceGroup::Camera);
+                    self.panel = Panel::Sources(SourceGroup::Camera);
+                } else if self.panel == Panel::Room {
                     self.panel = Panel::Sources(SourceGroup::Window);
                 }
                 self.tiles.reset(0);
@@ -218,7 +230,8 @@ impl ViewState {
                 };
                 match result {
                     Ok(sources) => {
-                        if !sources.iter().any(|s| s.group() == group)
+                        if group != SourceGroup::Camera
+                            && !sources.iter().any(|s| s.group() == group)
                             && let Some(first) = sources.first()
                         {
                             self.tiles.open(first.group());
@@ -239,18 +252,7 @@ impl ViewState {
                 self.filter.clear();
                 self.tiles.reset(0);
                 self.panel = Panel::Preview(source.kind());
-                let index = source.kind().index();
-                self.metrics[index].clear();
-                self.revision += 1;
-                self.previews[index] = None;
-                self.status[index] = "Opening preview…".into();
-                self.error = None;
-                self.request.capture[index] = Some(Selection {
-                    revision: self.revision,
-                    source,
-                    live: false,
-                    audio: AudioMode::Off,
-                });
+                self.select_source(source, false);
             }
             Action::Confirm(kind) => {
                 if self.panel == Panel::Preview(kind)
@@ -259,6 +261,9 @@ impl ViewState {
                     && let Some(selection) = &mut self.request.capture[kind.index()]
                 {
                     selection.live = true;
+                    if kind == SourceKind::Camera {
+                        self.confirmed_camera = Some(selection.source.clone());
+                    }
                     self.panel = Panel::Room;
                     self.sources.clear();
                     self.tiles.open(SourceGroup::Window);
@@ -267,6 +272,13 @@ impl ViewState {
                 }
             }
             Action::Stop(kind) => self.clear(kind),
+            Action::ResumeCamera
+                if self.available && self.request.capture[SourceKind::Camera.index()].is_none() =>
+            {
+                if let Some(source) = self.confirmed_camera.clone() {
+                    self.select_source(source, true);
+                }
+            }
             Action::Quality(preset) => self.request.preset = preset,
             Action::Audio(mode) => {
                 if let Some(selection) = &mut self.request.capture[SourceKind::Screen.index()]
@@ -312,6 +324,7 @@ impl ViewState {
                 self.available = available;
                 if !available {
                     self.act(Action::Close);
+                    self.confirmed_camera = None;
                     self.error = None;
                     self.filter.clear();
                     for kind in SourceKind::ALL {
@@ -365,6 +378,14 @@ impl ViewState {
                 self.metrics[kind.index()] = metrics;
             }
             Event::Failed(kind, revision, error) if self.matches(kind, revision) => {
+                if kind == SourceKind::Camera
+                    && self.request.capture[kind.index()]
+                        .as_ref()
+                        .map(|selection| &selection.source)
+                        == self.confirmed_camera.as_ref()
+                {
+                    self.confirmed_camera = None;
+                }
                 self.clear(kind);
                 self.error = Some(error);
             }
@@ -382,6 +403,26 @@ impl ViewState {
         self.request.capture[kind.index()]
             .as_ref()
             .is_some_and(|s| s.revision == revision)
+    }
+
+    fn select_source(&mut self, source: Source, live: bool) {
+        let index = source.kind().index();
+        self.revision += 1;
+        self.request.capture[index] = Some(Selection {
+            revision: self.revision,
+            source,
+            live,
+            audio: AudioMode::Off,
+        });
+        self.metrics[index].clear();
+        self.previews[index] = None;
+        self.status[index] = if live {
+            "Starting…"
+        } else {
+            "Opening preview…"
+        }
+        .into();
+        self.error = None;
     }
 
     fn cancel_preview(&mut self) {
