@@ -10,7 +10,7 @@ use iced::Task;
 use relay_media_server::{
     MediaNetwork,
     admission::{AdmissionError, GrantProvider},
-    client::{NetworkStats, VoiceSession},
+    client::{MissingVoiceEndpoint, NetworkStats, VoiceSession},
     devices::{self, AudioControls, AudioState},
 };
 use tokio::sync::{mpsc, watch};
@@ -151,7 +151,7 @@ async fn run(
             _ = stopped(&mut stopping) => return,
             result = VoiceSession::connect_account_with_video(&url, &provider, &network) => result,
         };
-        match result {
+        let failure = match result {
             Ok((mut session, packets)) => {
                 let ready = tokio::select! {
                     _ = stopped(&mut stopping) => { session.close().await; return; }
@@ -182,8 +182,10 @@ async fn run(
                     if started.elapsed() > Duration::from_secs(10) {
                         attempt = 0;
                     }
+                    "The media connection was interrupted. Try joining the room again."
                 } else {
                     session.close().await;
+                    "Signaling connected, but audio and video could not reach the media server. Check its ICE and TURN configuration."
                 }
             }
             Err(error)
@@ -199,7 +201,21 @@ async fn run(
                     .await;
                 return;
             }
-            Err(_) => {}
+            Err(error) if error.is::<MissingVoiceEndpoint>() => {
+                let _ = events.send(Event::Ended("This server has no voice WebSocket endpoint. Ask the server operator to enable voice and video.")).await;
+                return;
+            }
+            Err(error) if error.is::<AdmissionError>() => {
+                "The server did not issue a voice grant. Ask the server operator to check media authorization."
+            }
+            Err(_) => {
+                "Could not connect to the voice service. Check the media server URL and availability."
+            }
+        };
+        const MAX_ATTEMPTS: u32 = 4;
+        if attempt + 1 >= MAX_ATTEMPTS {
+            let _ = events.send(Event::Ended(failure)).await;
+            return;
         }
         let ceiling = (500_u64 << attempt.min(6)).min(30_000);
         attempt = (attempt + 1).min(6);

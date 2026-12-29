@@ -81,6 +81,10 @@ struct SignalingStats {
     negotiations: AtomicU64,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("voice WebSocket endpoint is missing")]
+pub struct MissingVoiceEndpoint;
+
 pub struct VoiceSession {
     peer: Arc<dyn PeerConnection>,
     track: Arc<TrackLocalStaticSample>,
@@ -176,12 +180,20 @@ impl VoiceSession {
                 .headers_mut()
                 .insert(VIDEO_HEADER, HeaderValue::from_static("1"));
         }
-        let (mut socket, response) = tokio::time::timeout(
+        let connection = tokio::time::timeout(
             NEGOTIATION_TIMEOUT,
             connect_async_with_config(request, Some(socket_config()), true),
         )
         .await
-        .context("voice signaling connect timed out")??;
+        .context("voice signaling connect timed out")?;
+        let (mut socket, response) = match connection {
+            Err(tokio_tungstenite::tungstenite::Error::Http(ref response))
+                if response.status().as_u16() == 404 =>
+            {
+                return Err(MissingVoiceEndpoint.into());
+            }
+            result => result?,
+        };
         let publisher = if want_video
             && response
                 .headers()

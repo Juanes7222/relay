@@ -202,8 +202,13 @@ async fn account_voice_room_admission_resume_and_revocation() {
         .register(&username(), value(&invite, "token"), 201)
         .await;
 
-    let (public, public_task) = serve(fixture.public.clone()).await;
     let (private, private_task) = serve(fixture.internal.clone()).await;
+    let network = MediaNetwork::from_env().unwrap();
+    let node = Sfu::authenticated(
+        NodeAuthorizer::new(&format!("http://{private}"), fixture.node.clone()).unwrap(),
+        network.clone(),
+    );
+    let (public, public_task) = serve(fixture.public.clone().merge(node.signaling_router())).await;
     let provider = |account: &Value, room| {
         GrantProvider::new(
             &format!("http://{public}"),
@@ -213,12 +218,7 @@ async fn account_voice_room_admission_resume_and_revocation() {
         )
         .unwrap()
     };
-    let network = MediaNetwork::from_env().unwrap();
-    let node = Sfu::authenticated(
-        NodeAuthorizer::new(&format!("http://{private}"), fixture.node.clone()).unwrap(),
-        network.clone(),
-    );
-    let (media, media_task) = serve(node.router()).await;
+    let media = public;
     let url = format!("ws://{media}/voice/{room_id}");
     let other_url = format!("ws://{media}/voice/{other_id}");
     let grant = provider(&owner, room_id).issue().await.unwrap();
@@ -429,7 +429,6 @@ async fn account_voice_room_admission_resume_and_revocation() {
     other.0.close().await;
     counts(&node, 0, 0).await;
     proxy_task.abort();
-    media_task.abort();
     public_task.abort();
     private_task.abort();
 }

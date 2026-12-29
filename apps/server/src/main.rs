@@ -91,21 +91,72 @@ async fn serve(pool: PgPool) -> Result<()> {
     if app.turn.is_some() && media.is_none() {
         bail!("TURN credential issuance requires the media authorization listener");
     }
+    let embedded = config::flag("RELAY_EMBEDDED_MEDIA", false)?;
+    #[cfg(not(feature = "embedded-media"))]
+    if embedded {
+        bail!(
+            "RELAY_EMBEDDED_MEDIA requires building relay-server with the embedded-media feature"
+        );
+    }
+    let public_routes = health::router(pool.clone()).merge(api::public(app.clone()));
+    #[cfg(feature = "embedded-media")]
+    let sfu = if embedded {
+        let listener = &media
+            .as_ref()
+            .context("embedded media requires the private media authorization listener")?
+            .0;
+        let node = relay_media_server::admission::NodeAuthorizer::new(
+            &format!("http://{}", listener.local_addr()?),
+            env::var("RELAY_MEDIA_NODE_TOKEN").context("set RELAY_MEDIA_NODE_TOKEN")?,
+        )?;
+        let network = relay_media_server::MediaNetwork::from_env()?;
+        if network.relay_only && app.turn.is_none() {
+            bail!("embedded relay-only media requires TURN credentials for desktop clients");
+        }
+        let turn = app.turn.clone();
+        Some(relay_media_server::server::Sfu::authenticated_with_network(
+            node,
+            move || {
+                let mut network = network.clone();
+                if let Some(issuer) = &turn {
+                    let expiry = time::OffsetDateTime::now_utc().unix_timestamp() + 3600;
+                    network.use_turn(issuer.issue(uuid::Uuid::new_v4(), expiry));
+                }
+                network
+            },
+        ))
+    } else {
+        None
+    };
+    #[cfg(feature = "embedded-media")]
+    let public_routes = if let Some(sfu) = &sfu {
+        info!(
+            path = "/voice/{room}",
+            "voice signaling available on the public listener"
+        );
+        public_routes.merge(sfu.signaling_router())
+    } else {
+        public_routes
+    };
     let (stop, wait) = watch::channel(false);
     let realtime = app.realtime.clone();
+    #[cfg(feature = "embedded-media")]
+    let stopping_sfu = sfu.clone();
     let signal = tokio::spawn(async move {
         shutdown_signal().await;
         realtime.shutdown();
+        #[cfg(feature = "embedded-media")]
+        if let Some(sfu) = stopping_sfu {
+            sfu.shutdown();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), sfu.drain()).await;
+        }
         stop.send_replace(true);
     });
     let maintenance = tokio::spawn(database::maintenance(pool.clone()));
 
     info!(address = %public.local_addr()?, protocol_major = PROTOCOL_MAJOR, "Relay server listening");
-    let public = axum::serve(
-        public.tap_io(tune_public_stream),
-        health::router(pool).merge(api::public(app.clone())),
-    )
-    .with_graceful_shutdown(wait_for_stop(wait.clone()));
+    let public = axum::serve(public.tap_io(tune_public_stream), public_routes)
+        .with_graceful_shutdown(wait_for_stop(wait.clone()));
     let internal = async {
         if let Some((listener, _)) = media {
             info!(address = %listener.local_addr()?, "media authorization listening");

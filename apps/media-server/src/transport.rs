@@ -76,7 +76,7 @@ impl MediaNetwork {
         Ok(network)
     }
 
-    pub(crate) fn use_turn(&mut self, turn: relay_protocol::control::VoiceTurnCredentials) {
+    pub fn use_turn(&mut self, turn: relay_protocol::control::VoiceTurnCredentials) {
         self.ice_servers.retain_mut(|server| {
             server.urls.retain(|url| !is_turn(url));
             !server.urls.is_empty()
