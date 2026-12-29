@@ -15,7 +15,8 @@ use relay_media_server::{
     ProcessingOptions,
     client::NetworkStats,
     devices::{
-        self, AudioControls, AudioSettings, AudioState, CallCue, CallSounds, DeviceSelection,
+        self, AudioControls, AudioSettings, AudioState, AudioTest, CallCue, CallSounds,
+        DeviceSelection, TestKind,
     },
 };
 use relay_protocol::v1::{MAX_TEXT_BYTES, VoiceAudioState, envelope::Payload};
@@ -112,6 +113,9 @@ pub enum Message {
     Pref(Pref),
     Devices(Result<Vec<devices::AudioDevice>, String>),
     RefreshDevices,
+    StartAudioTest(TestKind),
+    StopAudioTest,
+    AudioTestTick,
     Identity(identity::Target, identity::Event),
     Picture(u64, Uuid, Option<(iced::widget::image::Handle, bool)>),
     LoadMotion(Uuid, bool, bool),
@@ -525,6 +529,7 @@ pub struct App {
     pub slash: slash::State,
     pub call: Option<ActiveCall>,
     call_sounds: CallSounds,
+    pub audio_test: Option<AudioTest>,
     pub members: Vec<Member>,
     pub invitations: Vec<Invitation>,
     pub issued: Option<IssuedInvite>,
@@ -607,6 +612,7 @@ impl App {
             slash: slash::State::default(),
             call: None,
             call_sounds: CallSounds::default(),
+            audio_test: None,
             members: Vec::new(),
             invitations: Vec::new(),
             issued: None,
@@ -649,6 +655,15 @@ impl App {
         iced::Subscription::batch([
             iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick),
             self.windows.events(),
+            if self
+                .audio_test
+                .as_ref()
+                .is_some_and(|test| test.status().active())
+            {
+                iced::time::every(Duration::from_millis(60)).map(|_| Message::AudioTestTick)
+            } else {
+                iced::Subscription::none()
+            },
         ])
     }
 
@@ -698,6 +713,9 @@ impl App {
         }
         let was_recording = self.voice_shortcut_editor.recording;
         let task = self.update_inner(msg);
+        if !self.can_test_audio() {
+            self.audio_test = None;
+        }
         if self.pane != Pane::Shortcuts {
             self.voice_shortcut_editor.recording = false;
         }
@@ -1336,6 +1354,9 @@ impl App {
                 }
             }
             Message::RefreshDevices => return self.refresh_devices(),
+            Message::StartAudioTest(kind) => self.start_audio_test(kind),
+            Message::StopAudioTest => self.audio_test = None,
+            Message::AudioTestTick => {}
             Message::Remote(
                 change @ (remote::Change::DeleteChannel(..)
                 | remote::Change::RemoveMember(..)
@@ -2517,9 +2538,43 @@ impl App {
         Task::perform(list_devices(), Message::Devices)
     }
 
+    pub fn can_test_audio(&self) -> bool {
+        self.pane == Pane::Preferences
+            && self.account.is_some()
+            && self.call.is_none()
+            && !self.quitting
+            && !self.hidden
+            && !self.minimized
+    }
+
+    fn start_audio_test(&mut self, kind: TestKind) {
+        if !self.can_test_audio()
+            || self
+                .audio_test
+                .as_ref()
+                .is_some_and(|test| test.status().active())
+        {
+            return;
+        }
+        let input = device(&self.prefs.input, true, &self.devices);
+        let output = device(&self.prefs.output, false, &self.devices);
+        if (kind == TestKind::Microphone && input == DeviceSelection::Disabled)
+            || (kind == TestKind::Output && output == DeviceSelection::Disabled)
+        {
+            return;
+        }
+        match AudioTest::start(kind, input, output) {
+            Ok(test) => self.audio_test = Some(test),
+            Err(_) => self.error = Some("Could not start the audio test.".into()),
+        }
+    }
+
     fn preference(&mut self, preference: Pref) -> Task<Message> {
         let input = matches!(&preference, Pref::Input(_));
         let output = matches!(&preference, Pref::Output(_));
+        if input || output {
+            self.audio_test = None;
+        }
         let processing = matches!(&preference, Pref::Noise(_) | Pref::Echo(_));
         match preference {
             Pref::ReduceMotion(value) => self.prefs.reduce_motion = value,

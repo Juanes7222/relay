@@ -1,9 +1,11 @@
 mod controls;
 mod cues;
+mod test_audio;
 pub use controls::{
     AudioControls, AudioDevice, AudioSettings, AudioState, DeviceSelection, list_devices,
 };
 pub use cues::{CallCue, CallSounds};
+pub use test_audio::{AudioTest, TestKind, TestStatus};
 
 use std::{
     sync::{

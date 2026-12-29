@@ -1,5 +1,6 @@
 use super::*;
 use iced::widget::{column, progress_bar};
+use relay_media_server::devices::{TestKind, TestStatus};
 
 #[derive(Clone, PartialEq)]
 struct Route {
@@ -86,7 +87,10 @@ fn device(app: &App, input: bool) -> View<'static> {
             (true, _) if app.call.as_ref().is_some_and(|call| call.microphone) => {
                 "Microphone enabled for this call."
             }
-            (true, _) => "Enable your mic in a call to start capture.",
+            (true, _) if app.call.is_none() => {
+                "Hear yourself as you speak. Use headphones to avoid feedback."
+            }
+            (true, _) => "Enable your mic in a call to see its level.",
             (false, "Off") => "Call audio and confirmation sounds are off.",
             (false, "Follow system output") => "Switches when your system output changes.",
             (false, "Current system output") => "Keeps the output selected when playback starts.",
@@ -123,29 +127,96 @@ fn device(app: &App, input: bool) -> View<'static> {
             .as_ref()
             .filter(|call| call.microphone && call.audio.input.is_some() && !waiting)
     {
-        content = content.push(
-            row![
-                quiet("Input level"),
-                progress_bar(0.0..=1.0, call.audio.input_peak.clamp(0., 1.))
-                    .girth(6)
-                    .style(|theme| {
-                        let c = colors(theme);
-                        progress_bar::Style {
-                            background: c.line.into(),
-                            bar: c.live.into(),
-                            border: Border::default().rounded(4),
-                        }
-                    })
-            ]
-            .align_y(Alignment::Center)
-            .spacing(10),
-        );
+        content = content.push(level(call.audio.input_peak));
+    }
+    let kind = if input {
+        TestKind::Microphone
+    } else {
+        TestKind::Output
+    };
+    let test = app.audio_test.as_ref();
+    let status = test
+        .filter(|test| test.kind == kind)
+        .map(|test| test.status());
+    let enabled =
+        app.can_test_audio() && value != "Off" && !test.is_some_and(|test| test.status().active());
+    let controls = if status.is_some_and(TestStatus::active) {
+        command("Stop test", Message::StopAudioTest).style(paint(Tone::Subtle))
+    } else {
+        primary(
+            if input {
+                "Test microphone"
+            } else {
+                "Play test tone"
+            },
+            enabled.then_some(Message::StartAudioTest(kind)),
+        )
+        .style(paint(Tone::Subtle))
+    };
+    content = content.push(controls);
+    if let Some(status) = status {
+        content = content.push(test_status(status));
     }
     container(content)
         .width(Fill)
         .padding(16)
         .style(panel)
         .into()
+}
+
+fn level(peak: f32) -> View<'static> {
+    row![
+        quiet("Input level"),
+        progress_bar(0.0..=1.0, peak.clamp(0., 1.))
+            .girth(6)
+            .style(|theme| {
+                let c = colors(theme);
+                progress_bar::Style {
+                    background: c.line.into(),
+                    bar: c.live.into(),
+                    border: Border::default().rounded(4),
+                }
+            })
+    ]
+    .align_y(Alignment::Center)
+    .spacing(10)
+    .into()
+}
+
+fn test_status(status: TestStatus) -> View<'static> {
+    match status {
+        TestStatus::Starting => quiet("Opening your audio device…").into(),
+        TestStatus::Monitoring { peak, audible } => column![
+            heading(
+                if audible {
+                    "Listening live"
+                } else {
+                    "Checking input level"
+                },
+                14
+            ),
+            level(peak),
+            quiet(if audible {
+                "Your voice plays through the selected output. Select Stop test when you’re done."
+            } else {
+                "Playback is off. Select an output to hear yourself."
+            }),
+        ]
+        .spacing(8)
+        .into(),
+        TestStatus::Playing => quiet("Playing the test tone…").into(),
+        TestStatus::Complete => {
+            quiet("Tone finished. If you didn’t hear it, check the output and system volume.")
+                .into()
+        }
+        TestStatus::Failed(error) => row![
+            icon(CIRCLE_ALERT).style(text::danger),
+            text(error).size(13).style(text::danger)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into(),
+    }
 }
 
 pub(super) fn page(app: &App) -> View<'static> {
@@ -228,6 +299,9 @@ pub(super) fn page(app: &App) -> View<'static> {
         .spacing(12)
         .align_y(Alignment::Center),
         devices,
+        app.call
+            .is_some()
+            .then(|| quiet("Leave the call to test your audio devices.")),
         divider(),
         heading("Microphone controls", 18),
         mode,

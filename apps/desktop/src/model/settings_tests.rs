@@ -159,6 +159,24 @@ fn audio_preferences_do_not_start_capture_and_hold_key_is_independent() {
 }
 
 #[test]
+fn audio_tests_are_blocked_inside_calls_or_with_the_selected_device_off() {
+    use relay_media_server::devices::TestKind;
+
+    let mut app = tests::voice_room();
+    app.pane = Pane::Preferences;
+    drop(app.update(Message::StartAudioTest(TestKind::Microphone)));
+    assert!(app.audio_test.is_none());
+
+    let mut app = owner();
+    app.pane = Pane::Preferences;
+    app.prefs.input = "Off".into();
+    app.prefs.output = "Off".into();
+    drop(app.update(Message::StartAudioTest(TestKind::Microphone)));
+    drop(app.update(Message::StartAudioTest(TestKind::Output)));
+    assert!(app.audio_test.is_none());
+}
+
+#[test]
 fn changing_audio_settings_during_a_call_leaves_capture_closed() {
     let mut app = tests::voice_room();
     assert!(!app.call.as_ref().unwrap().microphone);
