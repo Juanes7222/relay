@@ -67,6 +67,7 @@ struct Person {
     name: String,
     color: Color,
     speaking: bool,
+    badges: [Option<char>; 2],
 }
 
 #[cfg(windows)]
@@ -87,23 +88,30 @@ impl Scene {
         }
         let user = &account.profile.user;
         let own = user.id.to_string();
-        let person = |id, name, speaking| Person {
+        let person = |id: &str, name, local| Person {
             name,
             color: crate::view::avatar_color(id),
-            speaking,
+            speaking: if local {
+                call.local_speaking()
+            } else {
+                call.audible(id)
+            },
+            badges: crate::view::audio_badges(call, id, local),
         };
-        let mut people = vec![person(&own, user.username.clone(), call.local_speaking())];
+        let mut people = vec![person(&own, user.username.clone(), true)];
         people.extend(
             call.participants()
                 .iter()
                 .filter(|id| {
                     *id != &own && !id.starts_with(relay_media_server::video::SHARE_AUDIO_PREFIX)
                 })
-                .map(|id| person(id, app.participant_name(id), call.audible(id))),
+                .map(|id| person(id, app.participant_name(id), false)),
         );
         let more = people.len().saturating_sub(MAX_PEOPLE);
         if more > 0 {
-            people.sort_by_key(|person| !person.speaking);
+            // Keep the local indicators visible even when eight others are speaking.
+            let pinned = usize::from(call.muted || call.deafened);
+            people[pinned..].sort_by_key(|person| !person.speaking);
             people.truncate(MAX_PEOPLE);
         }
         let cameras = call

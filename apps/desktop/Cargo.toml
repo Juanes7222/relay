@@ -38,6 +38,7 @@ reqwest.workspace = true
 ring.workspace = true
 rustls.workspace = true
 semver = "1"
+swash = { version = "0.2", default-features = false, features = ["render", "std"] }
 tray-icon = { version = "0.29", default-features = false }
 windows-capture = "2.0.1"
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }

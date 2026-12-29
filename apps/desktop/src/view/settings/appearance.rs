@@ -180,16 +180,19 @@ fn overlay_preview(prefs: &crate::overlay::OverlayPreferences) -> View<'static> 
     let right = matches!(prefs.corner, Corner::TopRight | Corner::BottomRight);
     let top = matches!(prefs.corner, Corner::TopRight | Corner::TopLeft);
     let speaker = |label: &'static str, voice| {
-        let mut person = row![
+        let person = row![
             art::avatar(label, 16.),
             text(label).size(11).font(MEDIUM).color(NIGHT.title)
         ]
         .align_y(Alignment::Center)
         .spacing(5);
         if voice {
-            person = person.push(icon(AUDIO_LINES).size(12).color(NIGHT.live));
+            person.push(icon(AUDIO_LINES).size(12).color(NIGHT.live))
+        } else {
+            person
+                .push(icon(MIC_OFF).size(12).color(NIGHT.danger))
+                .push(icon(HEADPHONE_OFF).size(12).color(NIGHT.danger))
         }
-        person
     };
     let mut people = column![speaker("Luna", true), speaker("Mira", false)].spacing(5);
     if prefs.cameras && prefs.enabled {

@@ -2960,6 +2960,28 @@ mod tests {
     }
 
     #[test]
+    fn voice_badges_follow_mute_and_deafen_independently() {
+        use crate::view::{HEADPHONE_OFF, MIC_OFF, VOLUME_X, audio_badges};
+
+        let mut app = voice_room();
+        let own = app.account.as_ref().unwrap().profile.user.id.to_string();
+        let local = |app: &App| audio_badges(app.call.as_ref().unwrap(), &own, true);
+        assert_eq!(local(&app), [None, None]);
+        drop(app.update(Message::Mute));
+        assert_eq!(local(&app), [Some(MIC_OFF), None]);
+        drop(app.update(Message::Deafen));
+        assert_eq!(local(&app), [Some(MIC_OFF), Some(HEADPHONE_OFF)]);
+        let call = app.call.as_mut().unwrap();
+        assert_eq!(audio_badges(call, "guest", false), [None, None]);
+        call.gains.insert("guest".into(), 0.);
+        assert_eq!(audio_badges(call, "guest", false), [Some(VOLUME_X), None]);
+        drop(app.update(Message::Mute));
+        assert_eq!(local(&app), [None, Some(HEADPHONE_OFF)]);
+        drop(app.update(Message::Deafen));
+        assert_eq!(local(&app), [None, None]);
+    }
+
+    #[test]
     fn identity_editing_keeps_drafts_local_and_scoped() {
         use identity::{Event, Target};
         let mut app = voice_room();

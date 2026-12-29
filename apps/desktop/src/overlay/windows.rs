@@ -5,6 +5,7 @@ pub(super) mod snap;
 use std::{io, mem, ptr, slice};
 
 use iced::{Color, widget::image::Handle};
+use swash::scale::{Render, ScaleContext, Source, image::Image};
 use windows_sys::{
     Win32::{
         Foundation::{HWND, POINT, RECT, SIZE},
@@ -284,10 +285,12 @@ struct Surface {
     bitmap: HBITMAP,
     font: HFONT,
     bits: *mut u32,
+    badges: Vec<(char, Image)>,
 }
 
 impl Surface {
     fn new(layout: &Layout) -> io::Result<Self> {
+        let badges = badge_masks(layout.display.scale(17))?;
         // The DC and its selected GDI objects are owned by this surface and the UI thread.
         unsafe {
             let dc = CreateCompatibleDC(ptr::null_mut());
@@ -300,6 +303,7 @@ impl Surface {
                 bitmap: ptr::null_mut(),
                 font: ptr::null_mut(),
                 bits: ptr::null_mut(),
+                badges,
             };
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -352,6 +356,7 @@ impl Surface {
         let length = width * layout.height as usize;
         let scale = |units| layout.display.scale(units);
         let mut labels = Vec::new();
+        let right = layout.width - scale(8);
         // The selected 32-bit, top-down DIB has a tightly packed row of u32s.
         // No GDI operations use its pixels while this mutable slice is live.
         let pixels = unsafe {
@@ -392,14 +397,27 @@ impl Surface {
                 .chars()
                 .next()
                 .map_or_else(String::new, |ch| ch.to_uppercase().collect());
-            labels.push((initial, scale(11), top, layout.row));
-            labels.push((person.name.clone(), scale(34), top, layout.row));
+            let mut end = right;
+            for glyph in person.badges.into_iter().rev().flatten() {
+                if let Some((_, mask)) = self.badges.iter().find(|(key, _)| *key == glyph) {
+                    paint_badge(row, width, end as usize, mask);
+                    end -= mask.placement.width as i32 + scale(5);
+                }
+            }
+            labels.push((initial, scale(11), scale(30), top, layout.row));
+            labels.push((person.name.clone(), scale(34), end, top, layout.row));
         }
         let mut y = scene.people.len() as i32 * (layout.row + layout.gap);
         if scene.more > 0 {
             let row = &mut pixels[y as usize * width..(y + layout.row) as usize * width];
             paint_row(row, width, 0xff37_3342, 0xff21_1e2b);
-            labels.push((format!("+{} in call", scene.more), scale(10), y, layout.row));
+            labels.push((
+                format!("+{} in call", scene.more),
+                scale(10),
+                right,
+                y,
+                layout.row,
+            ));
             y += layout.row + layout.gap;
         }
         for camera in &scene.cameras {
@@ -407,18 +425,18 @@ impl Surface {
             card.fill(0xff21_1e2b);
             let label = scale(22);
             paint_camera(&mut card[label as usize * width..], width, &camera.frame);
-            labels.push((camera.name.clone(), scale(10), y, label));
+            labels.push((camera.name.clone(), scale(10), right, y, label));
             y += layout.camera + layout.gap;
         }
         // GDI writes RGB text into opaque cards and may clear the corresponding alpha bytes.
         // Flush its batch before restoring alpha through the DIB pointer.
         unsafe {
-            for (name, x, y, height) in labels {
+            for (name, x, right, y, height) in labels {
                 let wide: Vec<_> = name.encode_utf16().collect();
                 let mut rect = RECT {
                     left: x,
                     top: y,
-                    right: layout.width - scale(8),
+                    right,
                     bottom: y + height,
                 };
                 DrawTextW(
@@ -450,6 +468,47 @@ impl Drop for Surface {
             if !self.font.is_null() {
                 DeleteObject(self.font);
             }
+        }
+    }
+}
+
+// Rasterize the bundled Lucide outlines once per surface, including after DPI changes.
+fn badge_masks(size: i32) -> io::Result<Vec<(char, Image)>> {
+    use crate::view::{HEADPHONE_OFF, MIC_OFF, VOLUME_X};
+    let font = swash::FontRef::from_index(include_bytes!("../../assets/lucide.ttf"), 0)
+        .ok_or_else(|| io::Error::other("Invalid overlay icon font"))?;
+    let mut context = ScaleContext::new();
+    let mut scaler = context.builder(font).size(size as f32).build();
+    let render = Render::new(&[Source::Outline]);
+    [MIC_OFF, HEADPHONE_OFF, VOLUME_X]
+        .into_iter()
+        .map(|glyph| {
+            let id = font.charmap().map(glyph);
+            let mask = render
+                .render(&mut scaler, id)
+                .filter(|mask| id != 0 && mask.placement.width > 0)
+                .ok_or_else(|| io::Error::other("Missing overlay audio icon"))?;
+            Ok((glyph, mask))
+        })
+        .collect()
+}
+
+fn paint_badge(row: &mut [u32], width: usize, right: usize, mask: &Image) {
+    let size = mask.placement.width as usize;
+    let left = right.saturating_sub(size);
+    let top = (row.len() / width).saturating_sub(mask.placement.height as usize) / 2;
+    for (line, coverage) in row
+        .chunks_exact_mut(width)
+        .skip(top)
+        .zip(mask.data.chunks_exact(size))
+    {
+        for (pixel, &alpha) in line.iter_mut().skip(left).zip(coverage) {
+            let [_, r, g, b] = pixel.to_be_bytes();
+            let mix = |base: u8, ink: u8| {
+                let a = u32::from(alpha);
+                ((u32::from(base) * (255 - a) + u32::from(ink) * a + 127) / 255) as u8
+            };
+            *pixel = u32::from_be_bytes([255, mix(r, 255), mix(g, 147), mix(b, 148)]);
         }
     }
 }
@@ -527,12 +586,81 @@ mod tests {
                 name: "Speaker".into(),
                 color: Color::WHITE,
                 speaking: true,
+                badges: [None; 2],
             }],
             cameras: vec![Camera {
                 name: "Camera".into(),
                 frame: Handle::from_rgba(1, 1, vec![25, 50, 75, 255]),
             }],
             more: 0,
+        }
+    }
+
+    #[test]
+    fn audio_badges_keep_their_space_beside_long_names() {
+        use crate::view::{HEADPHONE_OFF, MIC_OFF, VOLUME_X};
+
+        for dpi in [96, 144, 192] {
+            let display = Display {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+                dpi,
+            };
+            let mut scene = scene(Corner::TopRight);
+            scene.cameras.clear();
+            scene.people.clear();
+            for (name, badges) in [
+                ("Mira", [Some(MIC_OFF), None]),
+                ("Luna", [None, Some(HEADPHONE_OFF)]),
+                (
+                    "A very long username that needs truncation",
+                    [Some(MIC_OFF), Some(HEADPHONE_OFF)],
+                ),
+                ("Sam", [Some(VOLUME_X), None]),
+            ] {
+                scene.people.push(Person {
+                    name: name.into(),
+                    color: Color::from_rgb(0.63, 0.5, 0.95),
+                    speaking: false,
+                    badges,
+                });
+            }
+            let layout = Layout::new(&scene, display);
+            let mut surface = Surface::new(&layout).unwrap();
+            surface.paint(&scene, &layout);
+            let width = layout.width as usize;
+            // The surface owns the DIB and paint has flushed GDI.
+            let pixels =
+                unsafe { slice::from_raw_parts(surface.bits, width * layout.height as usize) };
+            let status = |index: usize| {
+                let y = index * (layout.row + layout.gap) as usize;
+                pixels[y * width..(y + layout.row as usize) * width]
+                    .chunks_exact(width)
+                    .flat_map(|line| &line[width - display.scale(26) as usize..])
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            let is_coral = |pixel: &u32| {
+                let [_, r, g, _] = pixel.to_be_bytes();
+                r > 180 && r > g.saturating_add(50)
+            };
+            for index in 0..4 {
+                assert!(status(index).iter().any(is_coral));
+            }
+            assert_ne!(status(0), status(1));
+            assert_eq!(status(1), status(2));
+            assert_ne!(status(0), status(3));
+            let first = 2 * (layout.row + layout.gap) as usize;
+            assert!(
+                pixels[first * width..(first + layout.row as usize) * width]
+                    .chunks_exact(width)
+                    .any(|line| line
+                        [width - display.scale(46) as usize..width - display.scale(26) as usize]
+                        .iter()
+                        .any(is_coral))
+            );
         }
     }
 

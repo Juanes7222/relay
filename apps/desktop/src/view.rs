@@ -39,7 +39,11 @@ use identity::avatar;
 use scenery::landscape;
 use settings::{manage, preferences, sessions};
 use style::*;
+#[cfg(any(windows, test))]
+pub(crate) use style::{HEADPHONE_OFF, MIC_OFF, VOLUME_X};
 pub use style::{palette_theme, theme};
+#[cfg(any(windows, test))]
+pub(crate) use voice::audio_badges;
 
 type View<'a> = Element<'a, Message>;
 
@@ -675,19 +679,23 @@ fn navigation(app: &App) -> View<'_> {
                     {
                         let mut participant = row![
                             avatar(app, id, 21.),
-                            quiet(member.display_name.as_ref().unwrap_or(&member.username))
+                            clipped_name(
+                                member.display_name.as_ref().unwrap_or(&member.username),
+                                13
+                            )
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center);
-                        let speaking = if member.user_id == account.profile.user.id {
+                        let local = member.user_id == account.profile.user.id;
+                        let speaking = if local {
                             call.local_speaking()
                         } else {
                             call.audible(id)
                         };
-                        if call.gains.get(id) == Some(&0.) {
-                            participant =
-                                participant.push(icon(VOLUME_X).size(14).style(text::danger));
-                        } else if speaking {
+                        for glyph in voice::audio_badges(call, id, local).into_iter().flatten() {
+                            participant = participant.push(voice::badge(glyph, 14));
+                        }
+                        if speaking {
                             participant =
                                 participant.push(icon(AUDIO_LINES).size(14).style(text::success));
                         }
