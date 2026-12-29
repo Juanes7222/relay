@@ -1,4 +1,6 @@
+mod discovery;
 mod group_voice;
+mod pictures;
 mod realtime;
 
 use axum::{
@@ -116,7 +118,9 @@ async fn request(
         "no-store"
     );
     let status = response.status();
-    let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
     let body = if bytes.is_empty() {
         Value::Null
     } else {

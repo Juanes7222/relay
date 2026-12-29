@@ -75,7 +75,7 @@ Desarrollar una aplicación de comunicación de escritorio que permita establece
 | Comunicación en tiempo real | El audio y vídeo tienen prioridad sobre tareas no críticas y no dependen de consultas periódicas a la API. |
 | Simplicidad operativa | Pocos procesos bien delimitados inicialmente; sin microservicios artificiales ni dependencias distribuidas innecesarias. |
 | Escalabilidad evolutiva | Salas y participantes independientes, estado explícito y asignación de sesiones multimedia a nodos. |
-| Privacidad y seguridad | Acceso por invitación, autenticación, autorización, comunicaciones cifradas y políticas de retención. |
+| Privacidad y seguridad | Acceso por invitación a comunidades privadas, autenticación, autorización, comunicaciones cifradas y políticas de retención. |
 | Portabilidad | Protocolos estándar, configuración externa y ausencia de acoplamiento obligatorio a un proveedor. |
 | Modularidad | La interfaz gráfica, el procesamiento multimedia, la red y el dominio no dependen innecesariamente entre sí. |
 
@@ -88,7 +88,8 @@ La primera versión permitirá que un grupo privado se autentique, entre a una c
 | Área | Funcionalidades |
 |---|---|
 | Identidad y acceso | Cuentas, inicio y cierre de sesión, invitaciones restringidas, nombres de usuario y gestión de sesiones. |
-| Comunidades | Creación de comunidades privadas, miembros, canales de texto y salas de voz. |
+| Comunidades | Comunidades privadas por defecto, publicación voluntaria, búsqueda de comunidades públicas, miembros, canales de texto y salas de voz. |
+| Amigos | Búsqueda por nombre de usuario exacto y solicitudes de amistad entre cuentas de la misma instancia. |
 | Permisos | Propietario, administrador y miembro; permisos de acceso a canales y expulsión de participantes. |
 | Chat | Envío de mensajes en tiempo real, historial paginado, confirmación de envío y recuperación tras reconexión. |
 | Voz | Entrada y salida de salas grupales, selección de dispositivos, silenciamiento, control de volumen individual, detección de actividad de voz y Push-to-Talk. |
@@ -386,7 +387,7 @@ Los comandos de creación de mensajes utilizarán identificadores de idempotenci
 
 ## 9. Seguridad y privacidad
 
-- Registro por invitación y permisos comprobados en el servidor para cada comunidad y canal.
+- La instancia puede habilitar el registro con una identidad federada verificada. El registro y el acceso a comunidades son operaciones independientes. Las comunidades privadas conservan el acceso por invitación y los permisos se verifican en el servidor para cada comunidad y canal.
 - Contraseñas protegidas con un algoritmo moderno de derivación como Argon2id, o un mecanismo de identidad equivalente debidamente validado.
 - Sesiones revocables, expiración de credenciales y almacenamiento seguro de tokens en el cliente.
 - TLS para la API y WebSocket; DTLS-SRTP para los medios WebRTC.
@@ -457,7 +458,7 @@ Se aplicarán principios de Clean Code, nombres descriptivos, errores tipados en
 | 3. Motor de voz grupal | SFU, señalización, autorización, GCC, pacing, jitter buffer adaptativo, PLC/FEC, DSP, control individual y métricas. | Llamadas grupales con ingreso y salida dinámica; recuperación de cortes y pruebas de carga. |
 | 4. Escritorio utilizable | Iced, SQLite local, ajustes, dispositivos, Push-to-Talk, mute, bandeja, diagnóstico básico y reconexión. | Un grupo privado puede usar texto y voz regularmente, incluyendo fallos comunes de red/dispositivo. |
 | 5. Vídeo y pantalla | Captura y codificación por hardware, audio por proceso, recuperación de pérdidas, perfiles de contenido, adaptación y límites de recursos. | Captura con fuente/calidad configurable, degradación controlada y métricas de rendimiento bajo carga. |
-| 5.1. Federated identity and external accounts | Invitation-only passwordless registration, provider sign-in, account linking, and optional profile import. | Discord, Google, Steam, and configured OpenID Connect providers resolve to independent Relay accounts and revocable Relay sessions. See the [federated identity guide](docs/federated-identity.md). |
+| 5.1. Federated identity and external accounts | Passwordless registration, provider sign-in, account linking, and optional profile import. The operator can enable open federated registration. | Discord, Google, Steam, and configured OpenID Connect providers resolve to independent Relay accounts and revocable Relay sessions. See the [federated identity guide](docs/federated-identity.md). |
 | 6. Estabilización | Seguridad, backups, empaquetado, firma de artefactos, actualizaciones, profiling, accesibilidad, diagnóstico y pruebas prolongadas. | Primera versión estable, medible, distribuible y reproducible. |
 | 7. Evolución | E2EE, modo gaming avanzado, plataformas adicionales y escalado según demanda. | Ampliaciones compatibles con los límites existentes y con criterios de aceptación propios. |
 

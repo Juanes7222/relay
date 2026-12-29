@@ -13,8 +13,8 @@ use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use relay_protocol::v1::{
-    ClientHello, CreateText, Envelope, MAX_REALTIME_BYTES, MAX_TEXT_BYTES, PROTOCOL_MAJOR,
-    ReadTextHistory, SubscribeText, UnsubscribeText, envelope::Payload,
+    ClientHello, CreateText, Envelope, InvokeSlashCommand, MAX_REALTIME_BYTES, MAX_TEXT_BYTES,
+    PROTOCOL_MAJOR, ReadTextHistory, SubscribeText, UnsubscribeText, envelope::Payload,
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -150,6 +150,25 @@ impl Client {
             channel_id: channel.to_string(),
             client_message_id: key.to_string(),
             text,
+        }))
+    }
+
+    /// Submit a slash command from the channel's catalog. Retry with the same key and argument.
+    pub fn invoke_slash(
+        &self,
+        channel: Uuid,
+        key: Uuid,
+        name: String,
+        argument: String,
+    ) -> Result<Uuid, SubmitError> {
+        if name.len() > 32 || argument.len() > relay_protocol::control::MAX_SLASH_ARGUMENT_BYTES {
+            return Err(SubmitError::TextTooLarge);
+        }
+        self.submit(Payload::InvokeSlashCommand(InvokeSlashCommand {
+            channel_id: channel.to_string(),
+            client_message_id: key.to_string(),
+            name,
+            argument,
         }))
     }
 

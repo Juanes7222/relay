@@ -21,6 +21,9 @@ pub(crate) fn initialize_tls() {
 pub struct User {
     pub id: Uuid,
     pub username: String,
+    pub display_name: Option<String>,
+    pub picture_id: Option<Uuid>,
+    pub banner_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,7 +83,29 @@ impl std::fmt::Display for Kind {
 pub struct Community {
     pub id: Uuid,
     pub name: String,
+    pub description: Option<String>,
+    pub picture_id: Option<Uuid>,
+    pub banner_id: Option<Uuid>,
     pub role: Role,
+    #[serde(default)]
+    pub is_public: bool,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct PublicCommunity {
+    pub id: Uuid,
+    pub name: String,
+    pub joined: bool,
+    pub description: Option<String>,
+    pub picture_id: Option<Uuid>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Friend {
+    pub id: Uuid,
+    pub username: String,
+    pub incoming: bool,
+    pub accepted: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,6 +121,8 @@ pub struct Channel {
 pub struct Member {
     pub user_id: Uuid,
     pub username: String,
+    pub display_name: Option<String>,
+    pub picture_id: Option<Uuid>,
     pub role: Role,
 }
 
@@ -107,7 +134,7 @@ pub struct Invitation {
     pub token: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Page<T> {
     pub items: Vec<T>,
     pub next: Option<Uuid>,
@@ -198,6 +225,15 @@ impl Control {
         token: Option<&str>,
         body: Option<Value>,
     ) -> Result<T, Error> {
+        let limit = if method == Method::GET && path.starts_with("pictures/") {
+            if path.ends_with("/motion") {
+                4 * 1024 * 1024
+            } else {
+                540 * 1024
+            }
+        } else {
+            MAX_RESPONSE
+        };
         let endpoint = self
             .base
             .join(&format!("/api/v1/{path}"))
@@ -213,7 +249,7 @@ impl Control {
         let status = response.status();
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
-            if bytes.len() + chunk.len() > MAX_RESPONSE {
+            if bytes.len() + chunk.len() > limit {
                 return Err(Error::Response);
             }
             bytes.extend_from_slice(&chunk);
@@ -236,6 +272,37 @@ impl Control {
         }
         serde_json::from_slice(if bytes.is_empty() { b"null" } else { &bytes })
             .map_err(|_| Error::Response)
+    }
+
+    pub async fn find_user(&self, token: &str, username: &str) -> Result<Option<User>, Error> {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("q", username)
+            .finish();
+        self.send(
+            Method::GET,
+            &format!("directory/users?{query}"),
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn find_communities(
+        &self,
+        token: &str,
+        name: &str,
+        after: Option<Uuid>,
+    ) -> Result<Page<PublicCommunity>, Error> {
+        let query = {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("q", name);
+            if let Some(after) = after {
+                query.append_pair("after", &after.to_string());
+            }
+            query.finish()
+        };
+        let path = format!("directory/communities?{query}");
+        self.send(Method::GET, &path, Some(token), None).await
     }
 
     pub async fn pages<T: DeserializeOwned>(

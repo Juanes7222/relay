@@ -114,40 +114,47 @@ pub(super) fn layer<'a>(app: &App, page: View<'a>) -> View<'a> {
     layers.into()
 }
 
-fn item(glyph: char, label: &str, action: Message) -> View<'static> {
-    button(
-        row![
-            icon(glyph).size(16).width(20),
-            text(label.to_owned()).size(14).font(MEDIUM)
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+fn item(app: &App, glyph: char, label: &str, action: Message) -> View<'static> {
+    control(
+        app,
+        button(
+            row![
+                icon(glyph).size(16).width(20),
+                text(label.to_owned()).size(14).font(MEDIUM)
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .width(Fill)
+        .height(36)
+        .padding([8, 10])
+        .on_press(Message::MenuAction(Box::new(action))),
+        Tone::Menu,
+        Effect::Navigation,
     )
-    .width(Fill)
-    .height(36)
-    .padding([8, 10])
-    .style(paint(Tone::Menu))
-    .on_press(Message::MenuAction(Box::new(action)))
-    .into()
 }
 
 fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
     let account = app.account.as_ref()?;
+    let item = |glyph, label, action| item(app, glyph, label, action);
     let mut items = Vec::new();
     let mut extra = 0.;
     match target {
         MenuTarget::Message(seq) => {
             let line = app.chat.lines.get(&seq)?;
+            let username = app
+                .member(&line.author_id)
+                .map_or(&line.author, |m| &m.username);
             items.push(item(COPY, "Copy message", Message::Copy(line.body.clone())));
             items.push(item(
                 USER_ROUND,
                 "Copy username",
-                Message::Copy(line.author.clone()),
+                Message::Copy(username.clone()),
             ));
             items.push(item(
                 SEARCH,
                 "Search by author",
-                Message::FindAuthor(line.author.clone()),
+                Message::FindAuthor(username.clone()),
             ));
         }
         MenuTarget::Channel(id) => {
@@ -182,7 +189,7 @@ fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
             items.push(
                 container(
                     row![
-                        avatar(&id, 26.),
+                        avatar(app, &id, 26.),
                         heading(username, 15)
                             .width(Fill)
                             .wrapping(text::Wrapping::None)

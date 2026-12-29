@@ -43,7 +43,7 @@ pub enum ViewData {
 pub enum Change {
     CreateCommunity(String),
     Redeem(String),
-    RenameCommunity(Uuid, String),
+    CommunityVisibility(Uuid, bool),
     SaveChannel(Uuid, Option<Uuid>, String, Kind, Role),
     DeleteChannel(Uuid, Uuid),
     Role(Uuid, Uuid, Role),
@@ -87,10 +87,10 @@ pub async fn change(api: Control, token: String, change: Change) -> Result<ViewD
             "invitations/redeem".into(),
             Some(json!({"token": token})),
         ),
-        Change::RenameCommunity(id, name) => (
+        Change::CommunityVisibility(id, is_public) => (
             M::PUT,
-            format!("communities/{id}"),
-            Some(json!({"name": name})),
+            format!("communities/{id}/visibility"),
+            Some(json!({"is_public": is_public})),
         ),
         Change::SaveChannel(community, Some(channel), name, _, role) => (
             M::PUT,

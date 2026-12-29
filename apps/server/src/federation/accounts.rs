@@ -5,13 +5,13 @@ use axum::{
     routing::{delete, get, put},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Acquire, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{
     api::{App, Body, Ids},
     error::{ApiError, Result},
-    identity::{Actor, User, confirm_session, start_session},
+    identity::{Actor, confirm_session, start_session},
     invitations,
 };
 
@@ -88,6 +88,10 @@ struct PublicAccount {
 #[derive(Serialize)]
 struct PublicProfile {
     id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picture_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    banner_id: Option<Uuid>,
     username: String,
     #[serde(flatten)]
     profile: Profile,
@@ -131,11 +135,7 @@ pub(super) async fn login(
     .ok_or(ApiError::Invalid("external_identity_unlinked"))?;
     lock_user(connection, user).await?;
     verify_link(connection, user, authority, subject).await?;
-    let username = sqlx::query_scalar("SELECT username FROM relay.users WHERE id = $1")
-        .bind(user)
-        .fetch_one(&mut *connection)
-        .await?;
-    let login = start_session(connection, User { id: user, username }).await?;
+    let login = start_session(connection, user).await?;
     Ok((Completed::SignedIn { login }, user))
 }
 
@@ -145,10 +145,10 @@ pub(super) async fn register(
     subject: &str,
 ) -> Result<(Completed, Uuid)> {
     let username = attempt.username.ok_or(ApiError::Internal)?;
-    let digest: [u8; 32] = attempt
+    let digest: Option<[u8; 32]> = attempt
         .invitation_hash
-        .ok_or(ApiError::Internal)?
-        .try_into()
+        .map(TryInto::try_into)
+        .transpose()
         .map_err(|_| ApiError::Internal)?;
     let associated: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM relay.external_accounts WHERE authority = $1 AND subject = $2)",
@@ -161,11 +161,49 @@ pub(super) async fn register(
         .fetch_one(&mut *connection)
         .await?;
     link(connection, user, &attempt.authority, subject, true).await?;
-    if let Some(community) = invitations::redeem(connection, &digest, user, false).await? {
+    if let Some(digest) = digest
+        && let Some(community) = invitations::redeem(connection, &digest, user, false).await?
+    {
         invitations::add_member(connection, community, user).await?;
     }
-    let login = start_session(connection, User { id: user, username }).await?;
+    let login = start_session(connection, user).await?;
     Ok((Completed::SignedIn { login }, user))
+}
+
+pub(super) async fn sign_in_or_register(
+    connection: &mut PgConnection,
+    mut attempt: Completion,
+    subject: &str,
+    open_registration: bool,
+) -> Result<(Completed, Uuid)> {
+    match login(connection, &attempt.authority, subject).await {
+        Err(ApiError::Invalid("external_identity_unlinked")) => {}
+        result => return result,
+    }
+    if !open_registration && attempt.invitation_hash.is_none() {
+        return Err(ApiError::Invalid("invitation_required"));
+    }
+    attempt.username = Some(format!(
+        "relay_{}",
+        &Uuid::new_v4().simple().to_string()[..24]
+    ));
+    let authority = attempt.authority.clone();
+    let mut registration = connection.begin().await?;
+    match register(&mut registration, attempt, subject).await {
+        Err(ApiError::Conflict("external_identity_in_use")) => {
+            // Another attempt registered the same verified identity while this one was in flight.
+            registration.rollback().await?;
+            login(connection, &authority, subject).await
+        }
+        result => {
+            if result.is_ok() {
+                registration.commit().await?;
+            } else {
+                registration.rollback().await?;
+            }
+            result
+        }
+    }
 }
 
 pub(super) async fn link(
@@ -478,8 +516,8 @@ async fn public_profile(
     actor: Actor,
     Ids(user): Ids<Uuid>,
 ) -> Result<Json<PublicProfile>> {
-    let (username, display_name, avatar_url) = sqlx::query_as(
-        "SELECT u.username, u.display_name, u.avatar_url FROM relay.users u WHERE u.id = $1
+    let (username, display_name, avatar_url, picture_id, banner_id) = sqlx::query_as(
+        "SELECT u.username, u.display_name, u.avatar_url, u.picture_id, u.banner_id FROM relay.users u WHERE u.id = $1
            AND (u.id = $2 OR EXISTS (SELECT 1 FROM relay.memberships viewer
                JOIN relay.memberships owner ON owner.community_id = viewer.community_id
                WHERE viewer.user_id = $2 AND owner.user_id = u.id))",
@@ -505,6 +543,8 @@ async fn public_profile(
         .collect();
     Ok(Json(PublicProfile {
         id: user,
+        picture_id,
+        banner_id,
         username,
         profile: Profile {
             display_name,

@@ -3,6 +3,95 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Identity thumbnails are tightly packed, row-major RGBA8 pixels.
+pub const PICTURE_SIDE: u32 = 128;
+/// Decoded length of a single identity thumbnail.
+pub const PICTURE_BYTES: usize = (PICTURE_SIDE * PICTURE_SIDE * 4) as usize;
+
+pub const BANNER_WIDTH: u32 = 540;
+pub const BANNER_HEIGHT: u32 = 180;
+pub const BANNER_BYTES: usize = (BANNER_WIDTH * BANNER_HEIGHT * 4) as usize;
+pub const LOOP_FRAMES: usize = 30;
+pub const FRAME_MS: u32 = 100;
+pub const AVATAR_FRAME: (u32, u32) = (96, 96);
+pub const BANNER_FRAME: (u32, u32) = (240, 80);
+pub const MAX_IDENTITY_BODY: usize = 6 * 1024 * 1024;
+
+/// Allow for the zlib envelope and worst-case expansion of incompressible input.
+pub const fn loop_limit(banner: bool) -> usize {
+    let (w, h) = if banner { BANNER_FRAME } else { AVATAR_FRAME };
+    (w * h * 4) as usize * LOOP_FRAMES + 16384
+}
+
+/// A single bounded zlib stream. Reject truncation, trailing bytes, partial frames
+/// and output larger than the advertised loop budget before creating image handles.
+pub fn unpack_loop(bytes: &[u8], banner: bool) -> Option<Vec<u8>> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    if bytes.len() > loop_limit(banner) {
+        return None;
+    }
+    let (width, height) = if banner { BANNER_FRAME } else { AVATAR_FRAME };
+    let stride = (width * height * 4) as usize;
+    let mut data = vec![0; stride * LOOP_FRAMES + 1];
+    let mut decoder = Decompress::new(true);
+    let status = decoder
+        .decompress(bytes, &mut data, FlushDecompress::Finish)
+        .ok()?;
+    let length = decoder.total_out() as usize;
+    if status != Status::StreamEnd
+        || decoder.total_in() != bytes.len() as u64
+        || !length.is_multiple_of(stride)
+        || !(2..=LOOP_FRAMES).contains(&(length / stride))
+    {
+        return None;
+    }
+    data.truncate(length);
+    Some(data)
+}
+
+pub const MAX_SLASH_ARGUMENT_BYTES: usize = 1024;
+
+pub fn valid_slash_name(name: &str) -> bool {
+    name.len() <= 32
+        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlashArgument {
+    None,
+    Text,
+    Sides,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: String,
+    pub argument: SlashArgument,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlashSettings<R> {
+    pub description: String,
+    pub response: Option<String>,
+    pub minimum_role: R,
+    pub channel_id: Option<Uuid>,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ManagedSlashCommand<R> {
+    pub name: String,
+    pub built_in: bool,
+    pub customized: bool,
+    pub settings: SlashSettings<R>,
+}
+
 /// The room identifier is the voice channel ID. Present the token as a bearer credential.
 #[derive(Deserialize, Serialize)]
 pub struct VoiceGrant {

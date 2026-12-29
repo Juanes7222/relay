@@ -107,6 +107,16 @@ impl SettingsStore {
         Ok(())
     }
 
+    pub async fn update_profile(&self, profile: &Profile) -> Result<()> {
+        // A profile edit must never opt a temporary session into persistent login.
+        sqlx::query("UPDATE desktop_state SET profile=? WHERE id=1 AND json_extract(profile, '$.session.id')=?")
+            .bind(serde_json::to_string(profile)?)
+            .bind(profile.session.id.to_string())
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
     pub async fn catalog(&self, scope: &Scope) -> Result<Catalog> {
         let data: Option<String> =
             sqlx::query_scalar("SELECT data FROM channel_catalog WHERE origin=? AND account=?")
@@ -386,6 +396,30 @@ mod tests {
             body: "Local test message".into(),
             unix_ms: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn identity_edits_only_update_the_remembered_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open_in(dir.path()).await.unwrap();
+        let mut profile: Profile = serde_json::from_value(serde_json::json!({
+            "origin":"https://example.org", "voice_origin":"wss://example.org",
+            "user":{"id":Uuid::new_v4(), "username":"old"},
+            "session":{"id":Uuid::new_v4(), "expires_at":900}
+        }))
+        .unwrap();
+        store.update_profile(&profile).await.unwrap();
+        assert!(store.restore_profile().await.unwrap().is_none());
+        store.save_profile(Some(&profile)).await.unwrap();
+        profile.user.username = "updated".into();
+        profile.user.picture_id = Some(Uuid::new_v4());
+        store.update_profile(&profile).await.unwrap();
+        profile.session.id = Uuid::new_v4();
+        profile.user.username = "unrelated".into();
+        store.update_profile(&profile).await.unwrap();
+        let saved = store.restore_profile().await.unwrap().unwrap();
+        assert_eq!(saved.user.username, "updated");
+        assert_eq!(saved.user.picture_id, profile.user.picture_id);
     }
 
     #[tokio::test]

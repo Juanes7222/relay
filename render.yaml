@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: relay-pilot
+    runtime: docker
+    plan: free
+    region: ohio
+    numInstances: 1
+    healthCheckPath: /health/ready
+    autoDeployTrigger: "off"
+    envVars:
+      - key: RELAY_DATABASE_URL
+        sync: false
+      - key: PGSSLROOTCERT
+        value: /etc/secrets/supabase-ca.crt
+      - key: RELAY_LEGACY_REGISTRATION
+        value: "true"

@@ -12,6 +12,12 @@ pub enum Command {
     Select(Option<(Uuid, Option<u64>)>),
     Older(Uuid, u64),
     Send(Pending),
+    InvokeSlash {
+        channel: Uuid,
+        key: Uuid,
+        name: String,
+        argument: String,
+    },
 }
 
 #[derive(Clone)]
@@ -20,6 +26,7 @@ pub enum Event {
     Protocol(Envelope),
     Submitted { key: Uuid, request: Uuid },
     Deferred { key: Uuid },
+    SlashSubmitted { key: Uuid, request: Option<Uuid> },
     CommandFailed,
 }
 
@@ -85,6 +92,9 @@ async fn run(
                         Ok(request) => Event::Submitted { key: message.key, request },
                         Err(_) => Event::Deferred { key: message.key },
                     })
+                }
+                Some(Command::InvokeSlash { channel, key, name, argument }) => {
+                    Some(Event::SlashSubmitted { key, request: client.invoke_slash(channel, key, name, argument).ok() })
                 }
                 None => break,
             },

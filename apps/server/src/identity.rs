@@ -32,7 +32,6 @@ pub(crate) fn routes() -> Router<App> {
 pub(crate) struct Actor {
     pub(crate) user_id: Uuid,
     pub(crate) session_id: Uuid,
-    username: String,
 }
 
 impl FromRequestParts<App> for Actor {
@@ -41,8 +40,8 @@ impl FromRequestParts<App> for Actor {
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self> {
         let digest = token_hash(bearer(&parts.headers)?).ok_or(ApiError::Unauthorized)?;
         sqlx::query_as(
-            "SELECT s.user_id, s.id AS session_id, u.username
-             FROM relay.sessions s JOIN relay.users u ON u.id = s.user_id
+            "SELECT s.user_id, s.id AS session_id
+             FROM relay.sessions s
              WHERE s.token_hash = $1 AND s.expires_at > now()",
         )
         .bind(digest.as_slice())
@@ -52,10 +51,19 @@ impl FromRequestParts<App> for Actor {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, sqlx::FromRow)]
 pub(crate) struct User {
     pub(crate) id: Uuid,
     pub(crate) username: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    picture_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    banner_id: Option<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -123,14 +131,7 @@ async fn register(
     if let Some(community_id) = invitations::redeem(&mut tx, &invitation, user_id, false).await? {
         invitations::add_member(&mut tx, community_id, user_id).await?;
     }
-    let response = start_session(
-        &mut tx,
-        User {
-            id: user_id,
-            username,
-        },
-    )
-    .await?;
+    let response = start_session(&mut tx, user_id).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(response)))
 }
@@ -158,7 +159,10 @@ async fn login(State(app): State<App>, Body(input): Body<Credentials>) -> Result
     };
     let mut tx = app.pool.begin().await?;
     lock_password(&mut tx, id, &hash).await?;
-    let session = start_session(&mut tx, User { id, username }).await?;
+    let session = start_session(&mut tx, id).await?;
+    if session.user.username != username {
+        return Err(ApiError::Unauthorized);
+    }
     tx.commit().await?;
     Ok(Json(session))
 }
@@ -175,7 +179,8 @@ async fn lock_password(connection: &mut PgConnection, user: Uuid, expected: &str
     Ok(())
 }
 
-pub(crate) async fn start_session(connection: &mut PgConnection, user: User) -> Result<Login> {
+pub(crate) async fn start_session(connection: &mut PgConnection, id: Uuid) -> Result<Login> {
+    let user = load_user(connection, id).await?;
     let (token, digest) = new_token()?;
     let session = sqlx::query_as(
         "INSERT INTO relay.sessions (user_id, token_hash, expires_at, identity_verified_at)
@@ -309,11 +314,18 @@ pub(crate) async fn mark_verified(connection: &mut PgConnection, session: Uuid) 
     Ok(())
 }
 
-async fn me(actor: Actor) -> Json<User> {
-    Json(User {
-        id: actor.user_id,
-        username: actor.username,
-    })
+async fn load_user(connection: &mut PgConnection, id: Uuid) -> Result<User> {
+    Ok(sqlx::query_as(
+        "SELECT id, username, display_name, picture_id, banner_id FROM relay.users WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(connection)
+    .await?)
+}
+
+async fn me(State(app): State<App>, actor: Actor) -> Result<Json<User>> {
+    let mut connection = app.pool.acquire().await?;
+    Ok(Json(load_user(&mut connection, actor.user_id).await?))
 }
 
 #[derive(Serialize)]

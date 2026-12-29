@@ -1,7 +1,7 @@
 use iced::{
     Background, Border, Color, Font, Theme, color, font,
     theme::Palette,
-    widget::{button, container, text, text_input},
+    widget::{button, checkbox, container, text, text_input},
 };
 
 use super::{App, Message};
@@ -33,10 +33,20 @@ pub const MIC_OFF: char = '\u{e119}';
 pub const HEADPHONES: char = '\u{e0f1}';
 pub const HEADPHONE_OFF: char = '\u{e629}';
 pub const PHONE_OFF: char = '\u{e138}';
-pub const ARROW_UP: char = '\u{e04a}';
 pub const CHEVRON_DOWN: char = '\u{e06d}';
 pub const AUDIO_LINES: char = '\u{e55a}';
 pub const LOG_OUT: char = '\u{e10e}';
+pub const VIDEO: char = '\u{e1a5}';
+pub const APP_WINDOW: char = '\u{e426}';
+pub const MAXIMIZE: char = '\u{e112}';
+pub const MINIMIZE: char = '\u{e11a}';
+pub const REFRESH_CW: char = '\u{e145}';
+pub const MONITOR_UP: char = '\u{e422}';
+pub const PLAY: char = '\u{e13c}';
+pub const CHEVRON_LEFT: char = '\u{e06e}';
+pub const CHEVRON_RIGHT: char = '\u{e06f}';
+pub const ARROW_LEFT: char = '\u{e048}';
+pub const EYE: char = '\u{e0ba}';
 pub const MONITOR: char = '\u{e11d}';
 pub const ACTIVITY: char = '\u{e038}';
 pub const CLOUD_OFF: char = '\u{e08d}';
@@ -105,13 +115,13 @@ pub fn colors(theme: &Theme) -> Colors {
 }
 
 pub fn theme(app: &App) -> Theme {
-    let c = if app.prefs.dark { NIGHT } else { DAY };
+    palette_theme(app.prefs.dark)
+}
+
+pub fn palette_theme(dark: bool) -> Theme {
+    let c = if dark { NIGHT } else { DAY };
     Theme::custom(
-        if app.prefs.dark {
-            "Relay Dusk"
-        } else {
-            "Relay Dawn"
-        },
+        if dark { "Relay Dusk" } else { "Relay Dawn" },
         Palette {
             background: c.base,
             text: c.body,
@@ -135,6 +145,55 @@ pub fn plate(theme: &Theme) -> container::Style {
     surface(colors(theme).raised, 14.0)
 }
 
+pub(super) fn session_checkbox(theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let c = colors(theme);
+    let mut style = checkbox::primary(theme, status);
+    style.border = style.border.rounded(5);
+    style.text_color = Some(c.body);
+    match status {
+        checkbox::Status::Active { is_checked: true }
+        | checkbox::Status::Hovered { is_checked: true } => {
+            let fill = if matches!(status, checkbox::Status::Hovered { .. }) {
+                color!(0xffa668)
+            } else {
+                NIGHT.accent
+            };
+            style.background = fill.into();
+            style.border.color = fill;
+            style.icon_color = color!(0x402030);
+        }
+        checkbox::Status::Active { is_checked: false } => style.border.color = c.muted,
+        _ => {}
+    }
+    style
+}
+
+pub(super) fn provider_button(theme: &Theme, status: button::Status) -> button::Style {
+    let c = colors(theme);
+    let (background, edge) = match status {
+        button::Status::Active if c.base == DAY.base => (Color::WHITE, color!(0xd6d2d7)),
+        button::Status::Active => (c.raised, color!(0x494955)),
+        button::Status::Hovered => (c.raised, c.muted),
+        button::Status::Pressed => (c.hover, c.muted),
+        button::Status::Disabled => (c.raised, c.line),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: if status == button::Status::Disabled {
+            c.muted
+        } else {
+            c.title
+        },
+        border: Border::default().rounded(11).width(1).color(edge),
+        shadow: iced::Shadow {
+            color: Color::BLACK.scale_alpha(0.05),
+            offset: iced::Vector::new(0., 2.),
+            blur_radius: 4.,
+        },
+        ..Default::default()
+    }
+}
+
 pub fn heading(label: impl Into<String>, size: u32) -> text::Text<'static> {
     text(label.into())
         .font(MEDIUM)
@@ -150,7 +209,7 @@ pub fn quiet<'a>(label: impl Into<String>) -> text::Text<'a> {
     })
 }
 
-pub fn icon(glyph: char) -> text::Text<'static> {
+pub fn icon<'a>(glyph: char) -> text::Text<'a> {
     text(glyph.to_string()).font(ICONS).size(17).center()
 }
 
@@ -249,6 +308,39 @@ pub fn paint(tone: Tone) -> impl Fn(&Theme, button::Status) -> button::Style {
     }
 }
 
+pub(super) fn send_button(theme: &Theme, state: button::Status) -> button::Style {
+    let c = colors(theme);
+    let mut style = button::Style {
+        border: Border::default().rounded(14),
+        text_color: color!(0x342134),
+        ..Default::default()
+    };
+    if state == button::Status::Disabled {
+        style.background = Some(c.hover.into());
+        style.text_color = c.muted;
+        return style;
+    }
+    let (coral, amber) = match state {
+        button::Status::Hovered => (color!(0xff9282), color!(0xffd28c)),
+        button::Status::Pressed => (color!(0xf67567), color!(0xffad63)),
+        _ => (color!(0xff817b), color!(0xffc580)),
+    };
+    style.background = Some(
+        iced::gradient::Linear::new(iced::Radians(0.85))
+            .add_stop(0., coral)
+            .add_stop(1., amber)
+            .into(),
+    );
+    if state != button::Status::Pressed {
+        style.shadow = iced::Shadow {
+            color: color!(0xe06945).scale_alpha(0.19),
+            offset: iced::Vector::new(0., 2.),
+            blur_radius: 5.,
+        };
+    }
+    style
+}
+
 pub fn command<'a>(label: impl Into<String>, action: Message) -> button::Button<'a, Message> {
     button(text(label.into()).font(MEDIUM).size(14))
         .padding([9, 13])
@@ -264,4 +356,85 @@ pub fn primary<'a>(
         .padding([10, 15])
         .on_press_maybe(action)
         .style(paint(Tone::Primary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::{
+        Rectangle, Renderer, Size,
+        advanced::{
+            Layout, graphics,
+            layout::Limits,
+            renderer::{self, Headless, Renderer as _},
+            widget::Tree,
+        },
+        mouse,
+    };
+
+    #[test]
+    fn toolbar_icons_are_centered_by_their_visible_bounds() {
+        graphics::text::font_system()
+            .write()
+            .unwrap()
+            .load_font(include_bytes!("../../assets/lucide.ttf").as_slice().into());
+        let mut renderer = Renderer::new(Font::DEFAULT, 16.into());
+        let size = Size::new(36., 36.);
+        let area = Rectangle::with_size(size);
+        for glyph in [
+            MIC,
+            MIC_OFF,
+            HEADPHONES,
+            HEADPHONE_OFF,
+            KEYBOARD,
+            SETTINGS_2,
+            PLUS,
+            X,
+            MONITOR_UP,
+            VIDEO,
+            REFRESH_CW,
+            ARROW_LEFT,
+            CHEVRON_LEFT,
+            CHEVRON_RIGHT,
+            APP_WINDOW,
+            EYE,
+            MAXIMIZE,
+            MINIMIZE,
+            VOLUME_2,
+            VOLUME_X,
+        ] {
+            let mut view: crate::view::View<'_> = icon(glyph).size(18).width(36).height(36).into();
+            let widget = view.as_widget_mut();
+            let mut tree = Tree::new(&*widget);
+            let node = widget.layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+            renderer.reset(area);
+            widget.draw(
+                &tree,
+                &mut renderer,
+                &Theme::Light,
+                &renderer::Style {
+                    text_color: Color::BLACK,
+                },
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &area,
+            );
+            let pixels = renderer.screenshot(Size::new(36, 36), 1., Color::WHITE);
+            let (mut x0, mut x1, mut y0, mut y1) = (36, 0, 36, 0);
+            for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+                if pixel[0] < 160 {
+                    let (x, y) = (i % 36, i / 36);
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+            assert!(x0 < x1 && y0 < y1);
+            assert!(
+                (34..=36).contains(&(x0 + x1)) && (34..=36).contains(&(y0 + y1)),
+                "{glyph:?} bounds ({x0}, {y0}) to ({x1}, {y1})"
+            );
+        }
+    }
 }

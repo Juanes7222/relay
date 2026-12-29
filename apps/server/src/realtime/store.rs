@@ -1,11 +1,13 @@
-use relay_protocol::v1::{CreateText, TextMessage};
+use relay_protocol::v1::TextMessage;
+use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{
-    domain::ChannelKind,
+    domain::{ChannelKind, Role},
     error::{ApiError, Result},
     identity::Actor,
+    slash,
 };
 
 pub(super) const PAGE: u32 = 12;
@@ -76,7 +78,7 @@ pub(super) async fn visible_channels(
 macro_rules! channel_scope {
     ($locks:literal) => {
         concat!(
-            "SELECT c.id FROM relay.channels c
+            "SELECT c.community_id, m.role FROM relay.channels c
               JOIN relay.memberships m ON m.community_id = c.community_id
               JOIN relay.sessions s ON s.user_id = m.user_id
               WHERE c.id = $1 AND s.id = $2 AND s.user_id = $3 AND s.expires_at > clock_timestamp()
@@ -85,21 +87,25 @@ macro_rules! channel_scope {
     };
 }
 
-async fn authorize(tx: &mut PgConnection, actor: &Actor, channel: Uuid, write: bool) -> Result<()> {
+async fn authorize(
+    tx: &mut PgConnection,
+    actor: &Actor,
+    channel: Uuid,
+    write: bool,
+) -> Result<(Uuid, Role)> {
     let query = if write {
         channel_scope!("FOR NO KEY UPDATE OF c FOR SHARE OF m, s")
     } else {
         channel_scope!("FOR SHARE OF c, m, s")
     };
-    sqlx::query_scalar::<_, Uuid>(query)
+    sqlx::query_as(query)
         .bind(channel)
         .bind(actor.session_id)
         .bind(actor.user_id)
         .bind(ChannelKind::Text)
         .fetch_optional(tx)
         .await?
-        .ok_or(ApiError::NotFound)?;
-    Ok(())
+        .ok_or(ApiError::NotFound)
 }
 
 pub(super) async fn head(pool: &PgPool, actor: &Actor, channel: Uuid) -> Result<i64> {
@@ -115,39 +121,83 @@ pub(super) async fn head(pool: &PgPool, actor: &Actor, channel: Uuid) -> Result<
     Ok(latest)
 }
 
+pub(super) enum TextInput<'a> {
+    Plain(&'a str),
+    Slash { name: &'a str, argument: &'a str },
+}
+
+#[derive(sqlx::FromRow)]
+struct Receipt {
+    #[sqlx(flatten)]
+    message: StoredText,
+    slash_invocation: Option<Value>,
+}
+
+async fn receipt(
+    connection: &mut PgConnection,
+    user: Uuid,
+    channel: Uuid,
+    key: Uuid,
+) -> Result<Option<Receipt>> {
+    Ok(sqlx::query_as(
+        "SELECT t.id, t.sequence, t.author_id, u.username AS author_username, t.body, t.slash_invocation,
+                floor(extract(epoch FROM t.created_at) * 1000)::bigint AS created_at_ms
+         FROM relay.text_messages t JOIN relay.users u ON u.id = t.author_id
+         WHERE t.author_id = $1 AND t.client_message_id = $2 AND t.channel_id = $3",
+    )
+    .bind(user).bind(key).bind(channel).fetch_optional(connection).await?)
+}
+
 pub(super) async fn create(
     pool: &PgPool,
     actor: &Actor,
     channel: Uuid,
     key: Uuid,
-    message: &CreateText,
+    input: TextInput<'_>,
 ) -> Result<(StoredText, bool)> {
     let mut tx = pool.begin().await?;
     // Lock the channel through commit so visible sequences follow commit order.
-    authorize(&mut tx, actor, channel, true).await?;
+    let (community, role) = authorize(&mut tx, actor, channel, true).await?;
+    let conflict = || ApiError::Conflict("idempotency_conflict");
+    let (body, invocation) = match input {
+        TextInput::Plain(text) => (std::borrow::Cow::Borrowed(text), None),
+        TextInput::Slash { name, argument } => {
+            let invocation = Some(json!([name, argument]));
+            // Return the committed result even if the definition changed since execution.
+            if let Some(stored) = receipt(&mut tx, actor.user_id, channel, key).await? {
+                if stored.slash_invocation != invocation {
+                    return Err(conflict());
+                }
+                tx.commit().await?;
+                return Ok((stored.message, false));
+            }
+            let text = slash::render(
+                &mut tx,
+                community,
+                channel,
+                role,
+                actor.user_id,
+                name,
+                argument,
+            )
+            .await?;
+            (std::borrow::Cow::Owned(text), invocation)
+        }
+    };
     let inserted = sqlx::query(
-        "INSERT INTO relay.text_messages (channel_id, sequence, author_id, client_message_id, body)
-         SELECT $1, coalesce(max(sequence), 0) + 1, $2, $3, $4 FROM relay.text_messages WHERE channel_id = $1
+        "INSERT INTO relay.text_messages (channel_id, sequence, author_id, client_message_id, body, slash_invocation)
+         SELECT $1, coalesce(max(sequence), 0) + 1, $2, $3, $4, $5 FROM relay.text_messages WHERE channel_id = $1
          ON CONFLICT (author_id, client_message_id) DO NOTHING",
-    ).bind(channel).bind(actor.user_id).bind(key).bind(&message.text)
+    ).bind(channel).bind(actor.user_id).bind(key).bind(body.as_ref()).bind(&invocation)
         .execute(&mut *tx).await?.rows_affected() > 0;
-    let stored: StoredText = sqlx::query_as(
-        "SELECT t.id, t.sequence, t.author_id, u.username AS author_username, t.body,
-                floor(extract(epoch FROM t.created_at) * 1000)::bigint AS created_at_ms
-         FROM relay.text_messages t JOIN relay.users u ON u.id = t.author_id
-         WHERE t.author_id = $1 AND t.client_message_id = $2 AND t.channel_id = $3",
-    )
-    .bind(actor.user_id)
-    .bind(key)
-    .bind(channel)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ApiError::Conflict("idempotency_conflict"))?;
-    if stored.body != message.text {
-        return Err(ApiError::Conflict("idempotency_conflict"));
+    let stored = receipt(&mut tx, actor.user_id, channel, key)
+        .await?
+        .ok_or_else(conflict)?;
+    if stored.slash_invocation != invocation || stored.message.body != body {
+        return Err(conflict());
     }
     tx.commit().await?;
-    Ok((stored, inserted))
+    Ok((stored.message, inserted))
 }
 
 pub(super) async fn history(

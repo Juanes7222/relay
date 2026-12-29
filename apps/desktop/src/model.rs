@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -20,11 +20,20 @@ use relay_protocol::v1::{MAX_TEXT_BYTES, envelope::Payload};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
+pub(crate) mod discovery;
 pub(crate) mod federation;
+pub(crate) mod identity;
+#[cfg(test)]
+mod login_tests;
+pub(crate) mod player;
+pub(crate) mod slash;
+pub(crate) mod thumbnail;
+pub(crate) mod voice_shortcuts;
 
 use crate::{
     cache::{Catalog, Line, Pending, Profile, Scope, Timeline},
     call, conversation, platform, remote,
+    server_config::ServerConfig,
     settings::{Preferences, SettingsStore},
     vault,
 };
@@ -34,8 +43,11 @@ const CHAT_SCROLL: &str = "relay.conversation";
 
 #[derive(Clone)]
 pub enum Message {
+    Player(window::Id, player::Action),
     Video(crate::video::Action),
+    VideoThumbnail(u64, crate::video::Thumbnail),
     VideoSources(u64, Result<Vec<crate::video::Source>, String>),
+    OpenShortcutCamera(u64),
     Boot(Result<Box<Boot>, String>),
     AuthField(Field, String),
     ToggleRegister,
@@ -44,8 +56,9 @@ pub enum Message {
     Authenticate,
     Authenticated(Result<Box<Login>, String>),
     Federated(federation::Event),
+    Discovery(discovery::Event),
     Verified(u64, Result<User, Error>),
-    Catalog(u64, Result<Catalog, Error>),
+    Catalog(u64, u64, Result<Catalog, Error>),
     LocalLine(u64, Uuid, Result<Timeline, String>),
     LoadedPending(u64, Result<Vec<Pending>, String>),
     Community(Uuid),
@@ -57,6 +70,7 @@ pub enum Message {
     MenuAction(Box<Message>),
     FindAuthor(String),
     TogglePeople,
+    PeopleSettled(bool),
     ToggleSearch,
     Find,
     Latest,
@@ -65,12 +79,14 @@ pub enum Message {
     Diagnostics,
     Confirm,
     CheckMinimized(window::Id),
+    WindowFocused,
     Minimized(bool),
     Channel(Uuid),
     Pane(Pane),
     Chat(u64, conversation::Event),
     ChatStopped(u64),
     Compose(String),
+    Slash(slash::Event),
     Send,
     Queued(u64, Pending, Result<(), String>),
     AckRecorded(u64, Uuid, Result<(), String>),
@@ -84,10 +100,23 @@ pub enum Message {
     Mic,
     Mute,
     Deafen,
+    VoiceShortcut(crate::voice_shortcuts::Chord),
+    EditVoiceShortcut(voice_shortcuts::Edit),
     Gain(String, f32),
     Pref(Pref),
     Devices(Result<Vec<devices::AudioDevice>, String>),
     RefreshDevices,
+    Identity(identity::Target, identity::Event),
+    Picture(u64, Uuid, Option<(iced::widget::image::Handle, bool)>),
+    LoadMotion(Uuid, bool, bool),
+    MotionLoaded(
+        u64,
+        Uuid,
+        Option<std::sync::Arc<[iced::widget::image::Handle]>>,
+    ),
+    Roster(u64, Uuid, Result<Vec<Member>, Error>),
+    HoverImage(bool),
+    DropImage(std::path::PathBuf),
     Remote(remote::Change),
     RemoteDone(u64, Result<remote::ViewData, Error>),
     AdminField(AdminField, String),
@@ -124,11 +153,16 @@ pub enum Pane {
     Chat,
     Voice,
     Manage,
+    JoinCommunity,
     Channels,
+    Commands,
     Members,
     Preferences,
     Appearance,
+    Profile,
+    Connections,
     Sessions,
+    Discover,
 }
 
 #[derive(Clone, Copy)]
@@ -153,12 +187,17 @@ pub enum Pref {
     Output(String),
     Noise(bool),
     Echo(bool),
+    #[cfg(windows)]
+    OverlayEnabled(bool),
+    #[cfg(windows)]
+    OverlayCorner(crate::overlay::Corner),
+    #[cfg(windows)]
+    OverlayCameras(bool),
 }
 
 #[derive(Clone, Copy)]
 pub enum AdminField {
     Community,
-    Rename,
     Invite,
     Channel,
     Shortcut,
@@ -168,6 +207,7 @@ pub enum AdminField {
 pub struct Boot {
     store: SettingsStore,
     preferences: Preferences,
+    server: ServerConfig,
     restored: Option<(Login, Catalog)>,
 }
 
@@ -181,6 +221,7 @@ pub struct Login {
 pub struct Form {
     pub origin: String,
     pub voice: String,
+    pub managed_server: bool,
     pub username: String,
     pub password: String,
     pub invite: String,
@@ -194,6 +235,7 @@ impl Default for Form {
         Self {
             origin: "http://127.0.0.1:8080".into(),
             voice: String::new(),
+            managed_server: false,
             username: String::new(),
             password: String::new(),
             invite: String::new(),
@@ -220,7 +262,6 @@ pub struct Account {
 
 pub struct Draft {
     pub community: String,
-    pub rename: String,
     pub invitation: String,
     pub channel: String,
     pub editing: Option<Uuid>,
@@ -232,7 +273,6 @@ impl Default for Draft {
     fn default() -> Self {
         Self {
             community: String::new(),
-            rename: String::new(),
             invitation: String::new(),
             channel: String::new(),
             editing: None,
@@ -242,12 +282,21 @@ impl Default for Draft {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChatRow {
+    Outgoing(Uuid),
+    Posted(u64),
+}
+
 #[derive(Default)]
 pub struct Chat {
     pub lines: BTreeMap<u64, Line>,
     pub pending: Vec<Pending>,
     requests: HashMap<String, Uuid>,
     queued: HashSet<Uuid>,
+    // Keep the durable outbox entry until SQLite records the acknowledgement.
+    accepted: HashMap<Uuid, u64>,
+    arrivals: VecDeque<(ChatRow, Instant)>,
     pub online: HashSet<String>,
     pub before: Option<u64>,
     loaded_history: bool,
@@ -256,6 +305,43 @@ pub struct Chat {
     pub compose: String,
     drafts: HashMap<Uuid, String>,
     saving: bool,
+}
+
+impl Chat {
+    fn arrive(&mut self, row: ChatRow, at: Instant) {
+        const MAX_ARRIVALS: usize = 6;
+        if self.arrivals.len() == MAX_ARRIVALS {
+            self.arrivals.pop_front();
+        }
+        self.arrivals.push_back((row, at));
+    }
+
+    pub fn arrival(&self, row: ChatRow) -> Option<Instant> {
+        self.arrivals
+            .iter()
+            .rev()
+            .find_map(|&(id, at)| (id == row).then_some(at))
+    }
+
+    fn accept(&mut self, key: Uuid, sequence: u64) {
+        if self.pending.iter().any(|item| item.key == key) {
+            self.accepted.insert(key, sequence);
+        }
+        // Keep the original animation clock even if the acknowledgement is instant.
+        if let Some(start) = self.arrival(ChatRow::Outgoing(key)) {
+            self.arrivals.retain(|(id, _)| {
+                *id != ChatRow::Posted(sequence) && *id != ChatRow::Outgoing(key)
+            });
+            self.arrive(ChatRow::Posted(sequence), start);
+        }
+    }
+
+    pub fn shows_pending(&self, key: Uuid) -> bool {
+        !self
+            .accepted
+            .get(&key)
+            .is_some_and(|seq| self.lines.contains_key(seq))
+    }
 }
 
 pub struct ActiveCall {
@@ -268,7 +354,76 @@ pub struct ActiveCall {
     pub network: NetworkStats,
     pub gains: HashMap<String, f32>,
     pub roster: Vec<String>,
+    pub presence_change: Option<PresenceChange>,
     pub video: crate::video::ViewState,
+}
+
+pub struct PresenceChange {
+    pub at: Instant,
+    pub joined: Vec<String>,
+    pub previous: Vec<String>,
+}
+
+impl PresenceChange {
+    pub fn left<'a>(&'a self, current: &'a [String]) -> impl Iterator<Item = &'a String> {
+        self.previous.iter().filter(|id| !current.contains(id))
+    }
+}
+
+impl ActiveCall {
+    pub fn participants(&self) -> &[String] {
+        if self.roster.is_empty() {
+            &self.audio.participants
+        } else {
+            &self.roster
+        }
+    }
+
+    pub fn local_speaking(&self) -> bool {
+        self.status == "Connected"
+            && self.microphone
+            && !self.muted
+            && !self.deafened
+            && self.audio.input.is_some()
+            && !self.audio.waiting_for_input
+            && self.audio.talking
+            && self.handle.controls.can_transmit()
+    }
+
+    pub fn audible(&self, id: &str) -> bool {
+        self.status == "Connected"
+            && !self.deafened
+            && self.gains.get(id) != Some(&0.)
+            && self.audio.audible.iter().any(|user| user == id)
+    }
+
+    fn update_roster(&mut self, mut users: Vec<String>, initial: bool, at: Instant) {
+        users.sort_unstable();
+        users.dedup();
+        // The SFU sorts by ID. Keep existing seats in order and append newcomers.
+        users.sort_by_key(|id| {
+            self.roster
+                .iter()
+                .position(|old| old == id)
+                .unwrap_or(usize::MAX)
+        });
+        // The initial watch value can be empty before the first server snapshot.
+        if initial || users.is_empty() || self.roster.is_empty() || self.status != "Connected" {
+            self.presence_change = None;
+        } else if users != self.roster {
+            let joined = users
+                .iter()
+                .filter(|id| !self.roster.contains(id))
+                .cloned()
+                .collect();
+            self.presence_change = Some(PresenceChange {
+                at,
+                joined,
+                previous: std::mem::take(&mut self.roster),
+            });
+        }
+        self.roster = users;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -314,27 +469,35 @@ pub struct App {
     pub error: Option<String>,
     pub form: Form,
     pub federation: federation::Federation,
+    pub discovery: discovery::Discovery,
     pub prefs: Preferences,
+    #[cfg(windows)]
+    overlay: crate::overlay::Overlay,
     pub account: Option<Account>,
     pub community: Option<Uuid>,
     pub channel: Option<Uuid>,
     pub pane: Pane,
     pub chat: Chat,
+    pub slash: slash::State,
     pub call: Option<ActiveCall>,
     pub members: Vec<Member>,
     pub invitations: Vec<Invitation>,
     pub issued: Option<String>,
     pub sessions: Option<Sessions>,
     pub draft: Draft,
+    pub pictures: identity::Pictures,
     pub devices: Vec<devices::AudioDevice>,
     pub shortcut: String,
+    pub voice_shortcut_editor: voice_shortcuts::Editor,
     pub width: f32,
     pub show_communities: bool,
     pub people: Option<bool>,
+    pub people_animating: bool,
     pub search: Option<String>,
     pub diagnostics: bool,
     pub confirmation: Option<remote::Change>,
     pub offset: time::UtcOffset,
+    pub windows: player::Windows,
     pub hidden: bool,
     minimized: bool,
     pub platform: Option<platform::Platform>,
@@ -385,27 +548,35 @@ impl App {
             error: None,
             form: Form::default(),
             federation: federation::Federation::default(),
+            discovery: discovery::Discovery::default(),
             prefs: Preferences::default(),
+            #[cfg(windows)]
+            overlay: crate::overlay::Overlay::default(),
             account: None,
             community: None,
             channel: None,
             pane: Pane::Chat,
             chat: Chat::default(),
+            slash: slash::State::default(),
             call: None,
             members: Vec::new(),
             invitations: Vec::new(),
             issued: None,
             sessions: None,
             draft: Draft::default(),
+            pictures: identity::Pictures::default(),
             devices: Vec::new(),
             shortcut: "F8".into(),
+            voice_shortcut_editor: voice_shortcuts::Editor::default(),
             width: 1160.0,
             show_communities: false,
             people: None,
+            people_animating: false,
             search: None,
             diagnostics: false,
             confirmation: None,
             offset: time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC),
+            windows: player::Windows::default(),
             hidden: false,
             minimized: false,
             platform,
@@ -427,8 +598,7 @@ impl App {
     pub fn subscriptions(&self) -> iced::Subscription<Message> {
         iced::Subscription::batch([
             iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick),
-            window::close_requests().map(Message::WindowClosed),
-            window::resize_events().map(|(_, size)| Message::WindowResized(size.width)),
+            self.windows.events(),
         ])
     }
 
@@ -438,46 +608,127 @@ impl App {
             .is_some_and(|a| a.verified && a.catalog_ready && a.status == Status::Ready)
     }
 
+    pub fn motion_enabled(&self) -> bool {
+        !self.prefs.reduce_motion && !self.hidden && !self.minimized
+    }
+
     pub fn community_role(&self) -> Option<Role> {
-        self.account
-            .as_ref()?
-            .catalog
-            .communities
-            .iter()
-            .find(|community| Some(community.id) == self.community)
-            .map(|community| community.role)
+        self.selected_community().map(|community| community.role)
     }
 
     pub fn current_channel(&self) -> Option<&Channel> {
         self.account.as_ref()?.catalog.channel(self.channel?)
     }
 
+    pub fn participant_name(&self, id: &str) -> String {
+        let uid = Uuid::parse_str(id).ok();
+        self.members
+            .iter()
+            .find(|member| Some(member.user_id) == uid)
+            .map_or_else(
+                || format!("Guest {}", id.get(..8).unwrap_or(id)),
+                |member| {
+                    member
+                        .display_name
+                        .as_ref()
+                        .unwrap_or(&member.username)
+                        .clone()
+                },
+            )
+    }
+
     pub fn update(&mut self, msg: Message) -> Task<Message> {
+        // Window geometry changes do not affect media subscriptions or the game overlay.
+        if let Message::Player(
+            id,
+            action @ (player::Action::Moved(_) | player::Action::Resized(_)),
+        ) = msg
+        {
+            return self.player_action(id, action);
+        }
         let task = self.update_inner(msg);
+        if self.pane != Pane::Preferences {
+            self.voice_shortcut_editor.recording = false;
+        }
+        if !self.chat.arrivals.is_empty()
+            && (!self.motion_enabled()
+                || self.pane != Pane::Chat
+                || self.search.is_some()
+                || !self.chat.follows_live)
+        {
+            self.chat.arrivals.clear();
+        }
+        if self.people_animating
+            && (self.pane != Pane::Chat
+                || self.channel.is_none()
+                || !self.motion_enabled()
+                || !self.people_available())
+        {
+            self.people_animating = false;
+        }
         #[cfg(windows)]
         if let Some(updates) = &self.updates {
             updates.set_call_active(self.call.is_some() || self.quitting);
         }
-        if let Some(call) = &mut self.call {
-            let visible = self.pane == Pane::Voice && !self.hidden && !self.minimized;
-            if call.video.request.visible != visible {
-                call.video.request.visible = visible;
-                if !visible {
-                    call.video.frames.clear();
-                    for kind in relay_media_server::video::SourceKind::ALL {
-                        let index = kind as usize;
-                        if call.video.request.capture[index]
-                            .as_ref()
-                            .is_some_and(|s| !s.live)
-                        {
-                            call.video.act(crate::video::Action::Stop(kind));
-                        }
-                    }
-                }
-                call.handle.video.send_replace(call.video.request.clone());
-            }
+        self.sync_call_presentation();
+        let floating = self
+            .call
+            .as_ref()
+            .is_some_and(|c| c.video.request.floating.is_some());
+        if let Some(window) = self.windows.sync(floating) {
+            Task::batch([task, window])
+        } else {
+            task
         }
-        task
+    }
+
+    fn sync_call_presentation(&mut self) {
+        let main_visible = !self.hidden && !self.minimized;
+        let room_visible = main_visible && self.pane == Pane::Voice;
+        let float = !self.hidden && self.pane != Pane::Voice && self.account.is_some();
+        #[cfg(windows)]
+        let show_cameras = self.prefs.overlay.enabled
+            && self.prefs.overlay.cameras
+            && !self.overlay.failed()
+            && self.account.is_some();
+        #[cfg(not(windows))]
+        let show_cameras = false;
+        if let Some(call) = &mut self.call {
+            let connected = call.status == "Connected";
+            if !room_visible || !connected {
+                call.presence_change = None;
+            }
+            call.video
+                .present(room_visible, connected && show_cameras, float);
+        }
+        #[cfg(not(windows))]
+        let overlay_visible = false;
+        #[cfg(windows)]
+        let overlay_visible = {
+            let scene = crate::overlay::Scene::for_app(self);
+            match self.overlay.sync(scene) {
+                Ok(visible) => visible,
+                Err(error) => {
+                    self.error = Some(format!("The game overlay failed ({error})."));
+                    if let Some(call) = &mut self.call {
+                        call.video.present(room_visible, false, float);
+                    }
+                    false
+                }
+            }
+        };
+        if let Some(call) = &mut self.call {
+            call.handle.set_visible(
+                main_visible || overlay_visible || call.video.request.floating.is_some(),
+            );
+            call.handle.video.send_if_modified(|request| {
+                if *request == call.video.request {
+                    return false;
+                }
+                *request = call.video.request.clone();
+                true
+            });
+        }
     }
 
     fn update_inner(&mut self, msg: Message) -> Task<Message> {
@@ -491,11 +742,23 @@ impl App {
             self.menu.target = None;
         }
         match msg {
+            Message::Player(id, action) => return self.player_action(id, action),
             Message::Video(action) => {
+                use crate::video::Action;
                 if let Some(call) = &mut self.call {
-                    if matches!(action, crate::video::Action::FindSources) {
+                    if matches!(action, Action::FindSources | Action::FindCameras) {
+                        if !call.video.available
+                            || !call.video.request.visible
+                            || (call.video.finding && matches!(action, Action::FindSources))
+                        {
+                            return Task::none();
+                        }
                         let id = call.handle.id;
+                        let already_finding = call.video.finding;
                         call.video.act(action);
+                        if already_finding {
+                            return Task::none();
+                        }
                         return Task::perform(
                             async {
                                 tokio::task::spawn_blocking(crate::video::sources)
@@ -507,6 +770,11 @@ impl App {
                             move |result| Message::VideoSources(id, result),
                         );
                     }
+                    let watch = matches!(action, Action::Watch(id) if !call.video.request.watching.contains(&id));
+                    let browse = matches!(
+                        action,
+                        Action::Browse(_) | Action::Filter(_) | Action::Page(_)
+                    );
                     let audio_id = match action {
                         crate::video::Action::MuteShared(id) => Some(id),
                         _ => None,
@@ -523,12 +791,41 @@ impl App {
                             },
                         );
                     }
-                    call.handle.video.send_replace(call.video.request.clone());
+                    let id = call.handle.id;
+                    let previews = call
+                        .video
+                        .thumbnails()
+                        .map(move |tile| Message::VideoThumbnail(id, tile));
+                    if watch || browse {
+                        return Task::batch([
+                            previews,
+                            iced::widget::operation::snap_to(
+                                if watch { "voice-room" } else { "video-sources" },
+                                iced::widget::scrollable::RelativeOffset::START,
+                            ),
+                        ]);
+                    }
+                    return previews;
+                }
+            }
+            Message::OpenShortcutCamera(id)
+                if self.pane == Pane::Voice
+                    && self.call.as_ref().is_some_and(|call| call.handle.id == id) =>
+            {
+                return self.update_inner(Message::Video(crate::video::Action::FindCameras));
+            }
+            Message::VideoThumbnail(id, tile) => {
+                if let Some(call) = self.call.as_mut().filter(|call| call.handle.id == id) {
+                    call.video.tiles.accept(tile);
                 }
             }
             Message::VideoSources(id, result) => {
                 if let Some(call) = self.call.as_mut().filter(|call| call.handle.id == id) {
                     call.video.act(crate::video::Action::Sources(result));
+                    return call
+                        .video
+                        .thumbnails()
+                        .map(move |tile| Message::VideoThumbnail(id, tile));
                 }
             }
             Message::MenuAnchor(point, bounds) => {
@@ -555,6 +852,20 @@ impl App {
                         self.shortcut.clone_from(&boot.preferences.shortcut);
                         self.prefs = boot.preferences;
                         self.configure_shortcut();
+                        self.restore_voice_shortcuts();
+                        match boot.server {
+                            ServerConfig::Manual => {}
+                            ServerConfig::Configured(origin) => {
+                                self.form.managed_server = true;
+                                self.form.origin = origin;
+                            }
+                            ServerConfig::Invalid(error) => {
+                                self.form.managed_server = true;
+                                self.form.origin.clear();
+                                self.error = Some(error);
+                                return Task::none();
+                            }
+                        }
                         if let Some((login, catalog)) = boot.restored {
                             return self.activate(login, catalog);
                         }
@@ -564,7 +875,9 @@ impl App {
                 }
             }
             Message::AuthField(field, value) => {
-                if self.busy {
+                if self.busy
+                    || (self.form.managed_server && matches!(field, Field::Origin | Field::Voice))
+                {
                     return Task::none();
                 }
                 if matches!(field, Field::Origin) && self.form.origin != value {
@@ -589,10 +902,13 @@ impl App {
                 self.form.register = !self.form.register;
                 self.error = None;
             }
-            Message::ToggleVoiceServer => self.form.show_voice = !self.form.show_voice,
+            Message::ToggleVoiceServer if !self.form.managed_server => {
+                self.form.show_voice = !self.form.show_voice;
+            }
             Message::Remember(value) => self.form.remember = value,
             Message::Authenticate => return self.authenticate(),
             Message::Federated(event) => return self.federated(event),
+            Message::Discovery(event) => return self.discover(event),
             Message::Authenticated(result) => {
                 self.busy = false;
                 match result {
@@ -617,22 +933,43 @@ impl App {
                     }
                 }
             }
-            Message::Catalog(generation, result) if generation == self.generation => {
+            Message::Catalog(generation, revision, result) if generation == self.generation => {
+                // A catalog read started before a successful edit may contain the previous identity.
+                if revision != self.pictures.revision
+                    && let Some(account) = self.account.as_mut()
+                {
+                    account.refreshing = false;
+                    return self.refresh_catalog();
+                }
                 return self.update_catalog(result);
             }
+            Message::WindowFocused => {
+                self.pictures.paused = false;
+                self.minimized = false;
+            }
             Message::CheckMinimized(id) => {
+                self.pictures.paused = true;
+                self.voice_shortcut_editor.recording = false;
                 return window::is_minimized(id)
                     .map(|value| Message::Minimized(value.unwrap_or(false)));
             }
             Message::Minimized(value) => {
                 self.minimized = value;
-                if let Some(call) = &self.call {
-                    call.handle.set_visible(!value && !self.hidden);
-                }
             }
             Message::Diagnostics => self.diagnostics = !self.diagnostics,
             Message::ToggleCommunities => self.show_communities = !self.show_communities,
-            Message::TogglePeople => self.people = Some(!self.people_visible()),
+            Message::TogglePeople => {
+                self.people = Some(!self.people_visible());
+                self.people_animating = self.motion_enabled();
+            }
+            Message::PeopleSettled(open) => {
+                if self.people_animating && open == self.people_visible() {
+                    self.people_animating = false;
+                    if self.chat.follows_live && self.search.is_none() {
+                        return scroll_bottom();
+                    }
+                }
+            }
             Message::ToggleSearch if self.search.is_some() => return self.close_search(),
             Message::ToggleSearch | Message::Find
                 if self.pane == Pane::Chat && self.channel.is_some() =>
@@ -645,7 +982,20 @@ impl App {
                 self.chat.follows_live = true;
                 return scroll_bottom();
             }
+            Message::Dismiss
+                if self.pane == Pane::Voice
+                    && self
+                        .call
+                        .as_ref()
+                        .is_some_and(|c| c.video.panel != crate::video::Panel::Room) =>
+            {
+                return self.update_inner(Message::Video(crate::video::Action::Close));
+            }
             Message::Dismiss => {
+                if self.voice_shortcut_editor.recording {
+                    self.voice_shortcut_editor.recording = false;
+                    return Task::none();
+                }
                 if self.confirmation.take().is_none() && self.error.take().is_none() {
                     if self.show_communities {
                         self.show_communities = false;
@@ -659,11 +1009,15 @@ impl App {
                 self.confirmation = None;
                 if self.community != Some(id) {
                     self.federation.peer = None;
+                    if self.community != Some(id) {
+                        self.pictures.community = Default::default();
+                    }
                     self.community = Some(id);
                     self.members.clear();
                     self.invitations.clear();
                     self.issued = None;
                     self.draft = Draft::default();
+                    self.slash.reset_management();
                     let open = self.open_channel(self.first_text(id));
                     return Task::batch([open, self.manage()]);
                 }
@@ -676,7 +1030,17 @@ impl App {
                 self.error = None;
                 let load = match pane {
                     Pane::Manage | Pane::Channels | Pane::Members => self.manage(),
-                    Pane::Sessions => Task::batch([self.sessions(), self.load_external_accounts()]),
+                    Pane::Commands => self.load_slash_settings(),
+                    Pane::Chat
+                        if self.slash.catalog_idle()
+                            && slash::input(&self.chat.compose).is_some() =>
+                    {
+                        self.load_slash_catalog()
+                    }
+                    Pane::Profile => self.fetch_pictures(),
+                    Pane::Sessions => self.sessions(),
+                    Pane::Connections => self.load_external_accounts(),
+                    Pane::Discover => self.discover(discovery::Event::RefreshFriends),
                     Pane::Preferences => Task::perform(list_devices(), Message::Devices),
                     _ => Task::none(),
                 };
@@ -719,24 +1083,44 @@ impl App {
                     self.chat.queued.clear();
                     self.chat.requests.clear();
                 }
+                self.slash_connection_ended();
             }
             Message::Compose(value) => {
                 if value.len() <= MAX_TEXT_BYTES {
+                    let entered_slash = slash::input(&self.chat.compose).is_none()
+                        && slash::input(&value).is_some();
                     self.chat.compose = value;
+                    if entered_slash {
+                        return self.load_slash_catalog();
+                    }
                 }
             }
+            Message::Slash(event) => return self.slash_event(event),
             Message::Send => return self.queue_message(),
             Message::Queued(generation, pending, result) if generation == self.generation => {
                 self.chat.saving = false;
                 match result {
                     Ok(()) => {
+                        let visible = self.pane == Pane::Chat
+                            && self.channel == Some(pending.channel)
+                            && self.search.is_none();
+                        if visible && self.motion_enabled() {
+                            self.chat
+                                .arrive(ChatRow::Outgoing(pending.key), Instant::now());
+                        }
                         self.chat.pending.push(pending);
                         self.flush_pending();
-                        return scroll_bottom();
+                        if visible {
+                            self.chat.follows_live = true;
+                            return scroll_bottom();
+                        }
                     }
                     Err(error) => {
                         if self.channel == Some(pending.channel) && self.chat.compose.is_empty() {
                             self.chat.compose = pending.body;
+                            if self.chat.compose.starts_with('/') {
+                                self.chat.compose.insert(0, '/');
+                            }
                         }
                         self.error = Some(error);
                     }
@@ -744,6 +1128,7 @@ impl App {
             }
             Message::AckRecorded(generation, key, result) if generation == self.generation => {
                 self.chat.queued.remove(&key);
+                self.chat.accepted.remove(&key);
                 self.chat.requests.retain(|_, value| *value != key);
                 match result {
                     Ok(()) => {
@@ -790,6 +1175,8 @@ impl App {
                     call.handle.controls.set_deafened(call.deafened);
                 }
             }
+            Message::VoiceShortcut(chord) => return self.focused_voice_shortcut(chord),
+            Message::EditVoiceShortcut(edit) => return self.edit_voice_shortcut(edit),
             Message::Gain(id, gain) => {
                 if let Some(call) = &mut self.call {
                     call.handle.controls.set_gain(&id, gain);
@@ -808,20 +1195,10 @@ impl App {
                             call.audio = *audio;
                             call.network = network;
                         }
-                        call::Event::Roster(roster) => call.roster = roster,
-                        call::Event::Video(event) => {
-                            let update = matches!(
-                                event,
-                                crate::video::Event::Available(false)
-                                    | crate::video::Event::Catalog(_)
-                                    | crate::video::Event::Failed(..)
-                                    | crate::video::Event::AudioFailed(..)
-                            );
-                            call.video.event(event);
-                            if update {
-                                call.handle.video.send_replace(call.video.request.clone());
-                            }
+                        call::Event::Roster { users, initial } => {
+                            call.update_roster(users, initial, Instant::now())
                         }
+                        call::Event::Video(event) => call.video.event(event),
                         call::Event::Ended(error) => {
                             self.end_call();
                             self.error = Some(error.into());
@@ -852,13 +1229,37 @@ impl App {
                     return self.change(change);
                 }
             }
+            Message::LoadMotion(id, round, banner) => return self.fetch_motion(id, round, banner),
+            Message::MotionLoaded(generation, id, frames) if generation == self.generation => {
+                self.motion_received(id, frames)
+            }
+            Message::Identity(target, event) => return self.edit_identity(target, event),
+            Message::Roster(generation, id, result)
+                if self.generation == generation && self.community == Some(id) =>
+            {
+                match result {
+                    Ok(members) => {
+                        self.members = members;
+                        return self.fetch_pictures();
+                    }
+                    Err(error) if error.unauthorized() => return self.expired(),
+                    Err(_) => {} // Keep the previous roster until the next catalog refresh.
+                }
+            }
+            Message::HoverImage(hovering) => self.pictures.hovering = hovering,
+            Message::DropImage(path) => {
+                self.pictures.hovering = false;
+                return self.dropped(path);
+            }
+            Message::Picture(generation, id, image) if generation == self.generation => {
+                self.picture_received(id, image)
+            }
             Message::Remote(change) => return self.change(change),
             Message::RemoteDone(generation, result) if generation == self.generation => {
                 return self.remote_done(result);
             }
             Message::AdminField(field, value) => match field {
                 AdminField::Community => self.draft.community = value,
-                AdminField::Rename => self.draft.rename = value,
                 AdminField::Invite => self.draft.invitation = value,
                 AdminField::Channel => self.draft.channel = value,
                 AdminField::Shortcut => self.shortcut = value,
@@ -931,27 +1332,31 @@ impl App {
                         .is_some_and(platform::Platform::supports_tray)
                 {
                     self.hidden = true;
-                    if let Some(call) = &self.call {
-                        call.handle.set_visible(false);
-                    }
                     return window::set_mode(id, window::Mode::Hidden);
                 }
                 return self.quit();
             }
             Message::Platform(platform::Action::Show) => {
                 self.hidden = false;
-                if let Some(call) = &self.call {
-                    call.handle.set_visible(true);
-                }
-                return window::latest().then(|id| {
-                    id.map_or(Task::none(), |id| {
-                        window::set_mode(id, window::Mode::Windowed)
-                            .chain(window::minimize(id, false))
-                            .chain(window::gain_focus(id))
-                    })
-                });
+                self.minimized = false;
+                let id = self.windows.main;
+                return window::set_mode(id, window::Mode::Windowed)
+                    .chain(window::minimize(id, false))
+                    .chain(window::gain_focus(id));
             }
             Message::Platform(platform::Action::Quit) | Message::Quit => return self.quit(),
+            #[cfg(windows)]
+            Message::Platform(platform::Action::VoiceShortcut { call_id, action }) => {
+                if self
+                    .call
+                    .as_ref()
+                    .is_some_and(|call| call.handle.id == call_id)
+                    && !self.voice_shortcut_editor.recording
+                    && self.global_voice_shortcut(action)
+                {
+                    return self.run_voice_shortcut(action);
+                }
+            }
             #[cfg(windows)]
             Message::UpdateStatus(status) => self.update_status = status,
             Message::Exit => return iced::exit(),
@@ -1131,9 +1536,10 @@ impl App {
         account.refreshing = true;
         self.next_sync = Instant::now() + Duration::from_secs(15);
         let generation = self.generation;
+        let revision = self.pictures.revision;
         Task::perform(
             remote::catalog(account.api.clone(), account.secret.clone()),
-            move |result| Message::Catalog(generation, result),
+            move |result| Message::Catalog(generation, revision, result),
         )
     }
 
@@ -1205,15 +1611,32 @@ impl App {
                 .and_then(|account| account.catalog.communities.first())
                 .map(|community| community.id);
         }
+        if self.community_role().is_none_or(|role| role < Role::Admin)
+            || previous_community != self.community
+        {
+            self.pictures.community = Default::default();
+        }
         if previous_community != self.community {
             self.members.clear();
             self.invitations.clear();
             self.issued = None;
             self.draft = Draft::default();
+            self.slash.reset_management();
             self.confirmation = None;
         }
         let member_names = if opened_socket || previous_community != self.community {
             self.manage()
+        } else if let Some((account, id)) = self.account.as_ref().zip(self.community) {
+            let generation = self.generation;
+            let api = account.api.clone();
+            let token = account.secret.clone();
+            Task::perform(
+                async move {
+                    api.pages(&format!("communities/{id}/members"), &token)
+                        .await
+                },
+                move |result| Message::Roster(generation, id, result),
+            )
         } else {
             Task::none()
         };
@@ -1230,7 +1653,24 @@ impl App {
             Task::none()
         };
         self.flush_pending();
-        Task::batch([start, save, repair, member_names])
+        let slash = if self.pane == Pane::Commands && self.slash.settings_idle() {
+            self.load_slash_settings()
+        } else if self.pane == Pane::Chat
+            && self.slash.catalog_idle()
+            && slash::input(&self.chat.compose).is_some()
+        {
+            self.load_slash_catalog()
+        } else {
+            Task::none()
+        };
+        Task::batch([
+            start,
+            save,
+            repair,
+            member_names,
+            self.fetch_pictures(),
+            slash,
+        ])
     }
 
     fn first_text(&self, community: Uuid) -> Option<Uuid> {
@@ -1258,9 +1698,15 @@ impl App {
         )
     }
 
+    pub fn people_available(&self) -> bool {
+        self.width * 100. / f32::from(self.prefs.scale) >= 830.
+    }
+
     pub fn people_visible(&self) -> bool {
-        let width = self.width * 100. / f32::from(self.prefs.scale);
-        width >= 830. && self.people.unwrap_or(width >= 1040.)
+        self.people_available()
+            && self
+                .people
+                .unwrap_or(self.width * 100. / f32::from(self.prefs.scale) >= 1040.)
     }
 
     fn close_search(&mut self) -> Task<Message> {
@@ -1298,13 +1744,20 @@ impl App {
             .unwrap_or_default();
         self.chat_select(None);
         self.channel = channel;
+        self.slash.reset_catalog();
+        self.chat.arrivals.clear();
         self.chat.lines.clear();
         self.chat.online.clear();
         self.chat.before = None;
         self.chat.loading = channel.is_some();
         self.chat.loaded_history = false;
         self.chat.follows_live = true;
-        self.load_channel(channel)
+        let slash = if slash::input(&self.chat.compose).is_some() {
+            self.load_slash_catalog()
+        } else {
+            Task::none()
+        };
+        Task::batch([self.load_channel(channel), slash])
     }
 
     fn chat_select(&self, channel: Option<(Uuid, Option<u64>)>) {
@@ -1345,10 +1798,17 @@ impl App {
         if account.catalog.channel(channel).is_none() || self.chat.compose.trim().is_empty() {
             return Task::none();
         }
+        if slash::input(&self.chat.compose).is_some() {
+            return self.invoke_slash(channel);
+        }
+        let mut body = std::mem::take(&mut self.chat.compose);
+        if body.starts_with("//") {
+            body.remove(0);
+        }
         let pending = Pending {
             key: Uuid::new_v4(),
             channel,
-            body: std::mem::take(&mut self.chat.compose),
+            body,
             failed: false,
         };
         let scope = account.profile.scope();
@@ -1433,6 +1893,7 @@ impl App {
                     self.refresh_catalog()
                 } else {
                     self.chat.online.clear();
+                    self.slash.reset_catalog();
                     Task::none()
                 }
             }
@@ -1445,6 +1906,10 @@ impl App {
                 self.chat.queued.remove(&key);
                 Task::none()
             }
+            conversation::Event::SlashSubmitted { key, request } => {
+                self.slash_submitted(key, request);
+                Task::none()
+            }
             conversation::Event::CommandFailed => {
                 self.error = Some("Chat is busy. Try loading history again.".into());
                 Task::none()
@@ -1453,6 +1918,9 @@ impl App {
     }
 
     fn envelope(&mut self, event: relay_protocol::v1::Envelope) -> Task<Message> {
+        if let Some(task) = self.slash_reply(&event) {
+            return task;
+        }
         match event.payload {
             Some(Payload::TextCreated(created)) => {
                 let Some(message) = created.message else {
@@ -1491,7 +1959,7 @@ impl App {
                     && self.search.is_none()
                     && self.chat.follows_live;
                 if self.channel == Some(channel) {
-                    self.insert(line.clone(), false);
+                    self.insert_live(line.clone(), follow);
                 }
                 Task::batch([
                     self.record(channel, vec![line], Some(cursor), None),
@@ -1518,6 +1986,7 @@ impl App {
                 }
                 let line = Line::from(message);
                 if self.channel == Some(channel) {
+                    self.chat.accept(key, line.sequence);
                     self.insert(line.clone(), false);
                 }
                 self.record(channel, vec![line], None, Some(key))
@@ -1638,6 +2107,7 @@ impl App {
             return Task::none();
         };
         self.chat_select(None);
+        self.chat.arrivals.clear();
         self.chat.lines.clear();
         self.chat.before = None;
         self.chat.loaded_history = false;
@@ -1658,6 +2128,23 @@ impl App {
             },
             move |result| Message::LocalLine(generation, channel, result),
         )
+    }
+
+    fn insert_live(&mut self, line: Line, follow: bool) {
+        // Server echoes can follow an acknowledgement that already inserted this sequence.
+        if follow
+            && self.pane == Pane::Chat
+            && self.motion_enabled()
+            && self
+                .chat
+                .lines
+                .last_key_value()
+                .is_none_or(|(&last, _)| line.sequence > last)
+        {
+            self.chat
+                .arrive(ChatRow::Posted(line.sequence), Instant::now());
+        }
+        self.insert(line, false);
     }
 
     fn insert(&mut self, line: Line, older: bool) {
@@ -1776,7 +2263,7 @@ impl App {
             Ok((handle, task)) => {
                 self.end_call();
                 if let Some(platform) = &self.platform {
-                    platform.target(Some(&handle.controls));
+                    platform.target(Some((handle.id, &handle.controls)));
                 }
                 self.call = Some(ActiveCall {
                     handle,
@@ -1788,6 +2275,7 @@ impl App {
                     network: NetworkStats::default(),
                     gains: HashMap::new(),
                     roster: Vec::new(),
+                    presence_change: None,
                     video: crate::video::ViewState::default(),
                 });
                 self.pane = Pane::Voice;
@@ -1832,6 +2320,17 @@ impl App {
                 self.configure_shortcut();
             }
             Pref::Shortcut => {
+                if self
+                    .shortcut
+                    .trim()
+                    .parse::<crate::voice_shortcuts::Chord>()
+                    .ok()
+                    .and_then(|chord| self.prefs.voice_shortcuts.find_shortcut(chord))
+                    .is_some()
+                {
+                    self.error = Some("That shortcut is assigned to a call control.".into());
+                    return Task::none();
+                }
                 self.prefs.shortcut = self.shortcut.trim().to_owned();
                 self.configure_shortcut();
             }
@@ -1839,6 +2338,12 @@ impl App {
             Pref::Output(value) => self.prefs.output = value,
             Pref::Noise(value) => self.prefs.noise = value,
             Pref::Echo(value) => self.prefs.echo = value,
+            #[cfg(windows)]
+            Pref::OverlayEnabled(value) => self.prefs.overlay.enabled = value,
+            #[cfg(windows)]
+            Pref::OverlayCorner(value) => self.prefs.overlay.corner = value,
+            #[cfg(windows)]
+            Pref::OverlayCameras(value) => self.prefs.overlay.cameras = value,
         }
         if let Some(call) = &mut self.call {
             if output {
@@ -1946,7 +2451,7 @@ impl App {
             {
                 self.members = members;
                 self.invitations = invitations;
-                Task::none()
+                self.fetch_pictures()
             }
             Ok(remote::ViewData::Sessions(sessions)) => {
                 self.sessions = Some(sessions);
@@ -1992,7 +2497,10 @@ impl App {
         self.busy = true;
         self.channel = None;
         self.community = None;
+        self.pictures = Default::default();
         self.chat = Chat::default();
+        self.slash = slash::State::default();
+        self.discovery = discovery::Discovery::default();
         self.confirmation = None;
         self.draft = Draft::default();
         self.search = None;
@@ -2006,9 +2514,11 @@ impl App {
         self.federation.password.clear();
         self.federation.confirm_unlink = None;
         self.federation.peer = None;
-        self.form.origin.clone_from(&account.profile.origin);
-        self.form.voice.clone_from(&account.profile.voice_origin);
-        self.form.show_voice = !self.form.voice.is_empty();
+        if !self.form.managed_server {
+            self.form.origin.clone_from(&account.profile.origin);
+            self.form.voice.clone_from(&account.profile.voice_origin);
+            self.form.show_voice = !self.form.voice.is_empty();
+        }
         self.form
             .username
             .clone_from(&account.profile.user.username);
@@ -2085,9 +2595,12 @@ fn scroll_bottom() -> Task<Message> {
 }
 
 async fn load() -> Result<Box<Boot>, String> {
+    let server = ServerConfig::load().await;
     let store = SettingsStore::open().await.map_err(local_error)?;
     let preferences = store.preferences().await.map_err(local_error)?;
-    let restored = if let Some(profile) = store.restore_profile().await.map_err(local_error)? {
+    let restored = if let Some(profile) = store.restore_profile().await.map_err(local_error)?
+        && server.allows_session(&profile.origin)
+    {
         let scope = profile.scope();
         match vault::read(scope.clone()).await {
             Ok(Some(secret)) => {
@@ -2109,6 +2622,7 @@ async fn load() -> Result<Box<Boot>, String> {
     Ok(Box::new(Boot {
         store,
         preferences,
+        server,
         restored,
     }))
 }
@@ -2187,6 +2701,301 @@ fn describe(error: Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn voice_room() -> App {
+        use relay_client_sdk::control::{Community, Session};
+        let mut app = App::new(None);
+        let community = Uuid::new_v4();
+        let room = Uuid::new_v4();
+        let profile = Profile {
+            origin: "https://example.org".into(),
+            voice_origin: "wss://example.org".into(),
+            user: User {
+                id: Uuid::new_v4(),
+                username: "Mira".into(),
+                display_name: None,
+                picture_id: None,
+                banner_id: None,
+            },
+            session: Session {
+                id: Uuid::new_v4(),
+                expires_at: 0,
+            },
+        };
+        let catalog = Catalog {
+            communities: vec![Community {
+                id: community,
+                name: "Club".into(),
+                description: None,
+                picture_id: None,
+                banner_id: None,
+                role: Role::Member,
+                is_public: false,
+            }],
+            channels: [(
+                community,
+                vec![Channel {
+                    id: room,
+                    community_id: community,
+                    name: "Lounge".into(),
+                    kind: Kind::Voice,
+                    minimum_role: Role::Member,
+                }],
+            )]
+            .into(),
+        };
+        drop(app.activate(
+            Login {
+                profile,
+                secret: "x".repeat(43),
+                remember: false,
+            },
+            catalog,
+        ));
+        let account = app.account.as_mut().unwrap();
+        account.verified = true;
+        account.catalog_ready = true;
+        account.status = Status::Ready;
+        drop(app.update(Message::Join(room)));
+        drop(app.update(Message::Call(app.call_id, call::Event::Connected)));
+        app
+    }
+
+    #[test]
+    fn identity_editing_keeps_drafts_local_and_scoped() {
+        use identity::{Event, Target};
+        let mut app = voice_room();
+        let community = app.community.unwrap();
+        let edit = |event| Message::Identity(Target::Profile, event);
+        drop(app.update(edit(Event::Name("a b".into()))));
+        assert!(app.pictures.profile.validation(Target::Profile).is_some());
+        drop(app.update(edit(Event::Save)));
+        assert!(!app.pictures.profile.saving);
+        drop(app.update(edit(Event::Name("mira_new".into()))));
+        assert!(app.pictures.profile.validation(Target::Profile).is_none());
+        assert_eq!(app.account.as_ref().unwrap().profile.user.username, "Mira");
+        drop(app.update(Message::Identity(
+            Target::Community(community),
+            Event::Name("Private".into()),
+        )));
+        assert!(!app.pictures.community.dirty());
+        drop(app.update(edit(Event::Reset)));
+        assert!(!app.pictures.profile.dirty());
+        drop(app.update(edit(Event::Detail("Mira Blue".into()))));
+        drop(app.update(edit(Event::Save)));
+        assert!(app.pictures.profile.saving);
+        drop(app.update(edit(Event::Reset)));
+        assert!(app.pictures.profile.saving);
+    }
+
+    #[test]
+    fn editors_reset_independently_in_compact_and_wide_windows() {
+        let mut app = voice_room();
+        app.initializing = false;
+        app.call = None;
+        app.prefs.reduce_motion = true;
+        app.account.as_mut().unwrap().catalog.communities[0].role = Role::Owner;
+        app.pictures.profile.detail = Some("Mira Blue".into());
+        app.pictures.community.name = Some("Relay Studio".into());
+        app.pictures.community.detail = Some("Late night games and music".into());
+
+        app.pane = Pane::Profile;
+        app.width = 1150.;
+        login_tests::click_in_window(&mut app, "Connections", 780.);
+        assert!(app.pane == Pane::Connections);
+        login_tests::click_in_window(&mut app, "Devices", 780.);
+        assert!(app.pane == Pane::Sessions);
+        login_tests::click_in_window(&mut app, "Profile", 780.);
+        assert!(app.pane == Pane::Profile);
+        assert!(app.pictures.profile.dirty());
+        login_tests::click_in_window(&mut app, "Reset", 780.);
+        assert!(!app.pictures.profile.dirty());
+        assert!(app.pictures.community.dirty());
+
+        app.pane = Pane::Manage;
+        app.width = 760.;
+        login_tests::click_in_window(&mut app, "Reset", 780.);
+        assert!(!app.pictures.community.dirty());
+    }
+
+    #[test]
+    fn room_changes_preserve_seat_order_and_ignore_initial_or_duplicate_snapshots() {
+        let mut app = voice_room();
+        let call = app.call.as_mut().unwrap();
+        let start = Instant::now();
+        let ids = |values: &[&str]| values.iter().map(|id| id.to_string()).collect();
+        call.update_roster(vec![], true, start);
+        call.update_roster(ids(&["b", "c"]), false, start);
+        assert!(call.presence_change.is_none());
+        call.update_roster(ids(&["a", "b", "c", "c"]), false, start);
+        assert_eq!(call.roster, ["b", "c", "a"]);
+        assert_eq!(call.presence_change.as_ref().unwrap().joined, ["a"]);
+        call.update_roster(ids(&["b", "a", "c"]), false, start + Duration::from_secs(1));
+        assert_eq!(call.presence_change.as_ref().unwrap().at, start);
+        call.update_roster(ids(&["a", "b"]), false, start);
+        assert!(
+            call.presence_change
+                .as_ref()
+                .unwrap()
+                .left(&call.roster)
+                .eq(["c"])
+        );
+        call.update_roster(ids(&["a", "d"]), true, start);
+        assert!(call.presence_change.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_speaking_stops_on_key_release_even_before_the_next_audio_snapshot() {
+        let mut app = voice_room();
+        let call = app.call.as_mut().unwrap();
+        call.audio.input = Some("wasapi:test".parse().unwrap());
+        call.microphone = true;
+        call.audio.talking = true;
+        call.handle.controls.set_connected(true);
+        call.handle.controls.set_push_to_talk(true);
+        assert!(!call.local_speaking());
+        call.handle.controls.set_talk_key(true);
+        assert!(call.local_speaking());
+        call.handle.controls.set_talk_key(false);
+        assert!(!call.local_speaking());
+    }
+
+    #[test]
+    fn room_hides_stale_voice_activity_and_does_not_replay_changes_after_navigation() {
+        let mut app = voice_room();
+        let call = app.call.as_mut().unwrap();
+        call.audio.audible.push("a".into());
+        assert!(call.audible("a"));
+        call.deafened = true;
+        assert!(!call.audible("a"));
+        call.deafened = false;
+        call.gains.insert("a".into(), 0.);
+        assert!(!call.audible("a"));
+        call.audio.talking = true;
+        assert!(!call.local_speaking());
+        call.update_roster(vec!["a".into()], true, Instant::now());
+        call.update_roster(vec!["a".into(), "b".into()], false, Instant::now());
+        assert!(call.presence_change.is_some());
+        drop(app.update(Message::Pane(Pane::Chat)));
+        assert!(app.call.as_ref().unwrap().presence_change.is_none());
+    }
+
+    #[test]
+    fn only_new_live_messages_start_an_entry() {
+        let mut app = App::new(None);
+        let line = |sequence| Line {
+            sequence,
+            id: sequence.to_string(),
+            author_id: "2".into(),
+            author: "Theo".into(),
+            body: "Good evening".into(),
+            unix_ms: 0,
+        };
+        app.insert(line(1), false);
+        app.insert_live(line(2), false);
+        assert!(app.chat.arrivals.is_empty());
+        app.insert_live(line(3), true);
+        let first = app.chat.arrival(ChatRow::Posted(3));
+        assert!(first.is_some());
+        app.insert_live(line(3), true);
+        app.insert_live(line(1), true);
+        assert_eq!(app.chat.arrival(ChatRow::Posted(3)), first);
+        app.prefs.reduce_motion = true;
+        app.insert_live(line(4), true);
+        assert_eq!(app.chat.arrivals.len(), 1);
+        assert_eq!(app.chat.lines.len(), 4);
+    }
+
+    #[test]
+    fn fast_confirmation_keeps_the_original_entry_and_never_renders_two_copies() {
+        let mut app = App::new(None);
+        let channel = Uuid::new_v4();
+        app.channel = Some(channel);
+        let key = Uuid::new_v4();
+        let pending = Pending {
+            channel,
+            key,
+            body: "Hello".into(),
+            failed: false,
+        };
+        drop(app.update(Message::Queued(app.generation, pending, Ok(()))));
+        let started = app.chat.arrival(ChatRow::Outgoing(key));
+        assert!(started.is_some());
+        assert!(app.chat.shows_pending(key));
+        app.chat.accept(key, 5);
+        app.insert(
+            Line {
+                sequence: 5,
+                body: "Hello".into(),
+                id: "5".into(),
+                author_id: "1".into(),
+                author: "Mira".into(),
+                unix_ms: 0,
+            },
+            false,
+        );
+        assert!(!app.chat.shows_pending(key));
+        assert_eq!(app.chat.arrival(ChatRow::Outgoing(key)), None);
+        assert_eq!(app.chat.arrival(ChatRow::Posted(5)), started);
+        drop(app.update(Message::AckRecorded(app.generation, key, Ok(()))));
+        assert!(app.chat.pending.is_empty());
+        assert_eq!(app.chat.arrival(ChatRow::Posted(5)), started);
+    }
+
+    #[test]
+    fn bursts_are_bounded_and_leaving_live_chat_cancels_entries() {
+        let mut app = App::new(None);
+        app.chat.follows_live = true;
+        for sequence in 1..=200 {
+            app.chat.arrive(ChatRow::Posted(sequence), Instant::now());
+        }
+        assert_eq!(app.chat.arrivals.len(), 6);
+        assert!(app.chat.arrival(ChatRow::Posted(1)).is_none());
+        assert!(app.chat.arrival(ChatRow::Posted(200)).is_some());
+        drop(app.update(Message::Scrolled(false)));
+        assert!(app.chat.arrivals.is_empty());
+        app.chat.arrive(ChatRow::Posted(201), Instant::now());
+        drop(app.update(Message::Channel(Uuid::new_v4())));
+        assert!(app.chat.arrivals.is_empty());
+    }
+
+    #[test]
+    fn queueing_in_another_channel_cannot_move_the_current_history() {
+        let mut app = App::new(None);
+        app.channel = Some(Uuid::new_v4());
+        let pending = Pending {
+            channel: Uuid::new_v4(),
+            key: Uuid::new_v4(),
+            body: "Hello".into(),
+            failed: false,
+        };
+        drop(app.update(Message::Queued(app.generation, pending, Ok(()))));
+        assert!(app.chat.arrivals.is_empty());
+        assert!(!app.chat.follows_live);
+        assert_eq!(app.chat.pending.len(), 1);
+    }
+
+    #[test]
+    fn member_toggle_ignores_stale_completions_and_stops_when_hidden() {
+        let mut app = App::new(None);
+        app.channel = Some(Uuid::new_v4());
+        app.people = Some(true);
+        drop(app.update(Message::TogglePeople));
+        assert!(app.people_animating && !app.people_visible());
+        drop(app.update(Message::TogglePeople));
+        drop(app.update(Message::PeopleSettled(false)));
+        assert!(app.people_animating && app.people_visible());
+        drop(app.update(Message::PeopleSettled(true)));
+        assert!(!app.people_animating);
+        drop(app.update(Message::TogglePeople));
+        drop(app.update(Message::WindowResized(760.)));
+        assert!(!app.people_animating && !app.people_visible());
+        drop(app.update(Message::WindowResized(1160.)));
+        app.prefs.reduce_motion = true;
+        drop(app.update(Message::TogglePeople));
+        assert!(app.people_visible() && !app.people_animating);
+    }
 
     #[test]
     fn context_menu_closes_before_search_and_stops_animating() {

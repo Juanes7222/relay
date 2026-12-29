@@ -125,6 +125,14 @@ async fn create(
     lock_role(&mut tx, community, actor.user_id)
         .await?
         .require_manager()?;
+    let is_public: bool =
+        sqlx::query_scalar("SELECT is_public FROM relay.communities WHERE id = $1")
+            .bind(community)
+            .fetch_one(&mut *tx)
+            .await?;
+    if is_public {
+        return Err(ApiError::Conflict("community_is_public"));
+    }
     let invitation = issue(&mut tx, Some(community), Some(actor.user_id)).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(invitation)))

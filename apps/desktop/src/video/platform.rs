@@ -31,11 +31,27 @@ pub(super) enum Device {
     Unsupported,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceGroup {
+    Display,
+    Window,
+    Camera,
+}
+
 impl Source {
-    pub fn kind(&self) -> SourceKind {
+    pub fn group(&self) -> SourceGroup {
         match self.device {
             #[cfg(windows)]
-            Device::Camera(..) => SourceKind::Camera,
+            Device::Camera(..) => SourceGroup::Camera,
+            #[cfg(windows)]
+            Device::Window(..) => SourceGroup::Window,
+            _ => SourceGroup::Display,
+        }
+    }
+
+    pub fn kind(&self) -> SourceKind {
+        match self.group() {
+            SourceGroup::Camera => SourceKind::Camera,
             _ => SourceKind::Screen,
         }
     }
@@ -91,16 +107,61 @@ pub(super) struct Capture {
     stop: Arc<AtomicBool>,
 }
 
+pub(super) async fn thumbnail(source: Source) -> Option<iced::widget::image::Handle> {
+    // Keep the permit on the native worker, including while a cancelled device shuts down.
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let limit = if source.group() == SourceGroup::Camera {
+        2400
+    } else {
+        750
+    };
+    let frame = tokio::time::timeout(Duration::from_millis(limit), async {
+        let permit = SLOT.acquire().await.ok()?;
+        let mut capture = Capture::start_worker(
+            source,
+            Quality {
+                width: 288,
+                height: 162,
+                fps: 1,
+                bps: 0,
+            },
+            Some(permit),
+        );
+        capture.frames.recv().await
+    })
+    .await
+    .ok()??
+    .frame;
+    Some(iced::widget::image::Handle::from_rgba(
+        frame.width,
+        frame.height,
+        frame.pixels,
+    ))
+}
+
 impl Capture {
     pub fn start(source: Source, initial: Quality) -> Self {
+        Self::start_worker(source, initial, None)
+    }
+
+    fn start_worker(
+        source: Source,
+        initial: Quality,
+        permit: Option<tokio::sync::SemaphorePermit<'static>>,
+    ) -> Self {
         let (output, frames) = mpsc::channel(1);
         let (quality, settings) = watch::channel(Some(initial));
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let dropped = Arc::new(AtomicU64::new(0));
         let drops = dropped.clone();
-        let worker =
-            tokio::task::spawn_blocking(move || run(source, settings, output, stopping, drops));
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if stopping.load(Relaxed) {
+                return Ok(());
+            }
+            run(source, settings, output, stopping, drops)
+        });
         Self {
             frames,
             quality,
@@ -199,6 +260,23 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires a test window with the exact title in RELAY_VIDEO_TEST_WINDOW"]
+    async fn window_thumbnail_is_bounded() {
+        let title = std::env::var("RELAY_VIDEO_TEST_WINDOW").expect("test window title");
+        let source = sources()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == title && s.group() == SourceGroup::Window)
+            .expect("test window");
+        let Some(iced::widget::image::Handle::Rgba { width, height, .. }) = thumbnail(source).await
+        else {
+            panic!("missing window thumbnail");
+        };
+        assert!((2..=288).contains(&width));
+        assert!((2..=162).contains(&height));
     }
 
     #[tokio::test(flavor = "multi_thread")]

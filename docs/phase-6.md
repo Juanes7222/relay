@@ -21,7 +21,15 @@ See the [operations ADR](adr/0010-operational-isolation.md), [self-hosting runbo
 
 ## Build and policy checks
 
-The Windows locked debug and optimized builds passed. Formatting, Clippy with warnings denied, the 49 workspace tests, 10 PostgreSQL-backed tests, Buf formatting and lint, and cargo-deny's advisory, source, ban and license policies passed. The MSVC linker still reports duplicate object names in the bundled OpenH264 library. The local unsigned preview archive was checked against the optimized executable. Provisioned Authenticode signing, creation of the installer, the publishing workflow, and clean-machine update behavior remain unverified.
+The Windows locked debug and optimized builds passed. Formatting, Clippy with warnings denied, the 49 workspace tests, 10 PostgreSQL-backed tests, Buf formatting and lint, and cargo-deny's advisory, source, ban and license policies passed. The MSVC linker still reports duplicate object names in the bundled OpenH264 library. The local unsigned preview archive was checked against the optimized executable.
+
+## Windows installer and update recovery
+
+Inno Setup 6.7.1 built installers for Relay `0.1.0` and `0.1.1-validation.1`. The drill passed on a local Windows 11 x64 host with a separate SQLite profile and on a fresh Windows Server 2025 runner that received the installer artifacts from a separate build job. It covered per-user installation, desktop launch, installer upgrade, uninstall, and preference retention. The HTTPS feed cut a signed update download after 512 KiB. The previous executable remained usable. A Windows file lock then blocked replacement of the executable. After the lock was released, the desktop applied the staged update on a later normal quit with the feed offline. Reinstallation recovered a damaged executable and preserved the saved preference. [Hosted fixture build](https://github.com/Juanes7222/relay/actions/runs/52355360190/job/161933291253) · [Fresh Windows exercise](https://github.com/Juanes7222/relay/actions/runs/52357378220/job/161940247099)
+
+The [Windows installer validation workflow](../.github/workflows/windows-installer-validation.yml) builds and exercises the installer on separate runners. Hosted jobs use the disposable machine's certificate store for unattended loopback TLS trust. All seven updater regression tests also passed on Windows. Publisher trust and the official update feed require the production credentials listed in the [desktop release guide](desktop-release.md#production-credentials-and-access).
+
+The initial executable imported `MSVCP140.dll` and `VCRUNTIME140.dll`. The production and fixture builds now use static MSVC runtime linkage. A local PE import check confirmed that the rebuilt executable drops both imports. Packaging now checks for external Visual C++ runtime imports before producing a Windows release.
 
 ## Persistence, recovery and protocol validation
 
@@ -57,11 +65,17 @@ cargo test --release --locked -p relay-media-server --test group_voice concurren
 
 | Priority | Evidence still needed |
 | --- | --- |
-| Release blocker | Build, install, upgrade, uninstall, and recover the Windows package on a clean supported system. Verify the publisher using a provisioned Authenticode identity and exercise the authenticated update feed, including an interrupted download and failed launch after upgrade. Confirm the required notices for bundled native components. |
+| Release blocker | Verify the provisioned Authenticode publisher and official HTTPS update feed on a clean end-user Windows image. Confirm the required notices for bundled native components. |
 | Release blocker | Verify each enabled identity provider with operator-owned registrations and real accounts. Exercise an outage while existing sessions continue, and verify account and session revocation across the deployed proxy and SFU. |
 | Release blocker | Exercise remote HTTPS/WSS, direct and relay-only ICE, network transitions and constrained WAN paths from independent hosts. Verify that the service keeps voice intelligible while degrading video. |
 | Release blocker | Run a 24-hour mixed workload with repeated joins and leaves. Profile desktop idle and physical calls, including mic-to-speaker latency, GPU and audio health, current default devices, suspend/resume, display scaling, accessibility and gaming frame times. Repeat on representative Windows and GPU configurations, including software fallback. |
 | High | Document and exercise upgrade, account recovery and recovery-point procedures on the intended instance. Establish retention, alerting and protected off-site backup storage. |
 | Medium | Expand keyboard navigation and assistive-technology coverage. Add a voluntary sanitized diagnostic export and exercise support workflows under degraded network and device conditions. |
 
-The [voice guide](voice.md), [video guide](video.md) and [desktop guide](desktop.md) describe earlier tests and platform limitations. The release workflow and signing procedure require administrator-provided credentials and a configured feed.
+## Operator access for remaining deployment checks
+
+Live identity validation requires administrator-owned Discord, Google, or generic OIDC app registrations, the applicable client secrets, and authorized test accounts at the enabled providers. Steam's OpenID integration requires an authorized Steam test account. Configure the instance's HTTPS callback origin and provider settings before the exercise. See the [federated identity guide](federated-identity.md).
+
+The deployment drill requires access to a real server and independent clients, trusted HTTPS certificates for public endpoints, a PostgreSQL service role, and the Relay media node token shared by the control server and SFU. Relay-only ICE tests also require an externally reachable TURN service, its node credentials, and the shared secret used to issue temporary client credentials. Restore exercises against the intended deployment require database access and permission to read and restore the encrypted backups. See the [self-hosting runbook](operations.md).
+
+The [voice guide](voice.md), [video guide](video.md) and [desktop guide](desktop.md) describe earlier tests and platform limitations.

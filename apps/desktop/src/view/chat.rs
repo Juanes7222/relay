@@ -1,6 +1,7 @@
 use super::*;
-use crate::cache::Line;
+use crate::{cache::Line, model::ChatRow};
 use iced::widget::column;
+use iced::{border::Radius, color};
 use time::OffsetDateTime;
 
 fn matches_query(query: &str, author: &str, body: &str) -> bool {
@@ -8,6 +9,133 @@ fn matches_query(query: &str, author: &str, body: &str) -> bool {
         return author.to_lowercase() == name.trim();
     }
     query.is_empty() || body.to_lowercase().contains(query) || author.to_lowercase().contains(query)
+}
+
+fn author_color(id: &str) -> impl Fn(&iced::Theme) -> text::Style + 'static {
+    // Paired with the six avatar colors in Dawn and Dusk.
+    let (day, night) = [
+        (color!(0x98452a), color!(0xffb689)),
+        (color!(0x6946a3), color!(0xcebcff)),
+        (color!(0x12695f), color!(0x8bdfd0)),
+        (color!(0x963c60), color!(0xffabc8)),
+        (color!(0x335d98), color!(0x9acaff)),
+        (color!(0x566715), color!(0xd6e68b)),
+    ][art::avatar_seed(id) % 6];
+    move |theme| text::Style {
+        color: Some(if colors(theme).base == DAY.base {
+            day
+        } else {
+            night
+        }),
+    }
+}
+
+pub(super) fn preview(app: &App, id: &str, name: &str, face: View<'static>) -> View<'static> {
+    let byline = container(
+        heading(name, 14)
+            .font(BOLD)
+            .style(author_color(id))
+            .wrapping(text::Wrapping::None),
+    )
+    .clip(true)
+    .width(Fill);
+    message_group(
+        app,
+        || face,
+        "Hey everyone!",
+        false,
+        Some(byline.into()),
+        false,
+    )
+}
+
+fn message_group<'a>(
+    app: &App,
+    face: impl FnOnce() -> View<'a>,
+    body: &'a str,
+    own: bool,
+    byline: Option<View<'a>>,
+    failed: bool,
+) -> View<'a> {
+    let grouped = byline.is_none();
+    let radius = if own {
+        Radius::new(15).top_right(5)
+    } else {
+        Radius::new(15).top_left(5)
+    };
+    let bubble = container(
+        text(body)
+            .size(15.5)
+            .line_height(text::LineHeight::Relative(1.36)),
+    )
+    .max_width(560)
+    .padding([7, 13])
+    .style(move |theme| {
+        let c = colors(theme);
+        let fill = if failed {
+            c.danger.scale_alpha(0.09)
+        } else if own {
+            c.selected
+        } else if c.base == DAY.base {
+            color!(0xf3f2f6)
+        } else {
+            color!(0x292935)
+        };
+        container::Style {
+            background: Some(fill.into()),
+            text_color: Some(c.title),
+            border: Border::default().rounded(radius),
+            ..Default::default()
+        }
+    });
+    let mut group = column![].spacing(4).align_x(if own {
+        Alignment::End
+    } else {
+        Alignment::Start
+    });
+    if let Some(header) = byline {
+        group = group.push(container(header).padding([0, 3]));
+    }
+    let group = group.push(feedback::highlight(
+        bubble.into(),
+        app.motion_enabled(),
+        Effect::Bubble(radius),
+    ));
+    // Reserve the avatar before wrapping long text, including right-aligned names.
+    let inset = if own {
+        iced::Padding::default().right(44.)
+    } else {
+        iced::Padding::default().left(44.)
+    };
+    let content = container(group).padding(inset);
+    if grouped {
+        return content.into();
+    }
+    let face = container(face()).width(Fill).align_x(if own {
+        Alignment::End
+    } else {
+        Alignment::Start
+    });
+    iced::widget::stack![content, face].into()
+}
+
+fn message_row<'a>(
+    app: &App,
+    id: ChatRow,
+    content: View<'a>,
+    own: bool,
+    grouped: bool,
+) -> View<'a> {
+    let entry = transition::arrival(app, id, content, own);
+    container(entry)
+        .width(Fill)
+        .align_x(if own {
+            Alignment::End
+        } else {
+            Alignment::Start
+        })
+        .padding(iced::Padding::default().top(if grouped { 0. } else { 6. }))
+        .into()
 }
 
 pub(super) fn conversation(app: &App) -> View<'_> {
@@ -19,7 +147,7 @@ pub(super) fn conversation(app: &App) -> View<'_> {
                 quiet("Choose a text channel, or start a community of your own."),
                 primary(
                     "Create or join a community",
-                    Some(Message::Pane(Pane::Manage))
+                    Some(Message::Pane(Pane::JoinCommunity))
                 ),
             ]
             .spacing(14)
@@ -28,7 +156,7 @@ pub(super) fn conversation(app: &App) -> View<'_> {
         .center(Fill)
         .into();
     };
-    let mut rows = column![].spacing(4).padding([12, 24]).width(Fill);
+    let mut rows = column![].spacing(4).padding([12, 20]).width(Fill);
     if app.chat.before.is_some() {
         rows = rows.push(
             container(
@@ -47,9 +175,17 @@ pub(super) fn conversation(app: &App) -> View<'_> {
     let mut matches = 0;
     let mut previous: Option<&Line> = None;
     let mut last_date = None;
-    let today = OffsetDateTime::now_utc().to_offset(app.offset).date();
+    let current = OffsetDateTime::now_utc().to_offset(app.offset);
+    let today = current.date();
     for line in app.chat.lines.values() {
-        if !matches_query(&search, &line.author, &line.body) {
+        let member = app.member(&line.author_id);
+        let username = member.map_or(&line.author, |m| &m.username);
+        let label = member
+            .and_then(|m| m.display_name.as_ref())
+            .unwrap_or(username);
+        if !matches_query(&search, username, &line.body)
+            && (search.starts_with("from:") || !matches_query(&search, label, &line.body))
+        {
             continue;
         }
         matches += 1;
@@ -68,11 +204,17 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             };
             rows = rows.push(
                 container(
-                    row![divider(), quiet(label).size(12).font(MEDIUM), divider()]
-                        .align_y(Alignment::Center)
-                        .spacing(14),
+                    row![
+                        divider(),
+                        container(quiet(label).size(12).font(MEDIUM))
+                            .padding([3, 11])
+                            .style(|theme| surface(colors(theme).raised, 12.)),
+                        divider()
+                    ]
+                    .align_y(Alignment::Center)
+                    .spacing(14),
                 )
-                .padding([9, 0]),
+                .padding([2, 0]),
             );
             last_date = Some(date);
         }
@@ -81,74 +223,132 @@ pub(super) fn conversation(app: &App) -> View<'_> {
                 p.author_id == line.author_id
                     && (0..300_000).contains(&line.unix_ms.saturating_sub(p.unix_ms))
             });
-        let message = text(&line.body)
-            .size(16)
-            .line_height(iced::widget::text::LineHeight::Relative(1.42))
-            .width(Fill);
-        if grouped {
-            rows = rows.push(context::area(
-                row![Space::new().width(50), message],
-                MenuTarget::Message(line.sequence),
-            ));
-        } else {
+        let own = own_id.as_deref() == Some(line.author_id.as_str());
+        let byline = (!grouped).then(|| {
             let when = timestamp.map_or_else(String::new, |t| {
                 format!("{:02}:{:02}", t.hour(), t.minute())
             });
-            let own = own_id.as_deref() == Some(line.author_id.as_str());
-            let mut byline = row![heading(&line.author, 15).font(BOLD)];
+            let name = heading(if own { "You" } else { label }, 14).font(BOLD);
+            let clock = quiet(when).size(12);
+            let label = if own {
+                row![clock, name.style(text::primary)]
+            } else {
+                row![name.style(author_color(&line.author_id)), clock]
+            };
+            label.spacing(8).align_y(Alignment::Center).into()
+        });
+        let entry = message_group(
+            app,
+            || avatar(app, &line.author_id, 34.),
+            &line.body,
+            own,
+            byline,
+            false,
+        );
+        let entry = quick_action(
+            app.motion_enabled(),
+            entry,
+            MenuTarget::Message(line.sequence),
             if own {
-                byline = byline.push(quiet("You").size(12).font(MEDIUM).style(text::primary));
-            }
-            let byline = byline
-                .push(quiet(when).size(12))
-                .spacing(10)
-                .align_y(Alignment::Center);
-            rows = rows.push(context::area(
-                container(
-                    row![
-                        avatar(&line.author_id, 38.),
-                        column![byline, message].spacing(3).width(Fill)
-                    ]
-                    .spacing(12),
-                )
-                .padding(iced::Padding::default().top(15.)),
-                MenuTarget::Message(line.sequence),
-            ));
-        }
+                ActionSide::Left
+            } else {
+                ActionSide::Right
+            },
+            COPY,
+            "Copy message",
+            move || Message::Copy(line.body.clone()),
+        );
+        rows = rows.push(message_row(
+            app,
+            ChatRow::Posted(line.sequence),
+            entry,
+            own,
+            grouped,
+        ));
         previous = Some(line);
     }
     let username = app
         .account
         .as_ref()
         .map_or("", |a| a.profile.user.username.as_str());
-    for pending in app
-        .chat
-        .pending
-        .iter()
-        .filter(|p| p.channel == channel.id && matches_query(&search, username, &p.body))
-    {
+    let now = current.unix_timestamp() * 1000 + i64::from(current.millisecond());
+    let mut continues = previous.is_some_and(|line| {
+        Some(&line.author_id) == own_id.as_ref()
+            && (0..300_000).contains(&now.saturating_sub(line.unix_ms))
+    }) && last_date == Some(today);
+    for pending in app.chat.pending.iter().filter(|p| {
+        p.channel == channel.id
+            && app.chat.shows_pending(p.key)
+            && matches_query(&search, username, &p.body)
+    }) {
         matches += 1;
-        let mut actions = row![quiet(if pending.failed {
+        let status = if pending.failed {
             "Send failed"
+        } else if app.online() {
+            "Sending…"
         } else {
-            "Pending confirmation"
-        })]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        if pending.failed {
-            actions = actions
-                .push(command("Retry", Message::PendingAction(pending.key, true)))
-                .push(
-                    command("Discard", Message::PendingAction(pending.key, false))
-                        .style(paint(Tone::Danger)),
-                );
-        }
-        rows = rows.push(
-            container(column![actions, text(&pending.body).size(15)].spacing(4))
-                .padding(12)
-                .width(Fill)
-                .style(plate),
+            "Queued"
+        };
+        let grouped = continues && !pending.failed && app.online();
+        let byline = if grouped {
+            None
+        } else {
+            let mut header = row![].spacing(8).align_y(Alignment::Center);
+            if pending.failed {
+                header = header
+                    .push(icon(CIRCLE_ALERT).size(14).style(text::danger))
+                    .push(quiet(status).size(12).style(text::danger));
+            } else {
+                header = header.push(quiet(status).size(12));
+            }
+            Some(
+                header
+                    .push(heading("You", 14).font(BOLD).style(text::primary))
+                    .into(),
+            )
+        };
+        let entry = message_group(
+            app,
+            || avatar(app, own_id.as_deref().unwrap_or_default(), 34.),
+            &pending.body,
+            true,
+            byline,
+            pending.failed,
         );
+        let entry = if grouped {
+            row![quiet(status).size(12), entry]
+                .align_y(Alignment::Center)
+                .spacing(8)
+                .into()
+        } else {
+            container(entry)
+                .padding(iced::Padding::default().left(34.))
+                .into()
+        };
+        rows = rows.push(message_row(
+            app,
+            ChatRow::Outgoing(pending.key),
+            entry,
+            true,
+            grouped,
+        ));
+        continues = !pending.failed;
+        if pending.failed {
+            rows = rows.push(
+                container(
+                    row![
+                        command("Retry", Message::PendingAction(pending.key, true))
+                            .padding([5, 10]),
+                        command("Discard", Message::PendingAction(pending.key, false))
+                            .padding([5, 10])
+                            .style(paint(Tone::Danger)),
+                    ]
+                    .spacing(6),
+                )
+                .align_right(Fill)
+                .padding(iced::Padding::default().right(44.)),
+            );
+        }
     }
     if app.chat.loading {
         rows = rows.push(quiet("Loading messages…"));
@@ -202,14 +402,49 @@ pub(super) fn conversation(app: &App) -> View<'_> {
                         .id("chat-search")
                         .on_input(Message::Search),
                     quiet(count),
-                    tool(X, "Close search", Message::ToggleSearch, Tone::Quiet)
+                    tool(app, X, "Close search", Message::ToggleSearch, Tone::Quiet)
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             )
             .padding([10, 20]),
         );
+    } else {
+        // Preserve the history widget when choosing a channel from a filtered chat.
+        content = content.push(column![]);
     }
+    let online = app.online();
+    let slash = crate::model::slash::input(&app.chat.compose).is_some();
+    let ready =
+        !app.chat.compose.trim().is_empty() && (!slash || (online && !app.slash.invoking()));
+    let face = if online {
+        art::plane(ready, app.motion_enabled())
+    } else if !slash {
+        container(text("Queue").size(13).font(MEDIUM))
+            .padding([0, 12])
+            .center_y(42)
+            .into()
+    } else {
+        art::plane(false, app.motion_enabled())
+    };
+    let send = tooltip(
+        button(face)
+            .padding(0)
+            .style(send_button)
+            .on_press_maybe(ready.then_some(Message::Send)),
+        text(if slash {
+            "Run command · Enter"
+        } else if online {
+            "Send message · Enter"
+        } else {
+            "Queue for delivery · Enter"
+        })
+        .size(13),
+        tooltip::Position::Top,
+    )
+    .gap(8)
+    .padding(8)
+    .style(plate);
     let composer = row![
         field(&format!("Message #{}", channel.name), &app.chat.compose)
             .id("composer")
@@ -232,25 +467,30 @@ pub(super) fn conversation(app: &App) -> View<'_> {
                     ..iced::widget::text_input::default(theme, status)
                 }
             }),
-        button(if app.online() {
-            View::from(icon(ARROW_UP).size(20).width(22).height(22))
-        } else {
-            View::from(text("Queue").size(13))
-        })
-        .padding(9)
-        .style(paint(Tone::Primary))
-        .on_press_maybe((!app.chat.compose.trim().is_empty()).then_some(Message::Send)),
+        (app.chat.compose.is_empty() && online).then(|| {
+            tooltip(
+                button(text("/").font(MEDIUM).size(18))
+                    .padding([6, 10])
+                    .style(paint(Tone::Quiet))
+                    .on_press(Message::Slash(crate::model::slash::Event::Open)),
+                text("Browse commands").size(13),
+                tooltip::Position::Top,
+            )
+            .style(plate)
+            .padding(8)
+        }),
+        send,
     ]
     .align_y(Alignment::Center)
     .spacing(8);
     let composer = container(composer)
-        .padding([6, 8])
+        .padding([7, 8])
         .width(Fill)
         .style(|theme| {
             let c = colors(theme);
             container::Style {
-                border: Border::default().color(c.line).width(1).rounded(16),
-                ..surface(c.raised, 16.)
+                border: Border::default().color(c.line).width(1).rounded(20),
+                ..surface(c.raised, 20.)
             }
         });
     let history = scrollable(rows)
@@ -280,28 +520,95 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             .padding(10),
         );
     }
-    content = content.push(timeline).push(
-        container(composer)
-            .padding(iced::Padding::new(20.).top(10.))
-            .width(Fill),
-    );
-    if !app.people_visible() {
-        return content.into();
+    let suggestions = super::slash::suggestions(app).unwrap_or_else(|| Space::new().into());
+    content = content
+        .push(transition::history(app, channel.id, timeline.into()))
+        .push(
+            container(column![suggestions, composer].spacing(if slash { 6 } else { 0 }))
+                .padding(iced::Padding::new(20.).top(10.))
+                .width(Fill),
+        );
+    // Keep the timeline and composer in the same tree slots when the drawer closes.
+    let mut body = row![content].height(Fill);
+    if app.people_visible() || app.people_animating {
+        let panel = row![
+            container(Space::new())
+                .width(1)
+                .height(Fill)
+                .style(|theme| surface(colors(theme).line, 0.)),
+            people(app)
+        ]
+        .height(Fill);
+        body = body.push(feedback::highlight(
+            panel.into(),
+            app.motion_enabled(),
+            Effect::Drawer {
+                open: app.people_visible(),
+                moving: app.people_animating,
+            },
+        ));
     }
-    row![
-        content,
-        container(Space::new())
-            .width(1)
-            .height(Fill)
-            .style(|theme| surface(colors(theme).line, 0.)),
-        people(app)
-    ]
-    .height(Fill)
-    .into()
+    body.into()
+}
+
+#[derive(Clone, Copy)]
+enum ActionSide {
+    Left,
+    Right,
+}
+
+fn quick_action<'a>(
+    animate: bool,
+    content: View<'a>,
+    target: MenuTarget,
+    side: ActionSide,
+    glyph: char,
+    hint: &'static str,
+    action: impl Fn() -> Message + 'a,
+) -> View<'a> {
+    let member = matches!(target, MenuTarget::Member(_));
+    let entry = match side {
+        ActionSide::Left => container(content).padding(iced::Padding::default().left(34.)),
+        ActionSide::Right if member => container(content)
+            .width(Fill)
+            .padding(iced::Padding::from([4, 8]).right(36.)),
+        ActionSide::Right => container(content).padding(iced::Padding::default().right(34.)),
+    };
+    let action = tooltip(
+        button(icon(glyph).size(15).width(18).height(18))
+            .padding(4)
+            .style(paint(Tone::Quiet))
+            .on_press_with(action),
+        text(hint).size(13),
+        if member || matches!(side, ActionSide::Left) {
+            tooltip::Position::Left
+        } else {
+            tooltip::Position::Right
+        },
+    )
+    .padding(7)
+    .gap(4)
+    .style(plate);
+    let layer = container(action).width(Fill).align_x(match side {
+        ActionSide::Left => Alignment::Start,
+        ActionSide::Right => Alignment::End,
+    });
+    let layer = if member {
+        layer.center_y(Fill)
+    } else {
+        layer.align_bottom(Fill)
+    };
+    let row = iced::widget::hover(entry, layer.padding(4));
+    let content = if member {
+        feedback::highlight(row, animate, Effect::Row)
+    } else {
+        row
+    };
+    context::area(content, target)
 }
 
 fn people(app: &App) -> View<'_> {
-    let mut groups = column![].spacing(14);
+    let mut groups = column![].spacing(4);
     for here in [true, false] {
         let members = app
             .members
@@ -322,23 +629,43 @@ fn people(app: &App) -> View<'_> {
                     .size(11)
                     .font(BOLD),
             )
-            .padding(iced::Padding::default().top(8.)),
+            .padding(iced::Padding::default().top(12.).left(8.).bottom(4.)),
         );
         for member in members {
             let id = member.user_id.to_string();
-            let mut identity = column![heading(&member.username, 14)]
-                .width(Fill)
-                .spacing(2);
+            let mut identity = column![heading(
+                member.display_name.as_ref().unwrap_or(&member.username),
+                14
+            )]
+            .width(Fill)
+            .spacing(2);
             if member.role != Role::Member {
                 identity = identity.push(quiet(member.role.to_string()).size(12));
             }
-            let mut entry = row![avatar(&id, 34.), identity]
+            let mut portrait = iced::widget::stack![avatar(app, &id, 34.)];
+            if here {
+                let dot = container(Space::new()).width(12).height(12).style(|theme| {
+                    let c = colors(theme);
+                    container::Style {
+                        border: Border::default().rounded(6).width(2).color(c.sidebar),
+                        ..surface(c.live, 6.)
+                    }
+                });
+                portrait = portrait.push(container(dot).align_right(Fill).align_bottom(Fill));
+            }
+            let entry = row![portrait, identity]
                 .align_y(Alignment::Center)
                 .spacing(10);
-            if here {
-                entry = entry.push(presence());
-            }
-            groups = groups.push(context::area(entry, MenuTarget::Member(member.user_id)));
+            let uid = member.user_id;
+            groups = groups.push(quick_action(
+                app.motion_enabled(),
+                entry.into(),
+                MenuTarget::Member(uid),
+                ActionSide::Right,
+                USER_ROUND,
+                "View profile",
+                move || Message::Federated(crate::model::federation::Event::SeeProfile(uid)),
+            ));
         }
     }
     if app.members.is_empty() {
@@ -351,7 +678,7 @@ fn people(app: &App) -> View<'_> {
     container(scrollable(groups.width(Fill)).direction(vertical_scroll()))
         .width(218)
         .height(Fill)
-        .padding(18)
+        .padding([8, 10])
         .style(|theme| surface(colors(theme).sidebar.scale_alpha(0.55), 0.))
         .into()
 }
@@ -365,5 +692,57 @@ mod tests {
         assert!(matches_query("from:theo", "Theo", "hello"));
         assert!(!matches_query("from:theo", "Theodore", "hi Theo"));
         assert!(matches_query("theo", "Jamie", "hi Theo"));
+    }
+
+    #[test]
+    fn message_action_copies_only_on_click_and_preserves_right_click() {
+        use iced::{
+            Font, Rectangle, Renderer, Size,
+            advanced::{Layout, Shell, clipboard, layout::Limits, widget::Tree},
+            mouse,
+        };
+        let renderer = Renderer::new(Font::DEFAULT, 16.into());
+        let size = Size::new(320., 60.);
+        let mut entry = quick_action(
+            true,
+            container(text("Example")).width(Fill).height(36).into(),
+            MenuTarget::Message(42),
+            ActionSide::Right,
+            COPY,
+            "Copy message",
+            || Message::Copy("Example".into()),
+        );
+        let widget = entry.as_widget_mut();
+        let mut tree = Tree::new(&*widget);
+        let node = widget.layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+        let mut click = |x, button| {
+            let mut messages = vec![];
+            let point = iced::Point::new(x, 14.);
+            for event in [
+                mouse::Event::CursorMoved { position: point },
+                mouse::Event::ButtonPressed(button),
+                mouse::Event::ButtonReleased(button),
+            ] {
+                widget.update(
+                    &mut tree,
+                    &iced::Event::Mouse(event),
+                    Layout::new(&node),
+                    mouse::Cursor::Available(point),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &Rectangle::with_size(size),
+                );
+            }
+            messages
+        };
+        assert!(click(20., mouse::Button::Left).is_empty());
+        assert!(
+            matches!(click(305., mouse::Button::Left).as_slice(), [Message::Copy(body)] if body == "Example")
+        );
+        assert!(matches!(
+            click(20., mouse::Button::Right).as_slice(),
+            [Message::ShowMenu(MenuTarget::Message(42))]
+        ));
     }
 }

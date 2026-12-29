@@ -7,11 +7,16 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
 bytes.workspace = true
 directories.workspace = true
 futures-util.workspace = true
-iced = { workspace = true, features = ["canvas", "image-without-codecs"] }
+iced = { workspace = true, features = ["advanced", "canvas", "image-without-codecs"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+flate2 = "1"
 rand.workspace = true
+rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio"] }
 relay-client-sdk.workspace = true
 relay-media-server = { workspace = true, features = ["hardware-video"] }
 relay-protocol.workspace = true
@@ -19,11 +24,12 @@ serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["sqlite-bundled"] }
 time = { version = "0.3", features = ["local-offset"] }
-tokio = { workspace = true, features = ["fs", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "sync", "time"] }
 uuid.workspace = true
 webbrowser = "1"
 
 [target.'cfg(windows)'.dependencies]
+tempfile.workspace = true
 global-hotkey = "0.11"
 hex = "0.4"
 keyring = { version = "3.6", features = ["windows-native"] }
@@ -32,19 +38,20 @@ reqwest.workspace = true
 ring.workspace = true
 rustls.workspace = true
 semver = "1"
-tokio = { workspace = true, features = ["io-util"] }
 tray-icon = { version = "0.29", default-features = false }
 windows-capture = "2.0.1"
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-msmf"] }
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
 wasapi = "0.29"
 windows-core = "0.101"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
-axum.workspace = true
+iced_tiny_skia = { version = "0.14.1", default-features = false }
+tiny-skia = { version = "0.11.4", default-features = false }
 opus.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 
-[lints]
-workspace = true
+[lints.rust]
+# The native overlay is the only module allowed to call Win32 directly.
+unsafe_code = "deny"

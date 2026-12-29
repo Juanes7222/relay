@@ -1,0 +1,144 @@
+:root {
+  color-scheme: dark;
+  --sidebar: #14141d;
+  --panel: #242430;
+  --line: #373743;
+  --title: #f8f6f4;
+  --body: #dcdbe2;
+  --accent: #ffb878;
+  --live: #79dbac;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  color: var(--title);
+  background: var(--sidebar);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  display: grid;
+  min-height: 100vh;
+  min-height: 100svh;
+  margin: 0;
+  padding: clamp(1rem, 5vw, 3rem);
+  place-items: center;
+}
+
+main {
+  width: min(100%, 37rem);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 1.25rem;
+  box-shadow: 0 1.5rem 5rem #101017a0;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  padding: 1.25rem clamp(1.25rem, 6vw, 2.5rem);
+  border-bottom: 1px solid var(--line);
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+.mark {
+  display: flex;
+  align-items: center;
+  gap: .18rem;
+  height: 1.75rem;
+}
+
+.mark i {
+  width: .32rem;
+  height: .65rem;
+  border-radius: 1rem;
+  background: #ff817b;
+  transform: rotate(15deg);
+}
+
+.mark i:nth-child(2) {
+  height: 1.42rem;
+  background: #ff9b6d;
+}
+
+.mark i:nth-child(3) {
+  height: .85rem;
+  background: #ffc580;
+}
+
+.status {
+  padding: clamp(1.5rem, 6vw, 2.5rem);
+}
+
+.check {
+  display: grid;
+  width: 2.5rem;
+  height: 2.5rem;
+  margin-bottom: 1.1rem;
+  place-items: center;
+  border: 1px solid #79dbac5c;
+  border-radius: .75rem;
+  color: var(--live);
+  background: #79dbac16;
+}
+
+.check::before {
+  width: .85rem;
+  height: .45rem;
+  margin-bottom: .22rem;
+  border-bottom: 2px solid;
+  border-left: 2px solid;
+  transform: rotate(-45deg);
+  content: "";
+}
+
+h1 {
+  margin: 0 0 .65rem;
+  font-size: clamp(1.65rem, 6vw, 2.35rem);
+  line-height: 1.12;
+  letter-spacing: -.025em;
+}
+
+p {
+  max-width: 42ch;
+  margin: 0;
+  color: var(--body);
+  line-height: 1.55;
+}
+
+form:not([hidden]) {
+  display: grid;
+  gap: .65rem;
+  margin-top: 1.35rem;
+}
+
+input, button {
+  min-height: 2.75rem;
+  border-radius: .55rem;
+  font: inherit;
+}
+
+input {
+  width: 100%;
+  padding: .55rem .8rem;
+  color: var(--title);
+  background: var(--sidebar);
+  border: 1px solid #6e6d7e;
+}
+
+button {
+  justify-self: start;
+  padding: .55rem 1.2rem;
+  border: 0;
+  color: var(--sidebar);
+  background: var(--accent);
+  font-weight: 650;
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}

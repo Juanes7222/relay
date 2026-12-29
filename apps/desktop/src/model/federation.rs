@@ -1,3 +1,5 @@
+use std::{net::Ipv4Addr, num::NonZeroU16, sync::Arc};
+
 use iced::Task;
 use relay_client_sdk::federation::{
     AccountChange, AccountVerification, Accounts, Attempt, Completion, Directory, PublicProfile,
@@ -5,6 +7,9 @@ use relay_client_sdk::federation::{
 };
 
 use super::{App, Control, Error, Instant, Login, Message, Profile, Uuid, describe, vault};
+
+mod loopback;
+use loopback::BrowserHandoff;
 
 #[derive(Default)]
 pub struct Federation {
@@ -23,6 +28,14 @@ pub struct Federation {
     run: u64,
 }
 
+impl Federation {
+    pub fn open_registration(&self) -> bool {
+        self.directory
+            .as_ref()
+            .is_some_and(|directory| directory.open_federated_registration)
+    }
+}
+
 #[derive(Clone)]
 pub struct Waiting {
     api: Control,
@@ -31,6 +44,7 @@ pub struct Waiting {
     pub title: &'static str,
     pub checking: bool,
     deadline: Instant,
+    handoff: Option<Arc<BrowserHandoff>>,
 }
 
 #[derive(Clone)]
@@ -59,13 +73,26 @@ pub enum Poll {
 }
 
 #[derive(Clone)]
+pub enum StartError {
+    Api(Error),
+    Loopback,
+    ServerUpdate,
+}
+
+impl From<Error> for StartError {
+    fn from(error: Error) -> Self {
+        Self::Api(error)
+    }
+}
+
+#[derive(Clone)]
 pub enum Event {
     LoadProviders,
     ToggleLegacy,
     Providers(String, Result<Directory, Error>),
     SignIn(String),
     Verify(AccountVerification),
-    Started(u64, Result<Box<Waiting>, Error>),
+    Started(u64, Result<Box<Waiting>, StartError>),
     OpenBrowser,
     BrowserOpened(u64, bool),
     Poll(u64, Result<Poll, Error>),
@@ -104,6 +131,7 @@ impl App {
                     Err(Error::Rejected { status: 404, .. }) => Some(Directory {
                         providers: Vec::new(),
                         legacy_registration: true,
+                        open_federated_registration: false,
                     }),
                     Err(error) => {
                         self.error = Some(describe(error));
@@ -120,9 +148,20 @@ impl App {
                         self.federation.waiting = Some(*waiting);
                         return self.open_identity_browser();
                     }
-                    Err(error) => {
+                    Err(StartError::Api(error)) => {
                         self.busy = false;
                         self.identity_failure(error);
+                    }
+                    Err(StartError::Loopback) => {
+                        self.busy = false;
+                        self.error = Some(
+                            "Relay could not start browser sign-in on this device. Try again."
+                                .into(),
+                        );
+                    }
+                    Err(StartError::ServerUpdate) => {
+                        self.busy = false;
+                        self.error = Some("This server needs an update to support sign-in without a pairing code.".into());
                     }
                 }
             }
@@ -163,7 +202,16 @@ impl App {
                 }
             }
             Event::Accounts(generation, result) if generation == self.generation => match result {
-                Ok(accounts) => self.federation.accounts = Some(accounts),
+                Ok(accounts) => {
+                    if let Some(account) = self.account.as_mut() {
+                        account
+                            .profile
+                            .user
+                            .display_name
+                            .clone_from(&accounts.profile.display_name);
+                    }
+                    self.federation.accounts = Some(accounts);
+                }
                 Err(Error::Rejected { status: 404, .. }) => self.federation.accounts = None,
                 Err(error) if error.unauthorized() => return self.expired(),
                 Err(error) => self.error = Some(identity_error(error)),
@@ -199,7 +247,10 @@ impl App {
                         .is_some_and(|(id, _)| *id == user) =>
             {
                 match result {
-                    Ok(profile) => self.federation.peer = Some((user, Some(profile))),
+                    Ok(profile) => {
+                        self.federation.peer = Some((user, Some(profile)));
+                        return self.fetch_pictures();
+                    }
                     Err(error) if error.unauthorized() => return self.expired(),
                     Err(error) => {
                         self.federation.peer = None;
@@ -214,6 +265,11 @@ impl App {
     }
 
     fn identity_failure(&mut self, error: Error) {
+        if self.account.is_none()
+            && matches!(&error, Error::Rejected { code, .. } if code == "invitation_required")
+        {
+            self.form.register = true;
+        }
         if matches!(&error, Error::Rejected { code, .. } if code == "verification_required")
             && let Some(accounts) = &mut self.federation.accounts
         {
@@ -263,23 +319,15 @@ impl App {
         let Some((api, voice_origin)) = self.login_endpoints() else {
             return Task::none();
         };
-        let (title, input) = if self.form.register {
-            let username = self.form.username.trim().to_owned();
-            let invitation = self.form.invite.trim().to_owned();
-            if username.is_empty() || invitation.is_empty() {
-                self.error = Some("Enter your Relay username and invitation code.".into());
+        let invitation = if self.form.register && !self.federation.open_registration() {
+            let invitation = self.form.invite.trim();
+            if invitation.is_empty() {
+                self.error = Some("Enter your invitation code.".into());
                 return Task::none();
             }
-            (
-                "Create a Relay account",
-                SignIn::Register {
-                    provider,
-                    username,
-                    invitation,
-                },
-            )
+            Some(invitation.to_owned())
         } else {
-            ("Sign in to Relay", SignIn::Login { provider })
+            None
         };
         let target = Target::SignIn {
             voice_origin,
@@ -289,8 +337,30 @@ impl App {
         let run = self.begin_identity_attempt();
         Task::perform(
             async move {
-                let attempt = api.start_sign_in(input).await?;
-                Ok(Box::new(Waiting::new(api, target, attempt, title)))
+                let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .map_err(|_| StartError::Loopback)?;
+                let address = listener.local_addr().map_err(|_| StartError::Loopback)?;
+                let loopback_port = NonZeroU16::new(address.port()).ok_or(StartError::Loopback)?;
+                let loopback_key = Uuid::new_v4();
+                let attempt = api
+                    .start_sign_in(SignIn::Continue {
+                        provider,
+                        invitation,
+                        loopback_port,
+                        loopback_key,
+                    })
+                    .await
+                    .map_err(|error| match &error {
+                        Error::Rejected { code, .. } if code == "invalid_json" => {
+                            StartError::ServerUpdate
+                        }
+                        _ => error.into(),
+                    })?;
+                let handoff = BrowserHandoff::serve(listener, address, loopback_key, api.origin());
+                let mut waiting = Waiting::new(api, target, attempt, "Continue in your browser");
+                waiting.handoff = Some(Arc::new(handoff));
+                Ok(Box::new(waiting))
             },
             move |result| message(Event::Started(run, result)),
         )
@@ -367,11 +437,19 @@ impl App {
         let run = self.federation.run;
         Task::perform(
             async move {
-                match waiting
-                    .api
-                    .complete_federation(&waiting.attempt, waiting.target.token())
-                    .await?
-                {
+                let completion = if let Some(handoff) = &waiting.handoff {
+                    let receipt = handoff.receipt();
+                    waiting
+                        .api
+                        .complete_browser_sign_in(&waiting.attempt, receipt.as_deref())
+                        .await?
+                } else {
+                    waiting
+                        .api
+                        .complete_federation(&waiting.attempt, waiting.target.token())
+                        .await?
+                };
+                match completion {
                     Completion::Pending => Ok(Poll::Pending),
                     Completion::Updated => Ok(Poll::Updated),
                     Completion::SignedIn { login } => match waiting.target {
@@ -468,6 +546,7 @@ impl Waiting {
             title,
             checking: false,
             deadline: Instant::now() + super::Duration::from_secs(300),
+            handoff: None,
         }
     }
 }
@@ -496,6 +575,7 @@ fn identity_error(error: Error) -> String {
         "password_rejected" => "The password was rejected.",
         "provider_unavailable" => "This provider is disabled or could not be reached. Try again or choose another provider.",
         "authorization_denied" => "Authorization was canceled or denied in the browser.",
+        "invitation_required" => "This server requires an invitation to create a Relay account.",
         "authentication_attempt_ended" => "This browser attempt ended. Start again in Relay.",
         "invalid_provider_response" | "provider_response_replayed" => "Relay could not verify the provider response. Start again.",
         "external_profile_identity_mismatch" => "Sign in to the connected external account to import its profile.",

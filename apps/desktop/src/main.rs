@@ -4,14 +4,17 @@ mod cache;
 mod call;
 mod conversation;
 mod model;
+mod overlay;
 mod platform;
 mod remote;
+mod server_config;
 mod settings;
 #[cfg(windows)]
 mod updates;
 mod vault;
 mod video;
 mod view;
+mod voice_shortcuts;
 
 use iced::{Font, Size, keyboard, window};
 use model::{App, Message};
@@ -42,77 +45,97 @@ fn main() -> iced::Result {
 }
 
 fn run(#[cfg(windows)] updates: Option<updates::Session>) -> iced::Result {
-    let application = iced::application(
+    let application = iced::daemon(
         move || {
-            App::boot(
+            let (mut app, boot) = App::boot(
                 #[cfg(windows)]
                 updates.clone(),
-            )
+            );
+            let (id, open) = window::open(window::Settings {
+                icon: window::icon::from_rgba(platform::icon_rgba(), 32, 32).ok(),
+                size: Size::new(1160.0, 780.0),
+                min_size: Some(Size::new(760.0, 540.0)),
+                exit_on_close_request: false,
+                ..window::Settings::default()
+            });
+            app.windows.main = id;
+            (app, iced::Task::batch([open.discard(), boot]))
         },
         App::update,
-        view::view,
+        view::window_view,
     );
     application
         .font(include_bytes!("../assets/lucide.ttf").as_slice())
-        .title("Relay")
-        .theme(view::theme)
+        .title(|app: &App, id| {
+            if app.windows.main == id {
+                "Relay".to_owned()
+            } else {
+                "Relay · Picture in picture".to_owned()
+            }
+        })
+        .theme(|app: &App, id| {
+            if app.windows.main == id {
+                view::theme(app)
+            } else {
+                view::palette_theme(true)
+            }
+        })
         .subscription(|app| {
             iced::Subscription::batch([
                 app.subscriptions(),
-                iced::event::listen_with(|event, _, id| match event {
-                    iced::Event::Window(window::Event::Unfocused) => {
-                        Some(Message::CheckMinimized(id))
-                    }
-                    iced::Event::Window(window::Event::Focused) => Some(Message::Minimized(false)),
-                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                        key: keyboard::Key::Character(key),
-                        modifiers,
-                        repeat: false,
-                        ..
-                    }) if modifiers.command() && key.eq_ignore_ascii_case("f") => {
-                        Some(Message::Find)
-                    }
-                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                        key: keyboard::Key::Character(key),
-                        modifiers,
-                        repeat: false,
-                        ..
-                    }) if modifiers == keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT => {
-                        match key.as_ref() {
-                            "m" | "M" => Some(Message::Mute),
-                            "d" | "D" => Some(Message::Deafen),
-                            _ => None,
+                iced::event::listen_with(|event, _, id| {
+                    let msg = match event {
+                        iced::Event::Window(window::Event::Unfocused) => {
+                            Some(Message::CheckMinimized(id))
                         }
-                    }
-                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                        key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                        ..
-                    }) => Some(Message::Dismiss),
-                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                        key: keyboard::Key::Named(keyboard::key::Named::Tab),
-                        modifiers,
-                        ..
-                    }) => Some(if modifiers.shift() {
-                        Message::FocusPrevious
-                    } else {
-                        Message::FocusNext
-                    }),
-                    _ => None,
-                }),
+                        iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused),
+                        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                            key: keyboard::Key::Character(key),
+                            modifiers,
+                            repeat: false,
+                            ..
+                        }) if modifiers.command() && key.eq_ignore_ascii_case("f") => {
+                            Some(Message::Find)
+                        }
+                        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                            ..
+                        }) => Some(Message::Dismiss),
+                        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+                            modifiers,
+                            ..
+                        }) => Some(if modifiers.shift() {
+                            Message::FocusPrevious
+                        } else {
+                            Message::FocusNext
+                        }),
+                        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                            key,
+                            modifiers,
+                            repeat: false,
+                            ..
+                        }) => voice_shortcuts::Chord::from_key(&key, modifiers)
+                            .map(Message::VoiceShortcut),
+                        _ => None,
+                    }?;
+                    Some((id, msg))
+                })
+                .with(app.windows.main)
+                .filter_map(|(main, (id, msg))| (id == main).then_some(msg)),
             ])
         })
-        .scale_factor(|app| f32::from(app.prefs.scale) / 100.0)
+        .scale_factor(|app, id| {
+            if app.windows.main == id {
+                f32::from(app.prefs.scale) / 100.0
+            } else {
+                1.0
+            }
+        })
         .default_font(if cfg!(windows) {
             Font::with_name("Segoe UI")
         } else {
             Font::DEFAULT
-        })
-        .window(window::Settings {
-            icon: window::icon::from_rgba(platform::icon_rgba(), 32, 32).ok(),
-            size: Size::new(1160.0, 780.0),
-            min_size: Some(Size::new(760.0, 540.0)),
-            exit_on_close_request: false,
-            ..window::Settings::default()
         })
         .run()
 }

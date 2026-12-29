@@ -36,16 +36,27 @@ pub(crate) fn routes() -> Router<App> {
 }
 
 #[derive(Serialize, sqlx::FromRow)]
-struct Community {
+pub(crate) struct Community {
     id: Uuid,
     name: String,
     role: Role,
+    is_public: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picture_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    banner_id: Option<Uuid>,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
 struct Member {
     user_id: Uuid,
     username: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picture_id: Option<Uuid>,
     role: Role,
 }
 
@@ -91,7 +102,7 @@ async fn list(
     cursor: Cursor,
 ) -> Result<Json<Page<Community>>> {
     let communities = sqlx::query_as(
-        "SELECT c.id, c.name, m.role FROM relay.memberships m
+        "SELECT c.id, c.name, m.role, c.is_public, c.description, c.picture_id, c.banner_id FROM relay.memberships m
          JOIN relay.communities c ON c.id = m.community_id
          WHERE m.user_id = $1 AND ($2::uuid IS NULL OR c.id > $2) ORDER BY c.id LIMIT 51",
     )
@@ -126,6 +137,10 @@ async fn create(
             id,
             name: name.into(),
             role: Role::Owner,
+            is_public: false,
+            description: None,
+            picture_id: None,
+            banner_id: None,
         }),
     ))
 }
@@ -136,7 +151,7 @@ async fn details(
     Ids(community): Ids<Uuid>,
 ) -> Result<Json<Community>> {
     let community = sqlx::query_as(
-        "SELECT c.id, c.name, m.role FROM relay.communities c
+        "SELECT c.id, c.name, m.role, c.is_public, c.description, c.picture_id, c.banner_id FROM relay.communities c
          JOIN relay.memberships m ON m.community_id = c.id WHERE c.id = $1 AND m.user_id = $2",
     )
     .bind(community)
@@ -157,16 +172,22 @@ async fn rename(
     let mut tx = app.pool.begin().await?;
     let role = lock_role(&mut tx, community, actor.user_id).await?;
     role.require_manager()?;
-    sqlx::query("UPDATE relay.communities SET name = $2 WHERE id = $1")
-        .bind(community)
-        .bind(name)
-        .execute(&mut *tx)
-        .await?;
+    let (is_public, description, picture_id, banner_id) = sqlx::query_as(
+        "UPDATE relay.communities SET name = $2 WHERE id = $1 RETURNING is_public, description, picture_id, banner_id",
+    )
+    .bind(community)
+    .bind(name)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(Community {
         id: community,
         name: name.into(),
         role,
+        is_public,
+        description,
+        picture_id,
+        banner_id,
     }))
 }
 
@@ -205,7 +226,7 @@ async fn members(
     let mut tx = app.pool.begin().await?;
     lock_role(&mut tx, community, actor.user_id).await?;
     let members = sqlx::query_as(
-        "SELECT u.id AS user_id, u.username, m.role FROM relay.memberships m
+        "SELECT u.id AS user_id, u.username, u.display_name, u.picture_id, m.role FROM relay.memberships m
          JOIN relay.users u ON u.id = m.user_id WHERE m.community_id = $1
          AND ($2::uuid IS NULL OR u.id > $2) ORDER BY u.id LIMIT 51",
     )

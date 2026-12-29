@@ -17,6 +17,7 @@ jobs:
     environment: desktop-release
     env:
       RELAY_UPDATE_PUBLIC_KEY: ${{ vars.RELAY_UPDATE_PUBLIC_KEY }}
+      RELAY_DESKTOP_BINARY: target/x86_64-pc-windows-msvc/release/relay-desktop.exe
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -42,9 +43,11 @@ jobs:
         run: |
           cargo test -p relay-desktop --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build -p relay-desktop --release --locked
+          ./packaging/windows/build-desktop.ps1
 
       - name: Build the per-user installer
+        env:
+          RELAY_DESKTOP_SERVER_URL: ${{ vars.RELAY_DESKTOP_SERVER_URL }}
         shell: pwsh
         run: |
           $compilerSource = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_1/innosetup-6.7.1.exe'
@@ -57,9 +60,33 @@ jobs:
           $setup = Start-Process -FilePath $compilerSetup -ArgumentList @('/PORTABLE=1', '/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NOICONS', '/SP-', ('/DIR="' + $compiler + '"')) -WindowStyle Hidden -Wait -PassThru
           if ($setup.ExitCode -ne 0) { exit $setup.ExitCode }
           $iscc = Join-Path $compiler 'ISCC.exe'
-          $package = Join-Path $PWD 'target/release/relay-desktop.exe'
+          $package = Join-Path $PWD $env:RELAY_DESKTOP_BINARY
           $output = Join-Path $PWD 'target/desktop-release'
-          & $iscc "/DRelayVersion=$env:RELAY_VERSION" "/DRelayChannel=$env:RELAY_UPDATE_CHANNEL" "/DRelayPackage=$package" "/O$output" packaging/windows/relay.iss
+          $compilerArgs = @("/DRelayVersion=$env:RELAY_VERSION", "/DRelayChannel=$env:RELAY_UPDATE_CHANNEL", "/DRelayPackage=$package", "/O$output")
+          if ($env:RELAY_DESKTOP_SERVER_URL) {
+            $address = $env:RELAY_DESKTOP_SERVER_URL.Trim()
+            $origin = $null
+            if ($address.Length -gt 1024 -or $address -match '[\x00-\x1f\x7f]' -or
+                ![Uri]::TryCreate($address, [UriKind]::Absolute, [ref]$origin) -or !$origin.Host -or
+                ($origin.Scheme -ne 'https' -and !($origin.Scheme -eq 'http' -and $origin.IsLoopback)) -or
+                $origin.UserInfo -or $origin.AbsolutePath -ne '/' -or $origin.Query -or $origin.Fragment) {
+              throw 'RELAY_DESKTOP_SERVER_URL must be an HTTPS origin, or HTTP on loopback.'
+            }
+            $config = Join-Path $env:RUNNER_TEMP 'relay-server-url.txt'
+            Set-Content -LiteralPath $config -Value $origin.AbsoluteUri -Encoding utf8NoBOM -NoNewline
+            $compilerArgs += "/DRelayServerUrlFile=$config"
+          }
+          & $iscc @compilerArgs packaging/windows/relay.iss
+
+      - name: Prepare matching FFmpeg sources and build instructions
+        shell: pwsh
+        run: |
+          $source = 'target/desktop-release/ffmpeg-8.1.4.tar.xz'
+          Invoke-WebRequest -Uri 'https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz' -OutFile $source -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ine '8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac') {
+            throw 'FFmpeg source archive hash mismatch.'
+          }
+          Compress-Archive -Path apps/desktop/assets/ffmpeg/NOTICE.txt,apps/desktop/assets/ffmpeg/COPYING.LGPLv2.1,apps/desktop/assets/ffmpeg/LICENSE.md,apps/desktop/assets/ffmpeg/CREDITS,apps/desktop/assets/ffmpeg/rebuild.sh -DestinationPath target/desktop-release/ffmpeg-notices.zip
 
       - name: Sign the Windows update manifest
         env:
@@ -67,7 +94,7 @@ jobs:
         shell: pwsh
         run: |
           $packageUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/relay-desktop.exe"
-          python packaging/windows/sign_update.py --version $env:RELAY_VERSION --channel $env:RELAY_UPDATE_CHANNEL --package target/release/relay-desktop.exe --url $packageUrl --output target/desktop-release/manifest.json
+          python packaging/windows/sign_update.py --version $env:RELAY_VERSION --channel $env:RELAY_UPDATE_CHANNEL --package $env:RELAY_DESKTOP_BINARY --url $packageUrl --output target/desktop-release/manifest.json
 
       - name: Publish package and update the channel feed
         env:
@@ -84,7 +111,7 @@ jobs:
             if (($published | ConvertFrom-Json).isDraft) { throw 'Resolve the incomplete draft release before retrying.' }
             gh release download $release --pattern manifest.json --dir target/desktop-release --clobber
           } else {
-            gh release create $release --verify-tag --title "Relay Desktop $env:RELAY_VERSION" --generate-notes @options target/release/relay-desktop.exe target/desktop-release/RelayDesktopSetup.exe $manifest
+            gh release create $release --verify-tag --title "Relay Desktop $env:RELAY_VERSION" --generate-notes @options $env:RELAY_DESKTOP_BINARY target/desktop-release/RelayDesktopSetup.exe $manifest target/desktop-release/ffmpeg-8.1.4.tar.xz target/desktop-release/ffmpeg-notices.zip
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           gh release view $feed --json tagName 2>$null | Out-Null

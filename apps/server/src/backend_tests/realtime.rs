@@ -10,7 +10,7 @@ use relay_client_sdk::{Client, Status};
 use relay_protocol::v1::{
     ClientHello, Envelope, MAX_REALTIME_BYTES, PROTOCOL_MAJOR, SubscribeText, envelope::Payload,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     sync::watch,
@@ -121,6 +121,174 @@ impl Drop for Run {
 
 fn endpoint(address: SocketAddr) -> String {
     format!("ws://{address}/api/v1/realtime")
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn slash_commands_enforce_scope_and_deliver_one_durable_result() {
+    let run = Run::new().await;
+    let fixture = &run.fixture;
+    let commands = format!("{}/commands", run.community);
+    let welcome = format!("{commands}/welcome");
+    let room_catalog = format!("{}/channels/{}/commands", run.community, run.room);
+    let other = fixture
+        .api(
+            "POST",
+            &format!("{}/channels", run.community),
+            Some(&run.owner),
+            json!({"name":"Other","kind":"text","minimum_role":"member"}),
+            201,
+        )
+        .await;
+    let other_room: Uuid = value(&other, "id").parse().unwrap();
+    let settings = json!({
+        "description":"Welcome someone", "response":"Welcome, {text}!",
+        "minimum_role":"admin", "channel_id":run.room, "enabled":true,
+    });
+
+    fixture
+        .api("POST", &welcome, Some(&run.member), settings.clone(), 403)
+        .await;
+    fixture
+        .api("GET", &commands, Some(&run.member), Value::Null, 403)
+        .await;
+    fixture
+        .api("POST", &welcome, Some(&run.owner), settings.clone(), 201)
+        .await;
+    fixture
+        .api("POST", &welcome, Some(&run.owner), settings.clone(), 409)
+        .await;
+    fixture
+        .api("GET", &room_catalog, Some(&run.outsider), Value::Null, 404)
+        .await;
+    let member_entries = fixture
+        .api("GET", &room_catalog, Some(&run.member), Value::Null, 200)
+        .await;
+    assert!(!has_slash_command(&member_entries, "welcome"));
+    assert!(has_slash_command(&member_entries, "roll"));
+    let owner_entries = fixture
+        .api("GET", &room_catalog, Some(&run.owner), Value::Null, 200)
+        .await;
+    assert!(has_slash_command(&owner_entries, "welcome"));
+
+    let endpoint = endpoint(run.address);
+    let mut owner = Client::start(&endpoint, &run.owner).unwrap();
+    let mut member = Client::start(&endpoint, &run.member).unwrap();
+    let mut outsider = Client::start(&endpoint, &run.outsider).unwrap();
+    connected(&mut member, run.room).await;
+    for (client, room, code) in [
+        (&mut owner, other_room, "command_unavailable"),
+        (&mut member, run.room, "command_unavailable"),
+        (&mut outsider, run.room, "not_found"),
+    ] {
+        let denied = client
+            .invoke_slash(room, Uuid::new_v4(), "welcome".into(), "Relay".into())
+            .unwrap();
+        assert!(
+            matches!(response(client, denied).await, Payload::RealtimeError(error) if error.code == code)
+        );
+    }
+    let key = Uuid::new_v4();
+    let request = owner
+        .invoke_slash(run.room, key, "welcome".into(), "Relay".into())
+        .unwrap();
+    let Payload::TextAccepted(ack) = response(&mut owner, request).await else {
+        panic!("expected command acknowledgement")
+    };
+    let posted = ack.message.unwrap();
+    assert_eq!(posted.text, "Welcome, Relay!");
+    let event = until(&mut member, |event| {
+        matches!(event.payload, Some(Payload::TextCreated(_)))
+    })
+    .await;
+    assert!(
+        matches!(event.payload, Some(Payload::TextCreated(created)) if created.message.as_ref() == Some(&posted))
+    );
+
+    let mut disabled = settings;
+    disabled["enabled"] = json!(false);
+    fixture
+        .api("PUT", &welcome, Some(&run.owner), disabled, 200)
+        .await;
+    let key_retry = owner
+        .invoke_slash(run.room, key, "welcome".into(), "Relay".into())
+        .unwrap();
+    assert!(
+        matches!(response(&mut owner, key_retry).await, Payload::TextAccepted(ack) if ack.message.as_ref() == Some(&posted))
+    );
+    let key_changed = owner
+        .invoke_slash(run.room, key, "welcome".into(), "other".into())
+        .unwrap();
+    assert!(
+        matches!(response(&mut owner, key_changed).await, Payload::RealtimeError(error) if error.code == "idempotency_conflict")
+    );
+    let same_key_plain = owner.create(run.room, key, posted.text.clone()).unwrap();
+    assert!(
+        matches!(response(&mut owner, same_key_plain).await, Payload::RealtimeError(error) if error.code == "idempotency_conflict")
+    );
+    let disabled = owner
+        .invoke_slash(run.room, Uuid::new_v4(), "welcome".into(), "Relay".into())
+        .unwrap();
+    assert!(
+        matches!(response(&mut owner, disabled).await, Payload::RealtimeError(error) if error.code == "command_unavailable")
+    );
+    fixture
+        .api("DELETE", &welcome, Some(&run.owner), Value::Null, 204)
+        .await;
+
+    let history = member.history(run.room, None, 12).unwrap();
+    assert!(
+        matches!(response(&mut member, history).await, Payload::TextHistory(history) if history.messages == [posted])
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn slash_builtin_overrides_can_be_reset_and_rolls_are_idempotent() {
+    let run = Run::new().await;
+    let fixture = &run.fixture;
+    let roll = format!("{}/commands/roll", run.community);
+    let catalog = format!("{}/channels/{}/commands", run.community, run.room);
+    fixture.api("PUT", &roll, Some(&run.owner), json!({
+        "description":"Disabled for now", "response":null, "minimum_role":"member", "enabled":false,
+    }), 200).await;
+    let entries = fixture
+        .api("GET", &catalog, Some(&run.member), Value::Null, 200)
+        .await;
+    assert!(!has_slash_command(&entries, "roll"));
+    fixture
+        .api("DELETE", &roll, Some(&run.owner), Value::Null, 204)
+        .await;
+    let entries = fixture
+        .api("GET", &catalog, Some(&run.member), Value::Null, 200)
+        .await;
+    assert!(has_slash_command(&entries, "roll"));
+
+    let mut member = Client::start(&endpoint(run.address), &run.member).unwrap();
+    let key = Uuid::new_v4();
+    let first = member
+        .invoke_slash(run.room, key, "roll".into(), "20".into())
+        .unwrap();
+    let result = response(&mut member, first).await;
+    let Payload::TextAccepted(ack) = &result else {
+        panic!("expected roll acknowledgement")
+    };
+    let text = &ack.message.as_ref().unwrap().text;
+    let (_, rolled) = text.split_once("Rolled ").unwrap();
+    let (rolled, _) = rolled.split_once(" (d20)").unwrap();
+    assert!((1..=20).contains(&rolled.parse::<u16>().unwrap()));
+    let retry = member
+        .invoke_slash(run.room, key, "roll".into(), "20".into())
+        .unwrap();
+    assert_eq!(response(&mut member, retry).await, result);
+}
+
+fn has_slash_command(entries: &Value, name: &str) -> bool {
+    entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["name"] == name)
 }
 
 async fn until(client: &mut Client, check: impl Fn(&Envelope) -> bool) -> Envelope {

@@ -24,7 +24,7 @@ pub enum Event {
     Connected,
     Recovering,
     Stats(Box<AudioState>, NetworkStats),
-    Roster(Vec<String>),
+    Roster { users: Vec<String>, initial: bool },
     Video(video::Event),
     Ended(&'static str),
 }
@@ -46,10 +46,17 @@ enum CallState {
 
 impl Call {
     pub fn set_visible(&self, visible: bool) {
-        self.state.send_replace(if visible {
+        let next = if visible {
             CallState::Visible
         } else {
             CallState::Background
+        };
+        self.state.send_if_modified(|state| {
+            if *state == next {
+                return false;
+            }
+            *state = next;
+            true
         });
     }
 }
@@ -161,6 +168,7 @@ async fn run(
                     video.send_modify(|request| {
                         request.capture = [None, None];
                         request.watching.clear();
+                        request.overlay_cameras.clear();
                     });
                     let _ = events
                         .send(Event::Video(video::Event::Available(false)))
@@ -231,7 +239,10 @@ async fn active(
     let audio = controls.state();
     let mut roster = session.roster();
     let initial_roster = roster.borrow_and_update().clone();
-    let _ = events.try_send(Event::Roster(initial_roster));
+    let _ = events.try_send(Event::Roster {
+        users: initial_roster,
+        initial: true,
+    });
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut network = NetworkStats::default();
@@ -247,7 +258,7 @@ async fn active(
                     break true;
                 }
                 let current = roster.borrow_and_update().clone();
-                let _ = events.try_send(Event::Roster(current));
+                let _ = events.try_send(Event::Roster { users: current, initial: false });
             }
             outcome = &mut worker => {
                 joined = true;

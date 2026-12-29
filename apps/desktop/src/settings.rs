@@ -8,6 +8,9 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 
+use crate::overlay::OverlayPreferences;
+use crate::voice_shortcuts::Bindings;
+
 #[derive(Debug, Clone)]
 pub struct SettingsStore(pub(crate) SqlitePool);
 
@@ -25,6 +28,8 @@ pub struct Preferences {
     pub output: String,
     pub noise: bool,
     pub echo: bool,
+    pub overlay: OverlayPreferences,
+    pub voice_shortcuts: Bindings,
 }
 
 impl Default for Preferences {
@@ -41,6 +46,8 @@ impl Default for Preferences {
             output: "Current system output".into(),
             noise: true,
             echo: false,
+            overlay: OverlayPreferences::default(),
+            voice_shortcuts: Bindings::default(),
         }
     }
 }
@@ -126,6 +133,79 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn call_shortcuts_load_defaults_and_keep_rebindings_across_restarts() {
+        use crate::voice_shortcuts::{Action, Binding};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open_in(dir.path()).await.unwrap();
+        sqlx::query("UPDATE desktop_state SET preferences = '{\"dark\":false}' WHERE id = 1")
+            .execute(&store.0)
+            .await
+            .unwrap();
+        let mut preferences = store.preferences().await.unwrap();
+        assert_eq!(
+            preferences.voice_shortcuts.get(Action::Mute).shortcut,
+            "Ctrl+M"
+        );
+        let binding = Binding {
+            shortcut: "Ctrl+Alt+K".into(),
+            global: true,
+        };
+        preferences
+            .voice_shortcuts
+            .set(Action::Mute, binding.clone());
+        store.save_preferences(&preferences).await.unwrap();
+        store.0.close().await;
+
+        let reopened = SettingsStore::open_in(dir.path()).await.unwrap();
+        let preferences = reopened.preferences().await.unwrap();
+        assert_eq!(preferences.voice_shortcuts.get(Action::Mute), &binding);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn media_shortcuts_extend_saved_call_shortcuts_and_persist_global_bindings() {
+        use crate::voice_shortcuts::{Action, Binding};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open_in(dir.path()).await.unwrap();
+        sqlx::query("UPDATE desktop_state SET preferences = ? WHERE id = 1")
+            .bind(r#"{"voice_shortcuts":{"mute":{"shortcut":"F9","global":true}}}"#)
+            .execute(&store.0)
+            .await
+            .unwrap();
+        let mut preferences = store.preferences().await.unwrap();
+        let shortcuts = [
+            (Action::StopScreenShare, "Ctrl+Alt+S"),
+            (Action::ToggleCamera, "Ctrl+Alt+C"),
+            (Action::ToggleOverlay, "Ctrl+Alt+O"),
+        ];
+        for (action, shortcut) in shortcuts {
+            let binding = preferences.voice_shortcuts.get(action);
+            assert!(binding.shortcut.is_empty());
+            assert!(binding.global);
+            preferences.voice_shortcuts.set(
+                action,
+                Binding {
+                    shortcut: shortcut.into(),
+                    global: true,
+                },
+            );
+        }
+        store.save_preferences(&preferences).await.unwrap();
+        store.0.close().await;
+
+        let reopened = SettingsStore::open_in(dir.path()).await.unwrap();
+        let settings = reopened.preferences().await.unwrap();
+        assert_eq!(settings.voice_shortcuts.get(Action::Mute).shortcut, "F9");
+        for (action, shortcut) in shortcuts {
+            let binding = settings.voice_shortcuts.get(action);
+            assert_eq!(binding.shortcut, shortcut);
+            assert!(binding.global);
+        }
+    }
+
+    #[tokio::test]
     async fn theme_persists_across_database_reopens() {
         let dir = tempfile::tempdir().unwrap();
         let settings = SettingsStore::open_in(dir.path()).await.unwrap();
@@ -152,6 +232,28 @@ mod tests {
         assert!(saved.dark);
         assert_eq!(saved.scale, 115);
         store.0.close().await;
+    }
+
+    #[tokio::test]
+    async fn game_overlay_is_opt_in_and_preferences_survive_a_database_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open_in(dir.path()).await.unwrap();
+        let mut preferences: Preferences = serde_json::from_str(r#"{"dark":false}"#).unwrap();
+        assert_eq!(preferences.overlay, OverlayPreferences::default());
+        preferences.overlay = OverlayPreferences {
+            enabled: true,
+            corner: crate::overlay::Corner::BottomLeft,
+            cameras: true,
+        };
+        store.save_preferences(&preferences).await.unwrap();
+        store.0.close().await;
+
+        let reopened = SettingsStore::open_in(dir.path()).await.unwrap();
+        assert_eq!(
+            reopened.preferences().await.unwrap().overlay,
+            preferences.overlay
+        );
+        reopened.0.close().await;
     }
 
     #[tokio::test]
