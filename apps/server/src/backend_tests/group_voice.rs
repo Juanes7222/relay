@@ -14,6 +14,7 @@ use relay_media_server::{
         codec::{ProfilePreset, SoftwareDecoder, SoftwareEncoder},
     },
 };
+use relay_protocol::v1::VoiceAudioState;
 use serde_json::{Value, json};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -656,4 +657,225 @@ async fn direct_call_uses_control_only_and_ends_on_revocation() {
     first.0.close().await;
     replacement.0.close().await;
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and runs a timed network stability check"]
+async fn direct_call_stays_live_and_resumes_signaling_with_the_same_peers() {
+    let fixture = Fixture::new().await;
+    let invite = fixture.site_invite().await;
+    let owner = fixture
+        .register(&username(), value(&invite, "token"), 201)
+        .await;
+    let owner_token = value(&owner, "token");
+    let community = fixture
+        .api(
+            "POST",
+            "/communities",
+            Some(owner_token),
+            json!({"name":"Direct stability"}),
+            201,
+        )
+        .await;
+    let root = format!("/communities/{}", value(&community, "id"));
+    let room = fixture
+        .api(
+            "POST",
+            &format!("{root}/channels"),
+            Some(owner_token),
+            json!({"name":"Direct stability","kind":"voice","minimum_role":"member"}),
+            201,
+        )
+        .await;
+    let invite = fixture
+        .api(
+            "POST",
+            &format!("{root}/invitations"),
+            Some(owner_token),
+            Value::Null,
+            201,
+        )
+        .await;
+    let member = fixture
+        .register(&username(), value(&invite, "token"), 201)
+        .await;
+    let member_token = value(&member, "token");
+    let owner_id = value(&owner["user"], "id");
+    let member_id = value(&member["user"], "id");
+
+    let (control, server) = serve(fixture.public.clone()).await;
+    let (forwarder, route, mut accepted, fault_proxy) = proxy(control).await;
+    let channel = value(&room, "id");
+    let path = format!("/api/v1{root}/channels/{channel}/direct-call");
+    let owner_url = format!("ws://{forwarder}{path}");
+    let member_url = format!("ws://{control}{path}");
+    let bind = std::env::var("RELAY_TEST_DIRECT_BIND_IP").map_or_else(
+        |_| std::net::Ipv4Addr::LOCALHOST.into(),
+        |value| value.parse().expect("expected a local interface address"),
+    );
+    let waiting = tokio::spawn({
+        let url = owner_url.clone();
+        let token = owner_token.to_owned();
+        async move { VoiceSession::connect_direct(&url, &token, bind).await }
+    });
+    time::timeout(Duration::from_secs(5), accepted.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    time::sleep(Duration::from_secs(21)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the first participant should still be waiting after two heartbeat intervals"
+    );
+    let member_connection = VoiceSession::connect_direct(&member_url, member_token, bind);
+    let (first, second) = tokio::join!(waiting, member_connection);
+    let (mut first, mut second) = tokio::join!(ready(first.unwrap()), ready(second));
+    let (sent, first_received, second_received) = sustained_audio(&mut first, &mut second).await;
+    println!(
+        "direct voice over 30 seconds: {sent} sent per peer, {first_received} and {second_received} received"
+    );
+    assert!(first_received * 100 >= sent * 98 && second_received * 100 >= sent * 98);
+    assert_eq!(first.0.stats().await.turn_relay, Some(false));
+    assert_eq!(second.0.stats().await.turn_relay, Some(false));
+
+    let cut = Instant::now();
+    route.send_replace(false);
+    first.0.set_audio_state(VoiceAudioState {
+        muted: true,
+        deafened: false,
+    });
+    second.0.set_audio_state(VoiceAudioState {
+        muted: false,
+        deafened: true,
+    });
+    let mut first_video = first.0.take_video().unwrap();
+    let second_video = second.0.take_video().unwrap();
+    second_video.set_intent(true, false, Vec::new());
+    let (during_cut, reverse, ()) = tokio::join!(
+        audio_flow(&first.0, &mut second.1, owner_id),
+        audio_flow(&second.0, &mut first.1, member_id),
+        time::sleep(Duration::from_millis(800)),
+    );
+    assert_eq!(first.0.stats().await.signaling_resumes, 0);
+    route.send_replace(true);
+    let restored = Instant::now();
+    time::timeout(Duration::from_secs(5), async {
+        accepted.recv().await.unwrap();
+        while first.0.stats().await.signaling_resumes != 1 {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the same call must restore signaling without rejoining");
+    println!(
+        "signaling outage {:?}, restored {:?} after the path reopened; audio decoded during the outage in {during_cut:?} and {reverse:?}",
+        cut.elapsed(),
+        restored.elapsed()
+    );
+    assert_eq!(first.0.stats().await.negotiations, 1);
+    assert_eq!(second.0.stats().await.negotiations, 1);
+    roster(&first.0, &[owner_id, member_id]).await;
+    roster(&second.0, &[owner_id, member_id]).await;
+    let mut owner_roster = first.0.voice_roster();
+    let mut member_roster = second.0.voice_roster();
+    time::timeout(Duration::from_secs(5), async {
+        owner_roster
+            .wait_for(|roster| {
+                roster
+                    .audio_states
+                    .get(member_id)
+                    .is_some_and(|state| state.deafened)
+            })
+            .await
+            .unwrap();
+        member_roster
+            .wait_for(|roster| {
+                roster
+                    .audio_states
+                    .get(owner_id)
+                    .is_some_and(|state| state.muted)
+            })
+            .await
+            .unwrap();
+        first_video
+            .catalog
+            .wait_for(|catalog| {
+                catalog.publications.iter().any(|publication| {
+                    publication.user_id == member_id
+                        && publication.kind == SourceKind::Camera.wire() as i32
+                })
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("both peers must receive voice and video state changes made during the outage");
+    let (_, camera) = video_flow(
+        &second_video,
+        &mut first_video,
+        member_id,
+        SourceKind::Camera,
+    )
+    .await;
+    camera.abort();
+
+    route.send_replace(false);
+    time::timeout(Duration::from_secs(16), async {
+        for peer in [&mut first, &mut second] {
+            while peer.1.recv().await.is_some() {}
+            assert!(!peer.0.media_connected());
+        }
+    })
+    .await
+    .expect("both peers must close after the signaling grace period expires");
+    route.send_replace(true);
+    let (fresh_first, fresh_second) = tokio::join!(
+        VoiceSession::connect_direct(&owner_url, owner_token, bind),
+        VoiceSession::connect_direct(&member_url, member_token, bind),
+    );
+    let (first, mut second) = tokio::join!(ready(fresh_first), ready(fresh_second));
+    first.0.close().await;
+    time::timeout(Duration::from_secs(6), async {
+        while second.1.recv().await.is_some() {}
+    })
+    .await
+    .expect("leaving should close the remaining peer");
+    assert!(!second.0.media_connected());
+    second.0.close().await;
+    fault_proxy.abort();
+    server.abort();
+}
+
+async fn sustained_audio(first: &mut Peer, second: &mut Peer) -> (usize, usize, usize) {
+    let samples =
+        std::array::from_fn::<_, FRAME_SAMPLES, _>(|sample| (sample as f32 * 0.071).sin() * 0.1);
+    let frame = VoiceEncoder::new().unwrap().encode(&samples).unwrap();
+    let mut tick = time::interval(Duration::from_millis(20));
+    tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let end = Instant::now() + Duration::from_secs(30);
+    let (mut sent, mut first_received, mut second_received) = (0, 0, 0);
+    while Instant::now() < end {
+        tick.tick().await;
+        let (one, two) = tokio::join!(
+            first.0.publish(frame.clone()),
+            second.0.publish(frame.clone())
+        );
+        one.unwrap();
+        two.unwrap();
+        sent += 1;
+        while first.1.try_recv().is_ok() {
+            first_received += 1;
+        }
+        while second.1.try_recv().is_ok() {
+            second_received += 1;
+        }
+    }
+    time::sleep(Duration::from_millis(100)).await;
+    while first.1.try_recv().is_ok() {
+        first_received += 1;
+    }
+    while second.1.try_recv().is_ok() {
+        second_received += 1;
+    }
+    (sent, first_received, second_received)
 }

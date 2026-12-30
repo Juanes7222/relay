@@ -7,7 +7,7 @@ use relay_protocol::v1::{
     envelope::Payload,
 };
 use tokio::{sync::mpsc, time};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, http::HeaderValue};
 use uuid::Uuid;
 use webrtc::{
     media_stream::track_local::static_sample::TrackLocalStaticSample,
@@ -20,7 +20,10 @@ use crate::{
     video::{SHARE_AUDIO_PREFIX, SourceKind, VideoPublisher},
 };
 
-use super::{Socket, VoicePacket, VoiceSession, add_uplinks, answer, open_socket, read_signal};
+use super::{
+    Resume, Socket, SocketMode, VoicePacket, VoiceSession, add_uplinks, answer, bearer_header,
+    open_socket, read_signal,
+};
 
 #[derive(Debug, thiserror::Error)]
 #[error("direct call signaling ended: {0}")]
@@ -122,7 +125,7 @@ impl VoiceSession {
         token: &str,
         bind_ip: IpAddr,
     ) -> Result<(Self, mpsc::Receiver<VoicePacket>)> {
-        let (mut socket, _) = open_socket(url, token, false).await?;
+        let (mut socket, _) = open_socket(url, token, SocketMode::Direct).await?;
         let Some(Payload::DirectCallPeer(pair)) = read(&mut socket).await?.payload else {
             anyhow::bail!("expected a direct call partner");
         };
@@ -133,6 +136,19 @@ impl VoiceSession {
             "direct call partner must be a distinct user"
         );
         let direct = Call::new(local, remote, pair.offerer);
+        let resume = pair
+            .resume_id
+            .map(|id| -> Result<Resume> {
+                Uuid::parse_str(&id)?;
+                let mut key = HeaderValue::from_str(&id)?;
+                key.set_sensitive(true);
+                Ok(Resume {
+                    url: url.to_owned(),
+                    key,
+                    authorization: Some(bearer_header(token)?),
+                })
+            })
+            .transpose()?;
         let publisher = VideoPublisher::direct(direct.first_local_id)?;
         let microphone = audio_track("microphone".into());
         let ssrc = microphone
@@ -192,7 +208,7 @@ impl VoiceSession {
             events,
             (track, ssrc),
             Some(publisher),
-            None,
+            resume,
             Some(direct),
         ))
     }

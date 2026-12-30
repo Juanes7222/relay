@@ -57,6 +57,8 @@ message DirectCallPeer {
   string local_user_id = 1;
   string peer_user_id = 2;
   bool offerer = 3;
+  // Present when the client requested signaling resumption on upgrade.
+  optional string resume_id = 4;
 }
 
 // Requests a fresh ICE negotiation from the SFU.
