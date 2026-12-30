@@ -218,10 +218,16 @@ pub async fn create_peer(
     // A loopback-only socket without ICE servers never traverses a WAN.
     // Seed both the pacer and publisher before the first TWCC report.
     let local_video = video && network.bind_ip.is_loopback() && network.ice_servers.is_empty();
-    let initial_video = if local_video { 12_000_000 } else { 1_100_000 };
+    // 10 Mbps screen + 4.5 Mbps camera, packet overhead and voice.
+    const VIDEO_CEILING: u64 = 18_000_000;
+    let initial_video = if local_video {
+        VIDEO_CEILING
+    } else {
+        1_100_000
+    };
     let estimated_bitrate = Arc::new(AtomicU64::new(if local_video { initial_video } else { 0 }));
     let estimator = if video {
-        Gcc::new(initial_video as f64, 32_000., 12_000_000.)
+        Gcc::new(initial_video as f64, 32_000., VIDEO_CEILING as f64)
     } else {
         // Allow 64 kbps of Opus plus packet overhead per source until feedback arrives.
         let initial = (80_000.0 * max_outgoing_voice_tracks as f64).max(GCC_INITIAL_BITRATE);

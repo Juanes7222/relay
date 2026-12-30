@@ -165,10 +165,39 @@ pub fn allocation(
     publishers: u64,
     pressured: bool,
 ) -> Option<Quality> {
-    let mut quality = preset.quality();
     let budget = uplink.map_or(800_000, |rate| {
         rate.saturating_sub(VOICE_RESERVE_BPS) / publishers.max(1)
     });
+    quality_for_budget(preset, budget, pressured)
+}
+
+/// Share one uplink between a 30 FPS camera and a 60 FPS presentation.
+/// Leave room for RTP headers and retransmissions before allocating payload.
+pub fn source_allocation(
+    kind: SourceKind,
+    preset: ProfilePreset,
+    uplink: Option<u64>,
+    publishers: u64,
+    pressured: bool,
+) -> Option<Quality> {
+    if preset != ProfilePreset::FullHdMotion || publishers != 2 {
+        return allocation(preset, uplink, publishers, pressured);
+    }
+    let payload = uplink.map_or(1_600_000, |bps| {
+        bps.saturating_sub(VOICE_RESERVE_BPS) / 9 * 8
+    });
+    let camera = (payload / 2).min(u64::from(ProfilePreset::Video.quality().bps));
+    match kind {
+        SourceKind::Camera if camera >= 4_000_000 => {
+            quality_for_budget(ProfilePreset::Video, camera, pressured)
+        }
+        SourceKind::Camera => quality_for_budget(ProfilePreset::Games, camera, pressured),
+        SourceKind::Screen => quality_for_budget(preset, payload - camera, pressured),
+    }
+}
+
+fn quality_for_budget(preset: ProfilePreset, budget: u64, pressured: bool) -> Option<Quality> {
+    let mut quality = preset.quality();
     if budget < 240_000 {
         return None;
     }
@@ -267,6 +296,34 @@ impl Quality {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+
+    #[test]
+    fn paired_full_hd_keeps_camera_at_thirty_and_reserves_voice_and_packet_overhead() {
+        let pair = |bps| {
+            SourceKind::ALL.map(|kind| {
+                source_allocation(kind, ProfilePreset::FullHdMotion, Some(bps), 2, false)
+            })
+        };
+        assert_eq!(
+            pair(18_000_000),
+            [
+                Some(ProfilePreset::Video.quality()),
+                Some(ProfilePreset::FullHdMotion.quality())
+            ]
+        );
+        assert_eq!(pair(300_000), [None, None]);
+        let [camera, screen] = pair(12_000_000);
+        assert_eq!(camera.unwrap().fps, 30);
+        assert_eq!(screen.unwrap().height, 720);
+        for rate in (300_000..=18_000_000).step_by(50_000) {
+            let payload: u64 = pair(rate)
+                .into_iter()
+                .flatten()
+                .map(|q| u64::from(q.bps))
+                .sum();
+            assert!(payload * 9 / 8 + VOICE_RESERVE_BPS <= rate);
+        }
+    }
 
     #[test]
     fn motion_preserves_voice_and_reduces_work_before_suspending() {

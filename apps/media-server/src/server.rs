@@ -653,7 +653,7 @@ async fn run_session(
     let mut subscriptions = HashMap::new();
     let mut video_subscriptions = HashMap::new();
     let mut audio_subscriptions = HashMap::new();
-    let video_count = Arc::new(AtomicU64::new(1));
+    let (selected_video, _) = watch::channel(Vec::new());
     let mut membership = member.changes.clone();
     let mut incoming = JoinSet::new();
     let mut publishing = false;
@@ -686,7 +686,7 @@ async fn run_session(
                 &mut video_subscriptions,
                 &mut audio_subscriptions,
                 events.estimated_bitrate.clone(),
-                &video_count,
+                &selected_video,
             )
             .await?;
         }

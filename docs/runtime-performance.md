@@ -77,7 +77,7 @@ The mixer resets its delay estimate after a large sequence discontinuity or a pr
 
 ## Combined media
 
-The initial WebRTC pacer rate now matches the GCC estimate. The default rtc 0.21 pacer starts at 1 Mbps and receives updates only when the estimate changes. Its queue previously allowed 4,096 packets to accumulate across audio and video. Relay limits it to 192 packets. Video peers start at 1.1 Mbps on external interfaces and at 12 Mbps only for loopback sockets without ICE servers. GCC continues to adapt. The desktop samples the bandwidth estimate every 250 ms during video calls. Full peer reports run separately every three seconds so they do not hold up outgoing voice.
+The initial WebRTC pacer rate now matches the GCC estimate. The default rtc 0.21 pacer starts at 1 Mbps and receives updates only when the estimate changes. Its queue previously allowed 4,096 packets to accumulate across audio and video. Relay limits it to 192 packets. Video peers start at 1.1 Mbps on external interfaces. The previous 12 Mbps loopback starting rate and video ceiling increased to 18 Mbps for paired Full HD. Only loopback sockets without ICE servers start at the ceiling. GCC continues to adapt. The desktop samples the bandwidth estimate every 250 ms during video calls. Full peer reports run separately every three seconds so they do not hold up outgoing voice.
 
 The following short Windows loopback runs used the release profile with `CARGO_PROFILE_RELEASE_LTO=false`. All media stayed on one host. In two ten-second runs of the 20-client voice workload the median time to first mixed audio was 39.7 and 32.8 ms, compared with 59.4 ms in a baseline run before the playout and pacing changes. Each run forwarded 90,000 packets without an SFU drop or a late or missing frame at the mixers. Rebuffer frames across all tracks went from 270 to 0 and 88. In a separate continuous stream, 20 synthetic Opus pulses took 45.9 ms at the median and 47.4 ms at p95 from encoder input to local mix.
 
@@ -101,3 +101,17 @@ The [camera probe](video.md) used a 1280 × 720 MJPEG device advertising 30 FPS 
 The earlier 20 FPS result did not recur in this session. In the 60 FPS sharing profile the camera was already delivering 29.8 FPS before the pacing correction. That profile used a shorter deadline, so the 30 FPS pacing issue alone cannot explain the earlier result. The original test did not measure the sensor clock.
 
 After the correction, two 15-second local WebRTC tests delivered 29.8 and 29.9 camera FPS alongside 59.9 and 59.8 animated window FPS to the receiving UI with synthetic voice. Camera UI frame intervals were 32.1 ms at the median, 48.0–48.1 ms at p95 and 51.7 ms at maximum. The SFU forwarded all 14,955 packets. The mixer reported zero late, missing and rebuffered frames. The capture path preserves resolution and encoder settings without duplicating frames or changing exposure.
+
+## Simultaneous Full HD
+
+The [Full HD probe](video.md) ran on one Windows host in release mode with LTO disabled. Two clients connected to the local SFU. One published a 1920 × 1080 MJPEG camera, a borderless 1920 × 1080 WPF window and synthetic Opus voice. Vulkan Video handled H.264 encoding and decoding. Each sample started once both streams reached the receiver and ran for 30 seconds. Every decoded frame delivered to the UI during the samples measured 1920 × 1080.
+
+| Window workload | Camera FPS | Screen FPS | Screen interval p95 | Longest screen interval | SFU forwards |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Seven moving bars | 29.8 | 59.4 | 19.2 ms | 54.1 ms | 21,111 |
+| Bars, scrolling text and 260 shapes | 29.8 | 58.9 | 20.4 ms | 51.0 ms | 45,338 |
+| Same scrolling workload with adjusted 60 Hz timing | 29.8 | 59.9 | 19.6 ms | 34.5 ms | 45,666 |
+
+In the final run the receiver delivered 895 camera and 1,797 window frames. The camera interval was 32.2 ms at the median, 48.1 ms at p95 and 51.5 ms at maximum. Mean payload rates across 29 full sender reports were 4.20 Mbps for the camera and 9.18 Mbps for the window. Mean encode times were 3.17 ms and 2.69 ms respectively. None of the three runs recorded SFU drops, late or missing voice frames, or mixer rebuffering.
+
+The intervals describe spacing between UI events. They exclude physical display timing. These short tests check resolution and continuity. They do not establish visual fidelity relative to the source, internet performance or sustained behavior during gameplay.

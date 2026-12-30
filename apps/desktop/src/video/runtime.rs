@@ -374,7 +374,8 @@ async fn capture(
             (active, count)
         };
         let target = if current.live && active {
-            codec::allocation(
+            codec::source_allocation(
+                kind,
                 desired.preset,
                 env.network
                     .borrow()
@@ -699,9 +700,14 @@ mod tests {
             .unwrap();
         sender.wait_connected().await.unwrap();
         viewer.wait_connected().await.unwrap();
+        let full_hd = std::env::var("RELAY_VIDEO_PROBE_MODE").as_deref() == Ok("1080p60");
         let mut state = Request {
             visible: true,
-            preset: codec::ProfilePreset::Motion,
+            preset: if full_hd {
+                codec::ProfilePreset::FullHdMotion
+            } else {
+                codec::ProfilePreset::Motion
+            },
             ..Request::default()
         };
         for source in [camera, window] {
@@ -740,8 +746,9 @@ mod tests {
         let mut ready = [false; 2];
         let mut tracks = HashMap::new();
         let mut frames = [0; 2];
-        let mut previous_camera = None;
-        let mut camera_intervals = Vec::new();
+        let mut previous = [None; 2];
+        let mut intervals = [Vec::new(), Vec::new()];
+        let mut resolutions = [HashMap::new(), HashMap::new()];
         let mut received = [false; 2];
         let mut clock = tokio::time::interval(Duration::from_millis(20));
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -754,7 +761,7 @@ mod tests {
         let mut first_audio = None;
         let mut sample_start = None;
         let mut sent_voice = 0;
-        let sample_duration = Duration::from_secs(15);
+        let sample_duration = Duration::from_secs(if full_hd { 30 } else { 15 });
         while started.elapsed() < sample_duration + Duration::from_secs(16) {
             tokio::select! {
                 _ = clock.tick() => {
@@ -785,20 +792,20 @@ mod tests {
                             }
                         }
                     }
-                    Event::Frame(id, _, _) => {
+                    Event::Frame(id, handle, backend) => {
                         let index = tracks[&id].index();
+                        let Handle::Rgba {width, height, ..} = handle else {panic!("missing decoded pixels")};
                         if !received[index] {
-                            println!("first {:?} UI frame after {:?}", tracks[&id], started.elapsed());
+                            println!("first {:?} UI frame {width}x{height} via {backend} after {:?}", tracks[&id], started.elapsed());
                             received[index] = true;
                         }
                         if received == [true; 2] {
                             sample_start.get_or_insert_with(Instant::now);
                             frames[index] += 1;
-                            if tracks[&id] == SourceKind::Camera {
-                                let now = Instant::now();
-                                if let Some(previous) = previous_camera.replace(now) {
-                                    camera_intervals.push(now - previous);
-                                }
+                            *resolutions[index].entry((width, height)).or_insert(0usize) += 1;
+                            let now = Instant::now();
+                            if let Some(last) = previous[index].replace(now) {
+                                intervals[index].push(now - last);
                             }
                         }
                     }
@@ -830,14 +837,19 @@ mod tests {
                 && elapsed >= sample_duration.as_secs_f64()
                 && frames.iter().all(|n| *n > 0)
         );
-        assert!(!camera_intervals.is_empty());
-        camera_intervals.sort_unstable();
-        println!(
-            "Camera UI intervals: median {:?}, p95 {:?}, max {:?}",
-            camera_intervals[camera_intervals.len() / 2],
-            camera_intervals[camera_intervals.len() * 95 / 100],
-            camera_intervals.last().unwrap()
-        );
+        for kind in SourceKind::ALL {
+            let i = kind.index();
+            let gaps = &mut intervals[i];
+            assert!(!gaps.is_empty());
+            gaps.sort_unstable();
+            println!(
+                "{kind:?} decoded frames {:?}, median interval {:?}, p95 {:?}, max {:?}",
+                resolutions[i],
+                gaps[gaps.len() / 2],
+                gaps[gaps.len() * 95 / 100],
+                gaps.last().unwrap()
+            );
+        }
         assert!(
             mixer.stats().packets * 100 >= sent_voice * 98,
             "voice starved during video"
@@ -847,6 +859,17 @@ mod tests {
             frames[0] as f64 / elapsed,
             frames[1] as f64 / elapsed
         );
+        if full_hd {
+            for sizes in resolutions {
+                assert!(
+                    sizes.keys().all(|&size| size == (1920, 1080)),
+                    "resolution dropped: {sizes:?}"
+                );
+            }
+            assert!(frames[0] as f64 / elapsed >= 29.0 && frames[1] as f64 / elapsed >= 58.0);
+            assert_eq!(mixer.stats().missing_frames, 0);
+            assert_eq!(sfu.stats().ingress_drops + sfu.stats().egress_drops, 0);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

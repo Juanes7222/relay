@@ -505,9 +505,14 @@ fn preview<'a>(app: &App, state: &'a ViewState, kind: SourceKind) -> View<'a> {
     for preset in ProfilePreset::ALL {
         let q = preset.quality();
         let active = state.request.preset == preset;
+        let details = match preset {
+            ProfilePreset::FullHdMotion => "Paired cam 30 fps".to_owned(),
+            ProfilePreset::Motion => format!("Up to {} Mbps", q.bps / 1_000_000),
+            _ => format!("{}p · {} fps", q.height, q.fps),
+        };
         let mut body = row![
             text(preset.to_string()).size(14).font(MEDIUM).width(Fill),
-            text(format!("{}p · {} fps", q.height, q.fps)).size(12)
+            text(details).size(12)
         ]
         .spacing(8)
         .align_y(Alignment::Center);
