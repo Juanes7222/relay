@@ -129,31 +129,17 @@ pub(super) fn sign_in_options(app: &App) -> View<'_> {
 }
 
 pub(super) fn browser_attempt(waiting: &Waiting, notice: Option<&str>) -> View<'static> {
-    let mut content = column![heading(waiting.title, 16)].spacing(8);
-    if waiting.attempt.pairing_code.is_empty() {
-        content = content.push(quiet(
-            "Authorize the request there to sign in here automatically.",
-        ));
-    } else {
-        content = content
-            .push(quiet("Enter this pairing code on the Relay page opened in your browser, then return here."))
-            .push(
-                row![
-                    text(waiting.attempt.pairing_code.clone()).size(20).font(BOLD),
-                    command("Copy code", Message::Copy(waiting.attempt.pairing_code.clone())),
-                ]
-                .spacing(9)
-                .align_y(Alignment::Center),
-            );
-    }
-    content = content.push(
+    let mut content = column![
+        heading(waiting.title, 16),
+        quiet("Authorize in your browser. Relay will finish automatically."),
         row![
             command("Open browser", action(Event::OpenBrowser)),
             command("Cancel", action(Event::Cancel))
                 .on_press_maybe((!waiting.checking).then(|| action(Event::Cancel))),
         ]
         .spacing(7),
-    );
+    ]
+    .spacing(8);
     if let Some(notice) = notice {
         content = content.push(quiet(notice));
     }

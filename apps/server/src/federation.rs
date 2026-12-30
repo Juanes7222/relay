@@ -40,6 +40,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/auth/federation/{id}/complete", post(complete))
         .route("/auth/federation/{id}/cancel", post(cancel))
         .route("/me/federation", post(start_authenticated))
+        .route("/me/federation/browser", post(start_authenticated_browser))
         .merge(accounts::routes())
 }
 
@@ -108,6 +109,14 @@ enum AuthenticatedRequest {
     Profile {
         account: Uuid,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthenticatedBrowserRequest {
+    request: AuthenticatedRequest,
+    loopback_port: NonZeroU16,
+    loopback_key: Uuid,
 }
 
 const fn enabled() -> bool {
@@ -228,6 +237,29 @@ async fn start_authenticated(
     actor: Actor,
     Body(input): Body<AuthenticatedRequest>,
 ) -> Result<(StatusCode, Json<Started>)> {
+    start_account_operation(&app, actor, input, None).await
+}
+
+async fn start_authenticated_browser(
+    State(app): State<App>,
+    actor: Actor,
+    Body(input): Body<AuthenticatedBrowserRequest>,
+) -> Result<(StatusCode, Json<Started>)> {
+    start_account_operation(
+        &app,
+        actor,
+        input.request,
+        Some((input.loopback_port, input.loopback_key)),
+    )
+    .await
+}
+
+async fn start_account_operation(
+    app: &App,
+    actor: Actor,
+    input: AuthenticatedRequest,
+    loopback: Option<(NonZeroU16, Uuid)>,
+) -> Result<(StatusCode, Json<Started>)> {
     let (provider, operation, account, sign_in_enabled) = match input {
         AuthenticatedRequest::Link {
             provider,
@@ -246,7 +278,7 @@ async fn start_authenticated(
         }
     };
     start(
-        &app,
+        app,
         Start {
             provider: &provider,
             operation,
@@ -255,7 +287,7 @@ async fn start_authenticated(
             sign_in_enabled,
             username: None,
             invitation: None,
-            loopback: None,
+            loopback,
         },
     )
     .await
@@ -337,16 +369,16 @@ async fn start(app: &App, input: Start<'_>) -> Result<(StatusCode, Json<Started>
 }
 
 async fn browser(State(app): State<App>, Ids(id): Ids<Uuid>) -> Result<Response> {
-    let operation = sqlx::query_scalar::<_, Operation>(
-        "SELECT operation FROM relay.federation_attempts WHERE id = $1
+    let attempt = sqlx::query_as::<_, (Operation, bool)>(
+        "SELECT operation, loopback_port IS NOT NULL FROM relay.federation_attempts WHERE id = $1
           AND pairing_hash IS NOT NULL AND expires_at > clock_timestamp()",
     )
     .bind(id)
     .fetch_optional(&app.pool)
     .await?;
-    Ok(match operation {
-        Some(Operation::Continue) => Page::Launching.response(),
-        Some(operation) => Page::Pairing(operation.browser_title()).response(),
+    Ok(match attempt {
+        Some((_, true)) => Page::Launching.response(),
+        Some((operation, false)) => Page::Pairing(operation.browser_title()).response(),
         None => Page::Expired.response(),
     })
 }
@@ -657,6 +689,7 @@ struct Completion {
     username: Option<String>,
     invitation_hash: Option<Vec<u8>>,
     outcome: Option<DbJson<Outcome>>,
+    browser_handoff: bool,
     receipt_hash: Option<Vec<u8>>,
 }
 
@@ -687,7 +720,9 @@ async fn complete(
     let mut tx = app.pool.begin().await?;
     let attempt: Completion = sqlx::query_as(
         "SELECT provider, authority, operation, user_id, session_id, account_id,
-                username, invitation_hash, outcome, sign_in_enabled, receipt_hash FROM relay.federation_attempts attempt
+                username, invitation_hash, outcome, sign_in_enabled, receipt_hash,
+                loopback_port IS NOT NULL AS browser_handoff
+         FROM relay.federation_attempts attempt
          WHERE id = $1 AND polling_hash = $2 AND expires_at > clock_timestamp()
            AND (session_id IS NULL OR EXISTS (SELECT 1 FROM relay.sessions WHERE id = attempt.session_id
                 AND user_id = attempt.user_id AND token_hash = $3 AND expires_at > clock_timestamp()))
@@ -697,9 +732,7 @@ async fn complete(
     if attempt.outcome.is_none() {
         return Ok(Json(Completed::Pending));
     }
-    if attempt.operation == Operation::Continue
-        && matches!(attempt.outcome, Some(DbJson(Outcome::Verified(_))))
-    {
+    if attempt.browser_handoff && matches!(attempt.outcome, Some(DbJson(Outcome::Verified(_)))) {
         let expected = attempt.receipt_hash.as_deref().ok_or(ApiError::Internal)?;
         let receipt = input.receipt.as_deref().and_then(token_hash);
         if receipt.as_ref().map(<[u8; 32]>::as_slice) != Some(expected) {
