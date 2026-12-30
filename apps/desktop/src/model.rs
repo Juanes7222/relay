@@ -102,6 +102,7 @@ pub enum Message {
     Call(u64, call::Event),
     CallStopped(u64),
     Join(Uuid),
+    JoinDirect(Uuid),
     Leave,
     Mic,
     Mute,
@@ -1297,7 +1298,8 @@ impl App {
                 }
             }
             Message::Scrolled(follows) if self.search.is_none() => self.chat.follows_live = follows,
-            Message::Join(channel) => return self.join(channel),
+            Message::Join(channel) => return self.join(channel, call::Mode::Group),
+            Message::JoinDirect(channel) => return self.join(channel, call::Mode::Direct),
             Message::Leave => self.end_call(),
             Message::Mic => {
                 if let Some(call) = &mut self.call {
@@ -1360,6 +1362,7 @@ impl App {
                 if let Some(call) = &mut self.call {
                     match event {
                         call::Event::Joining => call.status = "Joining",
+                        call::Event::WaitingForPeer => call.status = "Waiting for peer",
                         call::Event::Connected => {
                             if call.status != "Connected" {
                                 call.update_network(None);
@@ -2488,7 +2491,7 @@ impl App {
         )
     }
 
-    fn join(&mut self, channel: Uuid) -> Task<Message> {
+    fn join(&mut self, channel: Uuid, mode: call::Mode) -> Task<Message> {
         if self.quitting {
             return Task::none();
         }
@@ -2525,6 +2528,7 @@ impl App {
             item.community_id,
             channel,
             controls,
+            mode,
         );
         match start {
             Ok((handle, task)) => {

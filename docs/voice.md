@@ -2,6 +2,16 @@
 
 The media service forwards Opus between members of the same room. The voice CLI plays through the initially selected system output and enables capture only when an input is explicitly selected. Use headphones for microphone sessions on the same machine.
 
+## Direct calls over LAN or VPN
+
+Use two current Relay Desktop clients and a current control server. Connect both computers to a LAN or a VPN that allows them to reach each other over UDP. Sign in with distinct accounts that can join the same voice channel. On both clients, right-click that channel and select **Join direct (LAN/VPN)**. Enable the microphone or select a capture source after connecting. The connection details identify the WebRTC route as **Direct to peer** once ICE stats are available.
+
+The first participant waits for the second. Each channel has one direct-call slot for two participants. To talk with a larger group or use the SFU media route, leave the direct call and click the channel or choose **Join group call**. The two modes have independent participant rosters. Leaving, losing signaling, or losing access to the channel ends the direct call. Both users can rejoin after a connection failure.
+
+The direct route uses local ICE candidates. By default, the desktop gathers addresses from IPv4 interfaces. To select a specific LAN or VPN interface, set `RELAY_DIRECT_MEDIA_IP` to that computer's address on the interface before launching Relay. Each computer can use a different address. Allow the desktop to exchange UDP on that interface if the local firewall blocks it. A VPN can relay its own tunnel traffic even when Relay's connection details show a direct WebRTC route. Participants receive each other's advertised ICE addresses as part of signaling.
+
+Remote access to the control server still uses HTTPS and WSS. The control server can run with the SFU stopped. The direct call uses neither Relay's SFU nor its configured STUN or TURN services. See the [direct-call ADR](adr/0016-direct-lan-calls.md) for the transport and authorization details.
+
 ## Join an authenticated room
 
 Start PostgreSQL and the control server. Enable the private media listener with `RELAY_MEDIA_AUTH_PORT` and `RELAY_MEDIA_NODE_TOKEN` as described in the [backend guide](backend.md#media-authorization-contract). Create a voice channel in a community and invite the participants. Each participant needs their own account session.

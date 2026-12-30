@@ -7,10 +7,10 @@ use relay_media_server::{
     MediaNetwork,
     admission::{AdmissionError, GrantProvider, NodeAuthorizer},
     audio::{FRAME_SAMPLES, Mixer, VoiceEncoder},
-    client::{VoicePacket, VoiceSession},
+    client::{DirectCallError, VoicePacket, VoiceSession},
     server::Sfu,
     video::{
-        SourceKind,
+        SourceKind, VideoSession,
         codec::{ProfilePreset, SoftwareDecoder, SoftwareEncoder},
     },
 };
@@ -137,6 +137,80 @@ async fn audio_flow(
     .await
     .unwrap();
     start.elapsed()
+}
+
+async fn video_flow(
+    publisher: &VideoSession,
+    viewer: &mut VideoSession,
+    publisher_id: &str,
+    kind: SourceKind,
+) -> (u64, JoinHandle<()>) {
+    publisher.set_intent(
+        kind == SourceKind::Camera,
+        kind == SourceKind::Screen,
+        Vec::new(),
+    );
+    let publication_id = time::timeout(
+        Duration::from_secs(4),
+        viewer.catalog.wait_for(|catalog| {
+            catalog
+                .publications
+                .iter()
+                .any(|p| p.user_id == publisher_id && p.kind == kind.wire() as i32)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .publications[0]
+        .id;
+    viewer.set_intent(false, false, vec![publication_id]);
+    let mut demand = publisher.catalog.clone();
+    time::timeout(
+        Duration::from_secs(4),
+        demand.wait_for(|catalog| {
+            catalog
+                .publications
+                .iter()
+                .any(|p| p.local && p.id == publication_id && p.viewers == 1)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let quality = ProfilePreset::Economy.quality();
+    let mut encoder = SoftwareEncoder::new(quality, kind).unwrap();
+    let pixels = [30, 100, 190, 255].repeat(320 * 180);
+    let uplink = publisher.publisher.clone();
+    let frames = tokio::spawn(async move {
+        let mut tick = time::interval(quality.interval());
+        for _ in 0..24 {
+            tick.tick().await;
+            let at = Instant::now();
+            let frame = encoder.encode_rgba(&pixels, 320, 180, false).unwrap();
+            uplink
+                .publish(kind, frame, at, quality.interval())
+                .await
+                .unwrap();
+        }
+    });
+    let mut remote_video = time::timeout(Duration::from_secs(4), viewer.incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut decoder = SoftwareDecoder::new().unwrap();
+    time::timeout(Duration::from_secs(4), async {
+        loop {
+            let frame = remote_video.next_frame().await.unwrap();
+            if let Some(image) = decoder.decode(&frame.data).unwrap() {
+                assert_eq!((image.width, image.height), (320, 180));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    (publication_id, frames)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -319,67 +393,13 @@ async fn account_voice_room_admission_resume_and_revocation() {
 
     let first_video = first.0.take_video().unwrap();
     let mut second_video = second.0.take_video().unwrap();
-    first_video.set_intent(false, true, Vec::new());
-    let screen_id = time::timeout(
-        Duration::from_secs(4),
-        second_video.catalog.wait_for(|catalog| {
-            catalog
-                .publications
-                .iter()
-                .any(|p| p.user_id == first_id && p.kind == SourceKind::Screen.wire() as i32)
-        }),
+    let (screen_id, frames) = video_flow(
+        &first_video,
+        &mut second_video,
+        first_id,
+        SourceKind::Screen,
     )
-    .await
-    .unwrap()
-    .unwrap()
-    .publications[0]
-        .id;
-    second_video.set_intent(false, false, vec![screen_id]);
-    let mut demand = first_video.catalog.clone();
-    time::timeout(
-        Duration::from_secs(4),
-        demand.wait_for(|catalog| {
-            catalog
-                .publications
-                .iter()
-                .any(|p| p.local && p.id == screen_id && p.viewers == 1)
-        }),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let quality = ProfilePreset::Economy.quality();
-    let mut encoder = SoftwareEncoder::new(quality, SourceKind::Screen).unwrap();
-    let pixels = [30, 100, 190, 255].repeat(320 * 180);
-    let frames = tokio::spawn(async move {
-        let mut tick = time::interval(quality.interval());
-        for _ in 0..24 {
-            tick.tick().await;
-            let at = Instant::now();
-            let frame = encoder.encode_rgba(&pixels, 320, 180, false).unwrap();
-            first_video
-                .publisher
-                .publish(SourceKind::Screen, frame, at, quality.interval())
-                .await
-                .unwrap();
-        }
-    });
-    let mut remote_video = time::timeout(Duration::from_secs(4), second_video.incoming.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let mut decoder = SoftwareDecoder::new().unwrap();
-    time::timeout(Duration::from_secs(4), async {
-        loop {
-            let frame = remote_video.next_frame().await.unwrap();
-            if let Some(image) = decoder.decode(&frame.data).unwrap() {
-                assert_eq!((image.width, image.height), (320, 180));
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    .await;
 
     let member_id = value(&members[0]["user"], "id");
     let started = Instant::now();
@@ -431,4 +451,209 @@ async fn account_voice_room_admission_resume_and_revocation() {
     proxy_task.abort();
     public_task.abort();
     private_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an isolated PostgreSQL database via RELAY_DATABASE_URL"]
+async fn direct_call_uses_control_only_and_ends_on_revocation() {
+    let fixture = Fixture::new().await;
+    let invite = fixture.site_invite().await;
+    let owner = fixture
+        .register(&username(), value(&invite, "token"), 201)
+        .await;
+    let owner_token = value(&owner, "token");
+    let community = fixture
+        .api(
+            "POST",
+            "/communities",
+            Some(owner_token),
+            json!({"name":"Direct call test"}),
+            201,
+        )
+        .await;
+    let root = format!("/communities/{}", value(&community, "id"));
+    let room = fixture
+        .api(
+            "POST",
+            &format!("{root}/channels"),
+            Some(owner_token),
+            json!({"name":"Direct","kind":"voice","minimum_role":"member"}),
+            201,
+        )
+        .await;
+    let restricted = fixture
+        .api(
+            "POST",
+            &format!("{root}/channels"),
+            Some(owner_token),
+            json!({"name":"Restricted","kind":"voice","minimum_role":"owner"}),
+            201,
+        )
+        .await;
+    let mut members = Vec::new();
+    for _ in 0..2 {
+        let invite = fixture
+            .api(
+                "POST",
+                &format!("{root}/invitations"),
+                Some(owner_token),
+                Value::Null,
+                201,
+            )
+            .await;
+        members.push(
+            fixture
+                .register(&username(), value(&invite, "token"), 201)
+                .await,
+        );
+    }
+    let partner = &members[0];
+    let partner_id = value(&partner["user"], "id");
+    let owner_id = value(&owner["user"], "id");
+    let control = crate::api::App::new(fixture.pool.clone(), None)
+        .await
+        .unwrap();
+    let (address, server) = serve(crate::api::public(control)).await;
+    let direct_url = |room: &Value| {
+        format!(
+            "ws://{address}/api/v1{root}/channels/{}/direct-call",
+            value(room, "id")
+        )
+    };
+    let url = direct_url(&room);
+    let bind = std::net::Ipv4Addr::LOCALHOST.into();
+    let denied =
+        VoiceSession::connect_direct(&direct_url(&restricted), value(partner, "token"), bind).await;
+    assert!(
+        matches!(denied, Err(error) if error.is::<relay_media_server::client::MissingVoiceEndpoint>())
+    );
+
+    let (first, second) = tokio::join!(
+        VoiceSession::connect_direct(&url, owner_token, bind),
+        VoiceSession::connect_direct(&url, value(partner, "token"), bind),
+    );
+    let (mut first, mut second) = tokio::join!(ready(first), ready(second));
+    roster(&first.0, &[owner_id, partner_id]).await;
+    roster(&second.0, &[owner_id, partner_id]).await;
+    let full = VoiceSession::connect_direct(&url, value(&members[1], "token"), bind).await;
+    assert!(
+        matches!(full, Err(error) if error.downcast_ref::<DirectCallError>().is_some_and(|error| error.0 == "direct_call_full"))
+    );
+    let duplicate = VoiceSession::connect_direct(&url, owner_token, bind).await;
+    assert!(
+        matches!(duplicate, Err(error) if error.downcast_ref::<DirectCallError>().is_some_and(|error| error.0 == "direct_call_already_joined"))
+    );
+
+    tokio::join!(
+        audio_flow(&first.0, &mut second.1, owner_id),
+        audio_flow(&second.0, &mut first.1, partner_id)
+    );
+    assert_eq!(first.0.stats().await.turn_relay, Some(false));
+    assert_eq!(second.0.stats().await.turn_relay, Some(false));
+    let mut first_video = first.0.take_video().unwrap();
+    let mut second_video = second.0.take_video().unwrap();
+    let (screen_id, screen) = video_flow(
+        &first_video,
+        &mut second_video,
+        owner_id,
+        SourceKind::Screen,
+    )
+    .await;
+    screen.abort();
+    first_video.set_intent_with_audio(false, true, true, Vec::new());
+    time::timeout(
+        Duration::from_secs(4),
+        second_video.catalog.wait_for(|catalog| {
+            catalog
+                .publications
+                .iter()
+                .any(|publication| publication.id == screen_id && publication.has_audio)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let shared_audio = VoiceEncoder::new()
+        .unwrap()
+        .encode(&[0.1; FRAME_SAMPLES])
+        .unwrap();
+    let share_stream = format!("share-{screen_id}");
+    time::timeout(Duration::from_secs(4), async {
+        let mut tick = time::interval(Duration::from_millis(20));
+        loop {
+            tick.tick().await;
+            first_video
+                .publisher
+                .publish_audio(shared_audio.clone(), Instant::now(), 0)
+                .await
+                .unwrap();
+            if second
+                .1
+                .try_recv()
+                .is_ok_and(|packet| packet.participant.as_ref() == share_stream)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("screen audio must arrive on its separate direct track");
+    first_video.set_intent(false, false, Vec::new());
+    time::timeout(
+        Duration::from_secs(4),
+        second_video
+            .catalog
+            .wait_for(|catalog| catalog.publications.is_empty()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (_, camera) = video_flow(
+        &second_video,
+        &mut first_video,
+        partner_id,
+        SourceKind::Camera,
+    )
+    .await;
+    camera.abort();
+
+    fixture
+        .api(
+            "DELETE",
+            &format!("{root}/members/{partner_id}"),
+            Some(owner_token),
+            Value::Null,
+            204,
+        )
+        .await;
+    time::timeout(Duration::from_secs(6), async {
+        for peer in [&mut first, &mut second] {
+            while peer.1.recv().await.is_some() {}
+            assert!(!peer.0.media_connected());
+        }
+    })
+    .await
+    .expect("revocation must close both media sessions");
+    assert!(first.0.publish(Vec::new().into()).await.is_err());
+    assert!(
+        second_video
+            .publisher
+            .publish(
+                SourceKind::Camera,
+                Vec::new().into(),
+                Instant::now(),
+                Duration::from_millis(20)
+            )
+            .await
+            .is_err()
+    );
+
+    let (first, replacement) = tokio::join!(
+        VoiceSession::connect_direct(&url, owner_token, bind),
+        VoiceSession::connect_direct(&url, value(&members[1], "token"), bind),
+    );
+    let (first, replacement) = tokio::join!(ready(first), ready(replacement));
+    first.0.close().await;
+    replacement.0.close().await;
+    server.abort();
 }

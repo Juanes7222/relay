@@ -25,6 +25,7 @@ pub(crate) struct App {
     pub(crate) passwords: Arc<PasswordWork>,
     pub(crate) media_key: Option<[u8; 32]>,
     pub(crate) realtime: Arc<crate::realtime::Hub>,
+    pub(crate) direct_calls: Arc<crate::direct_call::Hub>,
     pub(crate) turn: Option<Arc<crate::voice::TurnIssuer>>,
     pub(crate) federation: Option<Arc<crate::federation::Federation>>,
     pub(crate) legacy_registration: bool,
@@ -39,6 +40,7 @@ impl App {
             pool,
             media_key,
             realtime: Arc::new(crate::realtime::Hub::default()),
+            direct_calls: Arc::new(crate::direct_call::Hub::default()),
             turn: None,
             federation: None,
             legacy_registration: true,
@@ -61,6 +63,7 @@ pub(crate) fn public(app: App) -> Router {
                 .merge(crate::pictures::routes())
                 .merge(crate::slash::routes())
                 .merge(crate::voice::routes())
+                .merge(crate::direct_call::routes())
                 .merge(crate::realtime::routes()),
         )
         .fallback(|| async { ApiError::NotFound })

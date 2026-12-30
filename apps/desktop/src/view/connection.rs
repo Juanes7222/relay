@@ -11,6 +11,7 @@ use iced::{
 pub(super) fn status(call: &ActiveCall) -> &'static str {
     match call.status {
         "Recovering" => "Reconnecting",
+        "Connected" if call.handle.mode == crate::call::Mode::Direct => "Direct call",
         other => other,
     }
 }
@@ -88,13 +89,19 @@ pub(super) fn panel(app: &App, call: &ActiveCall) -> View<'static> {
     let small = compact(app);
     let connected = call.status == "Connected";
     let received = stats.packets_received > 0 || stats.packets_lost > 0;
+    let direct = call.handle.mode == crate::call::Mode::Direct;
     let route = match stats.turn_relay {
         Some(true) => "Via TURN relay",
+        Some(false) if direct => "Direct to peer",
         Some(false) => "Direct to server",
         None => "Checking route",
     };
     let message = match call.status {
         "Recovering" => "Audio is paused. Relay is trying to reconnect automatically.",
+        "Waiting for peer" => {
+            "Ask the other participant to choose Join direct (LAN/VPN) in this channel."
+        }
+        "Joining" if direct => "Connecting to the other participant…",
         "Joining" => "Connecting to the voice server…",
         _ if call.audio.waiting_for_output => {
             "Your output device is unavailable. Check your audio settings."
@@ -103,6 +110,9 @@ pub(super) fn panel(app: &App, call: &ActiveCall) -> View<'static> {
             "Your microphone is unavailable. Check your audio settings."
         }
         _ if !received => "Waiting for incoming media to measure jitter and packet loss.",
+        _ if direct => {
+            "Latency measures the round trip to the other participant. Jitter shows how much packet timing varies."
+        }
         _ => {
             "Latency measures the round trip to the server. Jitter shows how much packet timing varies."
         }

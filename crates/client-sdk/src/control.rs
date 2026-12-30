@@ -189,6 +189,16 @@ impl Control {
         url.into()
     }
 
+    pub fn direct_call_url(&self, community: Uuid, channel: Uuid) -> String {
+        let mut url = self.base.clone();
+        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+        let _ = url.set_scheme(scheme);
+        url.set_path(&format!(
+            "/api/v1/communities/{community}/channels/{channel}/direct-call"
+        ));
+        url.into()
+    }
+
     pub fn default_voice_origin(&self) -> String {
         let mut url = self.base.clone();
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };

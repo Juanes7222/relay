@@ -1,4 +1,5 @@
 use std::{
+    net::{IpAddr, Ipv4Addr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -6,11 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::StreamExt;
 use iced::Task;
 use relay_media_server::{
     MediaNetwork,
     admission::{AdmissionError, GrantProvider},
-    client::{MissingVoiceEndpoint, NetworkStats, VoiceSession},
+    client::{DirectCallError, MissingVoiceEndpoint, NetworkStats, VoiceSession},
     devices::{self, AudioControls, AudioState},
 };
 use tokio::sync::{mpsc, watch};
@@ -21,6 +23,7 @@ use crate::{Message, cache::Profile, video};
 #[derive(Clone)]
 pub enum Event {
     Joining,
+    WaitingForPeer,
     Connected,
     Recovering,
     Stats(Box<AudioState>, Option<(Instant, NetworkStats)>),
@@ -35,9 +38,16 @@ pub enum Event {
 pub struct Call {
     pub id: u64,
     pub channel: Uuid,
+    pub mode: Mode,
     pub controls: Arc<AudioControls>,
     pub video: watch::Sender<video::Request>,
     state: watch::Sender<CallState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Group,
+    Direct,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,33 +88,50 @@ pub fn start(
     community: Uuid,
     channel: Uuid,
     controls: Arc<AudioControls>,
+    mode: Mode,
 ) -> anyhow::Result<(Call, Task<Message>)> {
-    let url = relay_client_sdk::control::voice_room_url(&profile.voice_origin, channel)?;
-    let provider = GrantProvider::new(&profile.origin, secret, community, channel)?;
     let (state, stopping) = watch::channel(CallState::Visible);
     let (video, _) = watch::channel(video::Request::default());
     let (events, incoming) = mpsc::channel(12);
-    let stream = futures_util::stream::unfold(incoming, |mut incoming| async {
-        incoming.recv().await.map(|event| (event, incoming))
-    });
-    let task = Task::batch([
-        Task::run(stream, move |event| Message::Call(id, event)),
-        Task::perform(
-            run(
+    let stream = futures_util::stream::unfold(incoming, move |mut incoming| async move {
+        incoming
+            .recv()
+            .await
+            .map(|event| (Message::Call(id, event), incoming))
+    })
+    .chain(futures_util::stream::iter([Message::CallStopped(id)]));
+    let runner = match mode {
+        Mode::Group => {
+            let url = relay_client_sdk::control::voice_room_url(&profile.voice_origin, channel)?;
+            let provider = GrantProvider::new(&profile.origin, secret, community, channel)?;
+            Task::future(run(
                 url,
                 provider,
                 controls.clone(),
                 stopping,
                 events,
                 video.clone(),
-            ),
-            move |()| Message::CallStopped(id),
-        ),
-    ]);
+            ))
+        }
+        Mode::Direct => {
+            let control = relay_client_sdk::control::Control::new(&profile.origin)?;
+            let url = control.direct_call_url(community, channel);
+            Task::future(run_direct(
+                url,
+                secret,
+                controls.clone(),
+                stopping,
+                events,
+                video.subscribe(),
+            ))
+        }
+    };
+    let task = Task::batch([Task::run(stream, std::convert::identity), runner.discard()]);
     Ok((
         Call {
             id,
             channel,
+            mode,
             controls,
             state,
             video,
@@ -115,6 +142,73 @@ pub fn start(
 
 async fn stopped(stop: &mut watch::Receiver<CallState>) {
     let _ = stop.wait_for(|value| *value == CallState::Stopped).await;
+}
+
+async fn run_direct(
+    url: String,
+    token: String,
+    controls: Arc<AudioControls>,
+    mut stopping: watch::Receiver<CallState>,
+    events: mpsc::Sender<Event>,
+    video: watch::Receiver<video::Request>,
+) {
+    let bind = match std::env::var_os("RELAY_DIRECT_MEDIA_IP") {
+        Some(value) => value
+            .to_str()
+            .and_then(|value| value.parse::<IpAddr>().ok()),
+        None => Some(Ipv4Addr::UNSPECIFIED.into()),
+    };
+    let Some(bind) = bind else {
+        let _ = events
+            .send(Event::Ended(
+                "Set RELAY_DIRECT_MEDIA_IP to a local LAN or VPN address.",
+            ))
+            .await;
+        return;
+    };
+    let _ = events.send(Event::WaitingForPeer).await;
+    let result = tokio::select! {
+        _ = stopped(&mut stopping) => return,
+        result = VoiceSession::connect_direct(&url, &token, bind) => result,
+    };
+    let explanation = match result {
+        Ok((mut session, packets)) => {
+            let _ = events.send(Event::Joining).await;
+            let ready = tokio::select! {
+                _ = stopped(&mut stopping) => { session.close().await; return; }
+                result = session.wait_connected() => result.is_ok(),
+            };
+            if ready {
+                if !active(session, packets, &controls, &mut stopping, &events, video).await {
+                    return;
+                }
+                "The direct call ended. Check your connection and channel access before rejoining."
+            } else {
+                session.close().await;
+                "Could not connect directly. Check the LAN or VPN connection, or join the group call."
+            }
+        }
+        Err(error) if error.is::<MissingVoiceEndpoint>() => {
+            "Direct calls are unavailable for this channel. Check server support and channel permissions."
+        }
+        Err(error) => match error
+            .downcast_ref::<DirectCallError>()
+            .map(|error| error.0.as_str())
+        {
+            Some("direct_call_full") => {
+                "Two participants are already in the direct call. Join the group call instead."
+            }
+            Some("direct_call_already_joined") => "This account already has a direct call open.",
+            Some("direct_call_access_ended") => {
+                "Direct call access ended. Check your session and channel permissions."
+            }
+            Some("direct_peer_left") => "The other participant left the direct call.",
+            _ => {
+                "Could not set up the direct call. Check the server connection and try joining again."
+            }
+        },
+    };
+    let _ = events.send(Event::Ended(explanation)).await;
 }
 
 async fn run(

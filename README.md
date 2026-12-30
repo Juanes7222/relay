@@ -64,7 +64,11 @@ Stop the server with Ctrl+C and the database with `docker compose down`. The nam
 cargo run --locked -p relay-desktop
 ```
 
-Start the control server first and enable the SFU if you plan to use voice. See the [desktop guide](docs/desktop.md) for sign-in, private communities, offline text, group calls, Windows integrations, and local data.
+Start the control server first. Enable the SFU for group calls. See the [desktop guide](docs/desktop.md) for sign-in, private communities, offline text, calls, Windows integrations, and local data.
+
+### Direct calls over LAN or VPN
+
+On both desktops, sign in to the same Relay instance, right-click the same voice channel, and choose **Join direct (LAN/VPN)**. The two clients exchange audio, camera video, and screen sharing directly over WebRTC. The control server authorizes and signals the call. See the [voice guide](docs/voice.md#direct-calls-over-lan-or-vpn) for connection requirements.
 
 ### Group voice
 

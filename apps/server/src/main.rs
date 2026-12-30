@@ -3,6 +3,7 @@ mod communities;
 mod config;
 mod credentials;
 mod database;
+mod direct_call;
 mod discovery;
 mod domain;
 mod error;

@@ -171,7 +171,12 @@ fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
                 items.push(item(AUDIO_LINES, "Show room", Message::Pane(Pane::Voice)));
                 items.push(item(PHONE_OFF, "Leave room", Message::Leave));
             } else {
-                items.push(item(PHONE, "Join room", Message::Join(id)));
+                items.push(item(PHONE, "Join group call", Message::Join(id)));
+                items.push(item(
+                    AUDIO_LINES,
+                    "Join direct (LAN/VPN)",
+                    Message::JoinDirect(id),
+                ));
             }
             items.push(item(
                 COPY,

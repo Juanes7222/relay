@@ -66,7 +66,9 @@ pub(super) fn change_source(app: &App, state: &ViewState) -> View<'static> {
 pub(super) fn unavailable(call: &crate::model::ActiveCall) -> Option<&'static str> {
     match call.status {
         _ if !cfg!(windows) => Some("Camera and screen capture require Windows."),
-        "Joining" => Some("Camera and screen sharing will be available once connected."),
+        "Joining" | "Waiting for peer" => {
+            Some("Camera and screen sharing will be available once connected.")
+        }
         "Recovering" => Some("Camera and screen sharing are paused while reconnecting."),
         _ if !call.video.available => {
             Some("Video is unavailable in this call. Check the media server connection.")
