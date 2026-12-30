@@ -160,7 +160,7 @@ impl VoiceSession {
             bind_ip,
             ..Default::default()
         };
-        let (peer, mut events) = create_peer(&network, true).await?;
+        let (peer, mut events) = create_peer(&network, true, 1).await?;
         let setup = async {
             if pair.offerer {
                 add_uplinks(peer.as_ref(), &track, Some(&publisher)).await?;

@@ -19,6 +19,17 @@ use super::{SourceKind, VOICE_RESERVE_BPS};
 #[cfg(all(windows, feature = "hardware-video"))]
 mod hardware;
 
+/// Keep the shared device alive while a preview or subscription is active.
+/// Initialization is optional and belongs on a blocking worker.
+pub fn prepare_hardware(encode: bool) -> impl Send {
+    #[cfg(all(windows, feature = "hardware-video"))]
+    {
+        hardware::device(encode).ok()
+    }
+    #[cfg(not(all(windows, feature = "hardware-video")))]
+    let _ = encode;
+}
+
 fn check_stream_format(annex_b: &[u8]) -> Result<()> {
     use h264_reader::nal::{Nal, RefNal, sps::SeqParameterSet};
 
@@ -50,13 +61,22 @@ fn check_stream_format(annex_b: &[u8]) -> Result<()> {
 pub enum ProfilePreset {
     Documents,
     Games,
+    Motion,
+    FullHdMotion,
     #[default]
     Video,
     Economy,
 }
 
 impl ProfilePreset {
-    pub const ALL: [Self; 4] = [Self::Documents, Self::Games, Self::Video, Self::Economy];
+    pub const ALL: [Self; 6] = [
+        Self::Documents,
+        Self::Games,
+        Self::Motion,
+        Self::FullHdMotion,
+        Self::Video,
+        Self::Economy,
+    ];
 
     pub fn quality(self) -> Quality {
         match self {
@@ -71,6 +91,18 @@ impl ProfilePreset {
                 height: 720,
                 fps: 30,
                 bps: 3_500_000,
+            },
+            Self::Motion => Quality {
+                width: 1280,
+                height: 720,
+                fps: 60,
+                bps: 6_000_000,
+            },
+            Self::FullHdMotion => Quality {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bps: 10_000_000,
             },
             Self::Video => Quality {
                 width: 1920,
@@ -93,6 +125,8 @@ impl std::fmt::Display for ProfilePreset {
         output.write_str(match self {
             Self::Documents => "Documents",
             Self::Games => "Games",
+            Self::Motion => "720p 60 FPS",
+            Self::FullHdMotion => "1080p 60 FPS",
             Self::Video => "Video playback",
             Self::Economy => "Economy",
         })
@@ -138,7 +172,12 @@ pub fn allocation(
     if budget < 240_000 {
         return None;
     }
-    if budget < 650_000 || pressured {
+    if quality.fps == 60 && (pressured || budget < 4_500_000) {
+        quality = ProfilePreset::Games.quality();
+    } else if preset == ProfilePreset::FullHdMotion && budget < 7_500_000 {
+        quality = ProfilePreset::Motion.quality();
+    }
+    if budget < 650_000 || (pressured && preset.quality().fps < 60) {
         quality.width = 640;
         quality.height = 360;
         quality.fps = 10;
@@ -169,7 +208,11 @@ impl SoftwareEncoder {
             .adaptive_quantization(kind != SourceKind::Screen)
             .background_detection(kind != SourceKind::Screen)
             .profile(Profile::Baseline)
-            .level(Level::Level_4_0)
+            .level(if quality.requires_level_42() {
+                Level::Level_4_2
+            } else {
+                Level::Level_4_0
+            })
             .rate_control_mode(RateControlMode::Bitrate)
             .usage_type(match kind {
                 SourceKind::Screen => UsageType::ScreenContentRealTime,
@@ -212,6 +255,55 @@ impl SoftwareEncoder {
             self.encoder.force_intra_frame();
         }
         Ok(Bytes::from(self.encoder.encode(yuv)?.to_vec()))
+    }
+}
+
+impl Quality {
+    fn requires_level_42(self) -> bool {
+        self.width.div_ceil(16) * self.height.div_ceil(16) * self.fps as usize > 245_760
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn motion_preserves_voice_and_reduces_work_before_suspending() {
+        let mode = ProfilePreset::FullHdMotion;
+        assert!(mode.quality().requires_level_42());
+        assert!(!ProfilePreset::Motion.quality().requires_level_42());
+        assert_eq!(
+            allocation(mode, Some(11_000_000), 1, false),
+            Some(mode.quality())
+        );
+        let paired = allocation(mode, Some(11_000_000), 2, false).unwrap();
+        assert_eq!((paired.height, paired.fps), (720, 60));
+        assert!(u64::from(paired.bps) * 2 + VOICE_RESERVE_BPS <= 11_000_000);
+        assert_eq!(
+            allocation(mode, Some(11_000_000), 1, true),
+            Some(ProfilePreset::Games.quality())
+        );
+        assert!(allocation(mode, Some(300_000), 1, false).is_none());
+    }
+
+    #[test]
+    fn motion_software_interop_for_camera_and_screen() {
+        let mode = ProfilePreset::FullHdMotion.quality();
+        let pixels = [50, 105, 192, 255].repeat(mode.width * mode.height);
+        for kind in SourceKind::ALL {
+            let mut encoder = SoftwareEncoder::new(mode, kind).unwrap();
+            let bytes = encoder
+                .encode_rgba(&pixels, mode.width, mode.height, true)
+                .unwrap();
+            let frame = SoftwareDecoder::new()
+                .unwrap()
+                .decode(&bytes)
+                .unwrap()
+                .unwrap();
+            assert_eq!((frame.width, frame.height), (1920, 1080));
+            assert!(frame.pixels[2].abs_diff(192) < 15);
+        }
     }
 }
 

@@ -4,6 +4,7 @@ use iced::widget::image::Handle;
 use relay_media_server::video::{MAX_VIDEO_SUBSCRIPTIONS, SourceKind, codec::ProfilePreset};
 use relay_protocol::v1::{VideoCatalog, VideoSourceKind};
 
+mod cadence;
 mod platform;
 mod runtime;
 mod thumbnails;

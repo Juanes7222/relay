@@ -11,7 +11,7 @@ use relay_media_server::{
     video::{
         IncomingVideo, SourceKind, VideoPublisher, VideoSession,
         codec::{
-            PreferredDecoder, PreferredEncoder, ProfilePreset, RgbaFrame, SoftwareDecoder,
+            self, PreferredDecoder, PreferredEncoder, ProfilePreset, RgbaFrame, SoftwareDecoder,
             SoftwareEncoder,
         },
     },
@@ -35,6 +35,13 @@ async fn connect(url: &str) -> (VoiceSession, VideoSession, mpsc::Receiver<Voice
 #[ignore = "opt-in comparative three-client media workload"]
 async fn compare_voice_and_video_workloads() {
     let with_video = std::env::var("RELAY_VIDEO_PROBE").as_deref() == Ok("video");
+    let preset = match std::env::var("RELAY_VIDEO_PROBE_MODE").as_deref() {
+        Ok("1080p60") => ProfilePreset::FullHdMotion,
+        Ok("720p60") => ProfilePreset::Motion,
+        _ => ProfilePreset::Games,
+    };
+    let quality = preset.quality();
+    let epoch = Instant::now();
     let sfu = Sfu::new(TOKEN, MediaNetwork::default()).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -44,6 +51,7 @@ async fn compare_voice_and_video_workloads() {
     let (first, mut first_video, mut first_audio) = connect(&url).await;
     let (second, mut second_video, mut second_audio) = connect(&url).await;
     let mut decode = tokio::task::JoinSet::new();
+    let warmup = with_video.then(|| tokio::task::spawn_blocking(|| codec::prepare_hardware(true)));
     if with_video {
         video.set_intent(false, true, Vec::new());
         for viewer in [&mut first_video, &mut second_video] {
@@ -78,35 +86,58 @@ async fn compare_voice_and_video_workloads() {
                 let mut track = client.block_on(viewer.incoming.recv()).unwrap();
                 let mut decoder = PreferredDecoder::default();
                 let mut count = 0;
+                let mut delays = Vec::new();
                 let mut decode_time = Duration::ZERO;
                 while let Some(frame) = client.block_on(track.next_frame()) {
                     let start = Instant::now();
-                    if decoder
-                        .decode(&frame.data, frame.keyframe, true)
-                        .unwrap()
-                        .is_some()
+                    if let Some(decoded) =
+                        decoder.decode(&frame.data, frame.keyframe, true).unwrap()
                     {
                         count += 1;
                         decode_time += start.elapsed();
+                        assert_eq!(
+                            (decoded.width as usize, decoded.height as usize),
+                            (quality.width, quality.height)
+                        );
+                        if quality.fps == 60 {
+                            let mut ms = 0u64;
+                            for bit in 0..16 {
+                                let center = (8 * quality.width + bit * 16 + 8) * 4;
+                                ms |= u64::from(decoded.pixels[center] > 128) << bit;
+                            }
+                            delays.push(epoch.elapsed().as_millis().saturating_sub(ms as u128));
+                        }
                     }
                 }
-                (count, decode_time, decoder.backend())
+                (count, decode_time, decoder.backend(), delays)
             });
         }
     }
+    let _device = if let Some(task) = warmup {
+        let device = task.await.unwrap();
+        println!(
+            "Setup including transport and codec warmup {:?}",
+            epoch.elapsed()
+        );
+        Some(device)
+    } else {
+        None
+    };
     let elapsed = Duration::from_secs(6);
     let started = Instant::now();
     let encoded_video = video.publisher.clone();
     let producer = with_video.then(|| {
         tokio::task::spawn_blocking(move || {
             let client = tokio::runtime::Handle::current();
-            let mut quality = ProfilePreset::Games.quality();
-            quality.bps = 800_000;
+            let mut quality = quality;
+            if quality.fps == 30 {
+                quality.bps = 800_000;
+            }
             let mut encoder = PreferredEncoder::new(quality, SourceKind::Screen);
             let mut frame = RgbaFrame {
-                width: 1280,
-                height: 720,
-                pixels: [60, 100, 160, 255].repeat(1280 * 720),
+                width: quality.width as u32,
+                height: quality.height as u32,
+                pixels: [60, 100, 160, 255].repeat(quality.width * quality.height),
             };
             let mut tick = client.block_on(async { tokio::time::interval(quality.interval()) });
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -115,11 +146,25 @@ async fn compare_voice_and_video_workloads() {
             let mut encode_time = Duration::ZERO;
             while started.elapsed() < elapsed {
                 client.block_on(tick.tick());
-                let row = (count as usize * 11) % 710;
-                for pixel in frame.pixels[row * 5120..(row + 10) * 5120].chunks_exact_mut(4) {
+                if started.elapsed() >= elapsed {
+                    break;
+                }
+                let row = (count as usize * 11) % (quality.height - 10);
+                let stride = quality.width * 4;
+                for pixel in frame.pixels[row * stride..(row + 10) * stride].chunks_exact_mut(4) {
                     pixel[0] = (count % 255) as u8;
                 }
                 let at = Instant::now();
+                // Encode the monotonic timestamp as high-contrast blocks so
+                // packet loss and frame skipping cannot shift the sample pairs.
+                if quality.fps == 60 {
+                    let ms = at.duration_since(epoch).as_millis();
+                    for row in frame.pixels.chunks_exact_mut(stride).take(16) {
+                        for (bit, block) in row.chunks_exact_mut(64).take(16).enumerate() {
+                            block.fill(if ms & (1 << bit) == 0 { 16 } else { 240 });
+                        }
+                    }
+                }
                 let bytes = encoder
                     .encode(
                         &frame,
@@ -179,12 +224,23 @@ async fn compare_voice_and_video_workloads() {
         peer.close().await;
     }
     while let Some(result) = decode.join_next().await {
-        let (frames, elapsed, backend) = result.unwrap();
+        let (frames, elapsed, backend, mut delays) = result.unwrap();
         println!(
             "{backend} decoded {frames} frames, average decode {:.2} ms",
             elapsed.as_secs_f64() * 1000. / f64::from(frames.max(1))
         );
         assert!(frames > 50);
+        if quality.fps == 60 {
+            delays.sort_unstable();
+            println!(
+                "{}p, {:.1} decoded FPS, source to decoded p50={} ms p95={} ms max={} ms",
+                quality.height,
+                f64::from(frames) / 6.,
+                delays[delays.len() / 2],
+                delays[delays.len() * 95 / 100],
+                delays.last().unwrap()
+            );
+        }
     }
     server.abort();
 }

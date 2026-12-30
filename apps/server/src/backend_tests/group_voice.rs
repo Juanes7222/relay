@@ -145,7 +145,7 @@ async fn video_flow(
     viewer: &mut VideoSession,
     publisher_id: &str,
     kind: SourceKind,
-) -> (u64, JoinHandle<()>) {
+) -> (u64, JoinHandle<Option<Instant>>) {
     publisher.set_intent(
         kind == SourceKind::Camera,
         kind == SourceKind::Screen,
@@ -189,11 +189,15 @@ async fn video_flow(
             tick.tick().await;
             let at = Instant::now();
             let frame = encoder.encode_rgba(&pixels, 320, 180, false).unwrap();
-            uplink
+            if uplink
                 .publish(kind, frame, at, quality.interval())
                 .await
-                .unwrap();
+                .is_err()
+            {
+                return Some(Instant::now());
+            }
         }
+        None
     });
     let mut remote_video = time::timeout(Duration::from_secs(4), viewer.incoming.recv())
         .await
@@ -212,6 +216,21 @@ async fn video_flow(
     .await
     .unwrap();
     (publication_id, frames)
+}
+
+async fn stop_video_sender(
+    frames: JoinHandle<Option<Instant>>,
+    revocation_started: Option<Instant>,
+) {
+    frames.abort();
+    match frames.await {
+        Ok(Some(failed_at)) => assert!(
+            revocation_started.is_some_and(|start| failed_at >= start),
+            "video sender disconnected unexpectedly"
+        ),
+        Ok(None) => {}
+        Err(error) => assert!(error.is_cancelled(), "video sender failed: {error}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -414,7 +433,7 @@ async fn account_voice_room_admission_resume_and_revocation() {
         )
         .await;
     counts(&node, 2, 3).await;
-    frames.abort();
+    stop_video_sender(frames, Some(started)).await;
     time::timeout(
         Duration::from_secs(4),
         second_video
@@ -560,7 +579,7 @@ async fn direct_call_uses_control_only_and_ends_on_revocation() {
         SourceKind::Screen,
     )
     .await;
-    screen.abort();
+    stop_video_sender(screen, None).await;
     first_video.set_intent_with_audio(false, true, true, Vec::new());
     time::timeout(
         Duration::from_secs(4),
@@ -616,7 +635,7 @@ async fn direct_call_uses_control_only_and_ends_on_revocation() {
         SourceKind::Camera,
     )
     .await;
-    camera.abort();
+    stop_video_sender(camera, None).await;
 
     fixture
         .api(
@@ -817,7 +836,7 @@ async fn direct_call_stays_live_and_resumes_signaling_with_the_same_peers() {
         SourceKind::Camera,
     )
     .await;
-    camera.abort();
+    stop_video_sender(camera, None).await;
 
     route.send_replace(false);
     time::timeout(Duration::from_secs(16), async {

@@ -11,7 +11,8 @@ use crate::video::feedback::KeyframeFeedback;
 use anyhow::{Context, Result};
 use rtc::{
     interceptor::{
-        BandwidthEstimator, Gcc, NackGeneratorBuilder, NackResponderBuilder, PacketReport, Slot,
+        BandwidthEstimator, GCC_INITIAL_BITRATE, GCC_MAX_BITRATE, GCC_MIN_BITRATE, Gcc,
+        NackGeneratorBuilder, NackResponderBuilder, PacerBuilder, PacketReport, Slot,
     },
     media_stream::MediaStreamTrack,
     rtp_transceiver::rtp_sender::{
@@ -166,6 +167,7 @@ impl PeerConnectionEventHandler for Handler {
 pub async fn create_peer(
     network: &MediaNetwork,
     video: bool,
+    max_outgoing_voice_tracks: usize,
 ) -> Result<(Arc<dyn PeerConnection>, PeerEvents)> {
     network.validate()?;
     initialize_tls();
@@ -213,20 +215,37 @@ pub async fn create_peer(
             )
             .with(Slot::from(14_000), KeyframeFeedback::default());
     }
-    let estimated_bitrate = Arc::new(AtomicU64::new(0));
+    // A loopback-only socket without ICE servers never traverses a WAN.
+    // Seed both the pacer and publisher before the first TWCC report.
+    let local_video = video && network.bind_ip.is_loopback() && network.ice_servers.is_empty();
+    let initial_video = if local_video { 12_000_000 } else { 1_100_000 };
+    let estimated_bitrate = Arc::new(AtomicU64::new(if local_video { initial_video } else { 0 }));
+    let estimator = if video {
+        Gcc::new(initial_video as f64, 32_000., 12_000_000.)
+    } else {
+        // Allow 64 kbps of Opus plus packet overhead per source until feedback arrives.
+        let initial = (80_000.0 * max_outgoing_voice_tracks as f64).max(GCC_INITIAL_BITRATE);
+        Gcc::new(initial, GCC_MIN_BITRATE, GCC_MAX_BITRATE)
+    };
+    let initial_rate = estimator.target_bitrate();
     let registry = configure_congestion_control(
         registry,
         ObservedGcc {
-            estimator: if video {
-                Gcc::new(1_100_000., 32_000., 12_000_000.)
-            } else {
-                Gcc::default()
-            },
+            estimator,
             bitrate: estimated_bitrate.clone(),
         },
         CongestionFeedback::Twcc,
         &mut media,
     )?;
+    // rtc 0.21 installs a fixed 1 Mbps pacer and only signals rate *changes*.
+    // A steady estimate would otherwise leave audio behind seconds of video.
+    let registry = registry.with(
+        Slot::Pacer,
+        PacerBuilder::new()
+            .with_target_bitrate(initial_rate)
+            .with_queue_limit(192)
+            .build(),
+    );
     let (tracks, track_events) = mpsc::channel(32);
     let (state, state_events) = watch::channel(RTCPeerConnectionState::New);
     let (gathering, gathering_events) = watch::channel(0);
@@ -307,7 +326,7 @@ fn h264_codec() -> RTCRtpCodec {
         mime_type: "video/H264".into(),
         clock_rate: 90_000,
         channels: 0,
-        sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e028"
+        sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e02a"
             .into(),
         rtcp_feedback: Vec::new(),
     }

@@ -235,21 +235,27 @@ impl SettingsStore {
     pub async fn timeline(&self, scope: &Scope, channel: Uuid) -> Result<Timeline> {
         let account = scope.account.to_string();
         let channel = channel.to_string();
-        let items: Vec<String> = sqlx::query_scalar(
-            "SELECT data FROM cached_text WHERE origin=? AND account=? AND channel=? ORDER BY sequence DESC LIMIT 120",
-        ).bind(&scope.origin).bind(&account).bind(&channel).fetch_all(&self.0).await?;
-        let cursor: Option<i64> = sqlx::query_scalar(
-            "SELECT sequence FROM text_cursor WHERE origin=? AND account=? AND channel=?",
+        // Read both in one snapshot so a concurrent delivery cannot advance the
+        // resume cursor past a message missing from this view.
+        let rows: Vec<(Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT checkpoint.sequence, recent.data
+             FROM (SELECT (SELECT sequence FROM text_cursor
+                           WHERE origin=?1 AND account=?2 AND channel=?3) AS sequence) checkpoint
+             LEFT JOIN (SELECT sequence, data FROM cached_text
+                        WHERE origin=?1 AND account=?2 AND channel=?3
+                        ORDER BY sequence DESC LIMIT 120) recent ON TRUE
+             ORDER BY recent.sequence",
         )
         .bind(&scope.origin)
         .bind(account)
         .bind(channel)
-        .fetch_optional(&self.0)
+        .fetch_all(&self.0)
         .await?;
+        let cursor = rows.first().and_then(|row| row.0);
         Ok(Timeline {
-            items: items
+            items: rows
                 .into_iter()
-                .rev()
+                .filter_map(|(_, data)| data)
                 .map(|data| serde_json::from_str(&data))
                 .collect::<Result<_, _>>()?,
             cursor: cursor.map(u64::try_from).transpose()?,
@@ -267,15 +273,29 @@ impl SettingsStore {
         let mut tx = self.0.begin().await?;
         let account = scope.account.to_string();
         let channel = channel.to_string();
-        for line in lines {
-            sqlx::query("INSERT INTO cached_text VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING")
-                .bind(&scope.origin)
-                .bind(&account)
-                .bind(&channel)
-                .bind(i64::try_from(line.sequence)?)
-                .bind(serde_json::to_string(&line)?)
+        let mut inserted = false;
+        for batch in lines.chunks(100) {
+            let rows = batch
+                .iter()
+                .map(|line| -> Result<_> {
+                    Ok((i64::try_from(line.sequence)?, serde_json::to_string(line)?))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut query = sqlx::QueryBuilder::new("INSERT INTO cached_text ");
+            query.push_values(rows, |mut row, (sequence, data)| {
+                row.push_bind(&scope.origin)
+                    .push_bind(&account)
+                    .push_bind(&channel)
+                    .push_bind(sequence)
+                    .push_bind(data);
+            });
+            inserted |= query
+                .push(" ON CONFLICT DO NOTHING")
+                .build()
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected()
+                > 0;
         }
         if let Some(cursor) = cursor {
             sqlx::query("INSERT INTO text_cursor VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET sequence=max(sequence,excluded.sequence)")
@@ -292,11 +312,13 @@ impl SettingsStore {
             .execute(&mut *tx)
             .await?;
         }
-        sqlx::query("DELETE FROM cached_text WHERE origin=?1 AND account=?2 AND channel=?3 AND sequence IN
-            (SELECT sequence FROM cached_text WHERE origin=?1 AND account=?2 AND channel=?3 ORDER BY sequence DESC LIMIT -1 OFFSET ?4)")
-            .bind(&scope.origin).bind(&account).bind(channel).bind(CACHE_PER_CHANNEL).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM cached_text WHERE rowid IN (SELECT rowid FROM cached_text WHERE origin=? AND account=? ORDER BY rowid DESC LIMIT -1 OFFSET ?)")
-            .bind(&scope.origin).bind(account).bind(CACHE_TOTAL).execute(&mut *tx).await?;
+        if inserted {
+            sqlx::query("DELETE FROM cached_text WHERE origin=?1 AND account=?2 AND channel=?3 AND sequence IN
+                (SELECT sequence FROM cached_text WHERE origin=?1 AND account=?2 AND channel=?3 ORDER BY sequence DESC LIMIT -1 OFFSET ?4)")
+                .bind(&scope.origin).bind(&account).bind(channel).bind(CACHE_PER_CHANNEL).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM cached_text WHERE rowid IN (SELECT rowid FROM cached_text WHERE origin=? AND account=? ORDER BY rowid DESC LIMIT -1 OFFSET ?)")
+                .bind(&scope.origin).bind(account).bind(CACHE_TOTAL).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -500,6 +522,65 @@ mod tests {
         assert_eq!(store.pending(&second).await.unwrap()[0].key, pending.key);
         store.purge(&first).await.unwrap();
         assert_eq!(store.pending(&second).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn account_eviction_keeps_other_accounts_and_independent_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open_in(dir.path()).await.unwrap();
+        let first = scope();
+        let second = scope();
+        let channel = Uuid::new_v4();
+        store
+            .record(&second, channel, vec![line(1)], None, None)
+            .await
+            .unwrap();
+        store
+            .record(&first, channel, vec![line(1)], Some(1), None)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            store
+                .record(
+                    &first,
+                    Uuid::new_v4(),
+                    (1..=150).map(line).collect(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let evicted = store.timeline(&first, channel).await.unwrap();
+        assert!(evicted.items.is_empty());
+        assert_eq!(evicted.cursor, Some(1));
+        let other = store.timeline(&second, channel).await.unwrap();
+        assert_eq!(other.items.len(), 1);
+        assert_eq!(other.cursor, None);
+        store
+            .record(
+                &first,
+                channel,
+                (2..=151).map(line).collect(),
+                Some(151),
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .record(&first, channel, vec![line(151)], Some(140), None)
+            .await
+            .unwrap();
+        let recent = store.timeline(&first, channel).await.unwrap();
+        assert_eq!(recent.cursor, Some(151));
+        assert_eq!(
+            recent
+                .items
+                .iter()
+                .map(|line| line.sequence)
+                .collect::<Vec<_>>(),
+            (32..=151).collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

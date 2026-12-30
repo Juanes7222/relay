@@ -25,7 +25,7 @@ use super::{Quality, RgbaFrame};
 const DEADLINE: Duration = Duration::from_millis(80);
 static DEVICE: Mutex<[Weak<VideoDevice>; 2]> = Mutex::new([Weak::new(), Weak::new()]);
 
-fn device(encode: bool) -> Result<Arc<VideoDevice>> {
+pub(super) fn device(encode: bool) -> Result<Arc<VideoDevice>> {
     ensure!(
         std::env::var("RELAY_VIDEO_SOFTWARE_ONLY").as_deref() != Ok("1"),
         "software video selected"
@@ -64,6 +64,7 @@ pub(super) struct HardwareEncoder {
     nv12: Vec<u8>,
     width: u32,
     height: u32,
+    level_42: bool,
     _device: Arc<VideoDevice>,
 }
 
@@ -104,6 +105,7 @@ impl HardwareEncoder {
             nv12: vec![0; width as usize * height as usize * 3 / 2],
             width,
             height,
+            level_42: quality.requires_level_42(),
             _device: device,
         })
     }
@@ -142,9 +144,20 @@ impl HardwareEncoder {
             },
             keyframe,
         )?;
-        Ok(Bytes::from(self.output.recv_timeout(DEADLINE).context(
-            "hardware encoder produced no frame before its deadline",
-        )?))
+        let mut data = self
+            .output
+            .recv_timeout(DEADLINE)
+            .context("hardware encoder produced no frame before its deadline")?;
+        if self.level_42 {
+            // gpu-video 0.5 emits a fixed Level 4.1 SPS even for 1080p60.
+            // Declare the actual macroblock rate in each inline parameter set.
+            for offset in 0..data.len().saturating_sub(6) {
+                if data[offset..offset + 3] == [0, 0, 1] && data[offset + 3] & 31 == 7 {
+                    data[offset + 6] = data[offset + 6].max(42);
+                }
+            }
+        }
+        Ok(Bytes::from(data))
     }
 }
 

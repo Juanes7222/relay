@@ -19,6 +19,7 @@ use windows_capture::{
 };
 
 use super::*;
+use crate::video::cadence::Cadence;
 
 pub(in crate::video) fn run_audio(
     source: Source,
@@ -174,7 +175,7 @@ pub(super) fn run(
         output,
         stop,
         dropped,
-        previous: None,
+        cadence: Cadence::default(),
     };
     match source.device {
         Device::Monitor(handle) => {
@@ -259,29 +260,67 @@ fn camera(index: nokhwa::utils::CameraIndex, mut capture: Handler) -> Result<()>
     .context(
         "The camera could not open. Check device availability and Windows camera permissions",
     )?;
+    let reported = camera.camera_format();
+    let formats = camera.compatible_camera_formats().unwrap_or_default();
+    // Media Foundation can report just the denominator of the rate after
+    // opening. Preserve the selected advertised mode across preview changes.
+    let initial = RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Closest(preferred))
+        .fulfill(&formats)
+        .filter(|mode| {
+            mode.resolution() == reported.resolution() && mode.format() == reported.format()
+        })
+        .unwrap_or(reported);
+    let mut active = initial;
     let mut open = false;
+    let mut requested = None;
     while !capture.stop.load(Relaxed) {
-        if capture.settings.borrow().is_none() {
+        let Some(quality) = *capture.settings.borrow() else {
             if open {
                 camera.stop_stream()?;
                 open = false;
             }
             std::thread::sleep(Duration::from_millis(20));
             continue;
+        };
+        let mode = (quality.width, quality.height, quality.fps);
+        if requested != Some(mode) {
+            requested = Some(mode);
+            let preferred = camera_mode(&formats, initial, quality);
+            if preferred != active {
+                if open {
+                    camera.stop_stream()?;
+                    open = false;
+                }
+                let exact =
+                    |mode| RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Exact(mode));
+                active = camera
+                    .set_camera_requset(exact(preferred))
+                    .or_else(|_| camera.set_camera_requset(exact(initial)))?;
+            }
         }
         if !open {
             camera.open_stream()?;
+            #[cfg(test)]
+            println!(
+                "Requested camera mode {active:?}, maximum advertised HD FPS {:?}",
+                formats
+                    .iter()
+                    .filter(|mode| mode.width() >= 1280 && mode.height() >= 720)
+                    .map(CameraFormat::frame_rate)
+                    .max()
+            );
             open = true;
         }
+        // Drain the sensor at its own cadence even when only a slower preview
+        // is requested. Skip decompression before the next output deadline.
+        let raw = camera.frame()?;
         let Some((at, quality)) = capture.due() else {
-            std::thread::sleep(Duration::from_millis(3));
             continue;
         };
         let Ok(slot) = capture.output.try_reserve() else {
             capture.dropped.fetch_add(1, Relaxed);
             continue;
         };
-        let raw = camera.frame()?;
         let image = if raw.source_frame_format() == FrameFormat::MJPEG {
             let mut reader = image::ImageReader::with_format(
                 std::io::Cursor::new(raw.buffer()),
@@ -297,7 +336,15 @@ fn camera(index: nokhwa::utils::CameraIndex, mut capture: Handler) -> Result<()>
             raw.decode_image::<RgbAFormat>()?
         };
         let (width, height) = (image.width() as usize, image.height() as usize);
-        let frame = resize(image.as_raw(), width, height, width * 4, quality)?;
+        let frame = if quality.fit(width, height) == (width, height) && width >= 2 && height >= 2 {
+            RgbaFrame {
+                width: image.width(),
+                height: image.height(),
+                pixels: image.into_raw(),
+            }
+        } else {
+            resize(image.as_raw(), width, height, width * 4, quality)?
+        };
         slot.send(Captured { frame, at });
     }
     if open {
@@ -306,26 +353,49 @@ fn camera(index: nokhwa::utils::CameraIndex, mut capture: Handler) -> Result<()>
     Ok(())
 }
 
+fn camera_mode(formats: &[CameraFormat], initial: CameraFormat, quality: Quality) -> CameraFormat {
+    if quality.fps < 30 {
+        return initial;
+    }
+    formats
+        .iter()
+        .copied()
+        .filter(|mode| {
+            mode.width() >= 1280
+                && mode.height() >= 720
+                && mode.width() <= quality.width as u32
+                && mode.height() <= quality.height as u32
+                && (30..=quality.fps).contains(&mode.frame_rate())
+                && matches!(
+                    mode.format(),
+                    FrameFormat::MJPEG | FrameFormat::YUYV | FrameFormat::NV12
+                )
+        })
+        .max_by_key(|mode| {
+            (
+                mode.frame_rate(),
+                mode.width() * mode.height(),
+                mode.format() == FrameFormat::MJPEG,
+            )
+        })
+        .unwrap_or(initial)
+}
+
 struct Handler {
     settings: watch::Receiver<Option<Quality>>,
     output: mpsc::Sender<Captured>,
     stop: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
-    previous: Option<Instant>,
+    cadence: Cadence,
 }
 
 impl Handler {
     fn due(&mut self) -> Option<(Instant, Quality)> {
         let quality = (*self.settings.borrow())?;
         let now = Instant::now();
-        if self
-            .previous
-            .is_some_and(|at| now.duration_since(at) < quality.interval())
-        {
-            return None;
-        }
-        self.previous = Some(now);
-        Some((now, quality))
+        self.cadence
+            .due(now, quality.interval())
+            .then_some((now, quality))
     }
 }
 
@@ -387,11 +457,31 @@ fn resize(
         out_width > 1 && out_height > 1,
         "The capture surface is too narrow"
     );
+    if (width, height) == (out_width, out_height) && quality.bps != 0 {
+        // Both H.264 backends ignore alpha. Copy only visible bytes, without
+        // a per-pixel conversion or initializing a second full-size surface.
+        let mut pixels = Vec::with_capacity(width * height * 4);
+        if pitch == width * 4 {
+            pixels.extend_from_slice(&source[..height * pitch]);
+        } else {
+            for row in source.chunks_exact(pitch).take(height) {
+                pixels.extend_from_slice(&row[..width * 4]);
+            }
+        }
+        return Ok(RgbaFrame {
+            width: width as u32,
+            height: height as u32,
+            pixels,
+        });
+    }
+    let offsets: Vec<_> = (0..out_width)
+        .map(|x| (x * width / out_width) * 4)
+        .collect();
     let mut pixels = vec![255; out_width * out_height * 4];
     for (y, row) in pixels.chunks_exact_mut(out_width * 4).enumerate() {
         let base = (y * height / out_height) * pitch;
-        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
-            let offset = base + (x * width / out_width) * 4;
+        for (&x, pixel) in offsets.iter().zip(row.chunks_exact_mut(4)) {
+            let offset = base + x;
             pixel[..3].copy_from_slice(&source[offset..offset + 3]);
         }
     }
@@ -405,6 +495,32 @@ fn resize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_camera_rate_is_selected_only_when_supported() {
+        use relay_media_server::video::codec::ProfilePreset;
+        let normal = CameraFormat::new_from(1280, 720, FrameFormat::MJPEG, 30);
+        let fast = CameraFormat::new_from(1280, 720, FrameFormat::MJPEG, 60);
+        let mode = ProfilePreset::Motion.quality();
+        assert_eq!(camera_mode(&[normal, fast], normal, mode), fast);
+        assert_eq!(camera_mode(&[normal], normal, mode), normal);
+        assert_eq!(
+            camera_mode(&[normal, fast], normal, ProfilePreset::Games.quality()),
+            normal
+        );
+    }
+
+    #[test]
+    fn same_size_capture_skips_padding_and_preserves_visible_rgb() {
+        use relay_media_server::video::codec::ProfilePreset;
+        let data = [
+            1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99, 9, 10, 11, 12, 13, 14, 15, 16, 99, 99, 99, 99,
+        ];
+        let quality = ProfilePreset::Motion.quality();
+        let output = resize(&data, 2, 2, 12, quality).unwrap();
+        assert_eq!(output.pixels, (1..=16u8).collect::<Vec<_>>());
+        assert!(resize(&data[..16], 2, 2, 12, quality).is_err());
+    }
 
     async fn captured_tones(source: Source, mode: AudioMode) -> [f64; 2] {
         use relay_media_server::audio::{FRAME_SAMPLES, RATE};

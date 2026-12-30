@@ -32,6 +32,7 @@ struct Peer {
 #[derive(Default)]
 struct Room {
     revision: u64,
+    presence_revision: u64,
     subscribers: HashMap<u64, Subscriber>,
 }
 
@@ -107,6 +108,11 @@ impl Hub {
 }
 
 impl Room {
+    fn membership_changed(&mut self) {
+        self.presence_revision = self.presence_revision.wrapping_add(1);
+        self.changed();
+    }
+
     fn changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         for subscriber in self.subscribers.values() {
@@ -137,7 +143,7 @@ impl Connection {
                 wake: self.wake.clone(),
             },
         );
-        room.changed();
+        room.membership_changed();
         Membership {
             hub: self.hub.clone(),
             channel,
@@ -164,26 +170,26 @@ pub(super) struct Membership {
 }
 
 impl Membership {
-    pub(super) fn revision(&self) -> u64 {
-        self.hub
-            .state()
-            .rooms
-            .get(&self.channel)
-            .map_or(0, |room| room.revision)
-    }
-
-    pub(super) fn sessions(&self) -> Vec<Uuid> {
-        self.hub
-            .state()
-            .rooms
-            .get(&self.channel)
-            .map_or_else(Vec::new, |room| {
+    pub(super) fn snapshot(&self, seen_presence: Option<u64>) -> Option<Snapshot> {
+        let state = self.hub.state();
+        let room = state.rooms.get(&self.channel)?;
+        Some(Snapshot {
+            revision: room.revision,
+            presence_revision: room.presence_revision,
+            sessions: (seen_presence != Some(room.presence_revision)).then(|| {
                 room.subscribers
                     .values()
                     .map(|subscriber| subscriber.session)
                     .collect()
-            })
+            }),
+        })
     }
+}
+
+pub(super) struct Snapshot {
+    pub(super) revision: u64,
+    pub(super) presence_revision: u64,
+    pub(super) sessions: Option<Vec<Uuid>>,
 }
 
 impl Drop for Membership {
@@ -194,8 +200,40 @@ impl Drop for Membership {
             if room.subscribers.is_empty() {
                 state.rooms.remove(&self.channel);
             } else {
-                room.changed();
+                room.membership_changed();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_wakes_readers_without_rebuilding_an_unchanged_roster() {
+        let hub = Arc::new(Hub::default());
+        let actor = Actor {
+            user_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+        };
+        let channel = Uuid::new_v4();
+        let first = hub.connect(&actor).unwrap();
+        let subscription = first.subscribe(channel);
+        let initial = subscription.snapshot(None).unwrap();
+        assert_eq!(initial.sessions, Some(vec![actor.session_id]));
+        hub.bump(channel);
+        let text = subscription
+            .snapshot(Some(initial.presence_revision))
+            .unwrap();
+        assert_ne!(text.revision, initial.revision);
+        assert!(text.sessions.is_none());
+        let second = hub.connect(&actor).unwrap();
+        let joined = second.subscribe(channel);
+        let pair = subscription.snapshot(Some(text.presence_revision)).unwrap();
+        assert_eq!(pair.sessions.unwrap().len(), 2);
+        drop(joined);
+        let left = subscription.snapshot(Some(pair.presence_revision)).unwrap();
+        assert_eq!(left.sessions, Some(vec![actor.session_id]));
     }
 }

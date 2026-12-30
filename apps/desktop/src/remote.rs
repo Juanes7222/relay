@@ -13,11 +13,11 @@ pub async fn catalog(api: Control, token: String) -> Result<Catalog, Error> {
     let community_ids: Vec<_> = communities.iter().map(|community| community.id).collect();
     let channels = stream::iter(community_ids)
         .map(|id| {
-            let api = api.clone();
-            let secret = token.clone();
+            let api = &api;
+            let secret = &token;
             async move {
                 let collection: Vec<Channel> = api
-                    .pages(&format!("communities/{id}/channels"), &secret)
+                    .pages(&format!("communities/{id}/channels"), secret)
                     .await?;
                 Ok((id, collection))
             }
@@ -62,12 +62,14 @@ pub async fn manage(
     manager: bool,
 ) -> Result<ViewData, Error> {
     let route = format!("communities/{id}");
-    let members = api.pages(&format!("{route}/members"), &token).await?;
-    let invitations = if manager {
-        api.pages(&format!("{route}/invitations"), &token).await?
-    } else {
-        Vec::new()
-    };
+    let members_path = format!("{route}/members");
+    let (members, invitations) = tokio::try_join!(api.pages(&members_path, &token), async {
+        if manager {
+            api.pages(&format!("{route}/invitations"), &token).await
+        } else {
+            Ok(Vec::new())
+        }
+    })?;
     Ok(ViewData::Manage(id, members, invitations))
 }
 

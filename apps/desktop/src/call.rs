@@ -332,7 +332,10 @@ async fn active(
     let _ = events.send(Event::Connected).await;
     let stop_audio = Arc::new(AtomicBool::new(false));
     let (output, mut encoded) = mpsc::channel::<devices::CapturedVoice>(3);
-    let (quality, receiver) = watch::channel(NetworkStats::default());
+    let (quality, receiver) = watch::channel(NetworkStats {
+        estimated_uplink_bps: session.estimated_uplink_bps(),
+        ..NetworkStats::default()
+    });
     let (stop_video, video_stopping) = watch::channel(false);
     let video_worker = session.take_video().map(|video| {
         tokio::spawn(video::run(
@@ -357,6 +360,7 @@ async fn active(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut network = None;
     let mut refresh = Instant::now();
+    let mut reports = futures_util::stream::FuturesUnordered::new();
     let mut last_frame: Option<u64> = None;
     let mut degraded = None;
     let mut joined = false;
@@ -392,6 +396,12 @@ async fn active(
                     if matches!(sent, Ok(Ok(()))) { last_frame = Some(frame.frame_number); }
                 }
             }
+            Some(Ok(stats)) = reports.next(), if !reports.is_empty() => {
+                if session.media_connected() {
+                    quality.send_replace(stats);
+                    network = Some((Instant::now(), stats));
+                }
+            }
             _ = tick.tick() => {
                 session.set_audio_state(controls.voice_state());
                 if session.media_connected() {
@@ -399,11 +409,17 @@ async fn active(
                         controls.set_connected(true);
                         let _ = events.try_send(Event::Connected);
                     }
-                    if Instant::now() >= refresh {
-                        if let Ok(stats) = tokio::time::timeout(Duration::from_millis(250), session.stats()).await {
-                            quality.send_replace(stats);
-                            network = Some((Instant::now(), stats));
-                        }
+                    if video_worker.is_some() {
+                        let estimate = session.estimated_uplink_bps();
+                        quality.send_if_modified(|stats| {
+                            let changed = stats.estimated_uplink_bps != estimate;
+                            stats.estimated_uplink_bps = estimate;
+                            changed
+                        });
+                    }
+                    // Keep forwarding 20 ms audio frames while diagnostics run.
+                    if reports.is_empty() && Instant::now() >= refresh {
+                        reports.push(tokio::time::timeout(Duration::from_millis(250), session.stats()));
                         refresh = Instant::now() + Duration::from_secs(3);
                     }
                     if *stopping.borrow() == CallState::Visible {
@@ -418,6 +434,7 @@ async fn active(
             }
         }
     };
+    drop(reports);
     controls.set_connected(false);
     stop_audio.store(true, Ordering::Relaxed);
     stop_video.send_replace(true);

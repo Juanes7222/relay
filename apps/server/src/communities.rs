@@ -197,13 +197,39 @@ pub(crate) async fn lock_role(
     community: Uuid,
     user: Uuid,
 ) -> Result<Role> {
-    // Precheck membership so unrelated callers cannot take the community's write lock.
-    role(connection, community, user).await?;
-    sqlx::query("SELECT id FROM relay.communities WHERE id = $1 FOR NO KEY UPDATE")
-        .bind(community)
-        .execute(&mut *connection)
-        .await?;
+    // Only a member can take the write lock. Recheck their role after any wait.
+    sqlx::query(
+        "SELECT c.id FROM relay.communities c
+                 JOIN relay.memberships m ON m.community_id = c.id
+                 WHERE c.id = $1 AND m.user_id = $2 FOR NO KEY UPDATE OF c",
+    )
+    .bind(community)
+    .bind(user)
+    .fetch_optional(&mut *connection)
+    .await?
+    .ok_or(ApiError::NotFound)?;
     role(connection, community, user).await
+}
+
+// Concurrent readers only need to protect their own permission and session
+// through the page read. Administrative writes still serialize on the community.
+pub(crate) async fn read_role(
+    connection: &mut PgConnection,
+    community: Uuid,
+    actor: &Actor,
+) -> Result<Role> {
+    sqlx::query_scalar(
+        "SELECT m.role FROM relay.memberships m
+         JOIN relay.sessions s ON s.user_id = m.user_id
+         WHERE m.community_id = $1 AND m.user_id = $2 AND s.id = $3
+           AND s.expires_at > clock_timestamp() FOR SHARE OF m, s",
+    )
+    .bind(community)
+    .bind(actor.user_id)
+    .bind(actor.session_id)
+    .fetch_optional(connection)
+    .await?
+    .ok_or(ApiError::NotFound)
 }
 
 async fn role(connection: &mut PgConnection, community: Uuid, user: Uuid) -> Result<Role> {
@@ -224,7 +250,7 @@ async fn members(
     cursor: Cursor,
 ) -> Result<Json<Page<Member>>> {
     let mut tx = app.pool.begin().await?;
-    lock_role(&mut tx, community, actor.user_id).await?;
+    read_role(&mut tx, community, &actor).await?;
     let members = sqlx::query_as(
         "SELECT u.id AS user_id, u.username, u.display_name, u.picture_id, m.role FROM relay.memberships m
          JOIN relay.users u ON u.id = m.user_id WHERE m.community_id = $1
@@ -318,7 +344,7 @@ async fn channels(
     cursor: Cursor,
 ) -> Result<Json<Page<Channel>>> {
     let mut tx = app.pool.begin().await?;
-    let role = lock_role(&mut tx, community, actor.user_id).await?;
+    let role = read_role(&mut tx, community, &actor).await?;
     let channels = sqlx::query_as(
         "SELECT id, community_id, name, kind, minimum_role FROM relay.channels
          WHERE community_id = $1 AND minimum_role <= $2 AND ($3::uuid IS NULL OR id > $3)
@@ -339,7 +365,7 @@ async fn channel(
     Ids((community, channel)): Ids<(Uuid, Uuid)>,
 ) -> Result<Json<Channel>> {
     let mut tx = app.pool.begin().await?;
-    let role = lock_role(&mut tx, community, actor.user_id).await?;
+    let role = read_role(&mut tx, community, &actor).await?;
     let channel = find_channel(&mut tx, community, channel, role).await?;
     tx.commit().await?;
     Ok(Json(channel))

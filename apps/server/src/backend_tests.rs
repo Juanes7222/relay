@@ -355,6 +355,21 @@ async fn backend_postgres_communities_channels_and_voice_authorization() {
     let invites = format!("{root}/invitations");
     let channels = format!("{root}/channels");
 
+    let mut admin = fixture.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM relay.communities WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(value(&community, "id").parse::<uuid::Uuid>().unwrap())
+        .execute(&mut *admin)
+        .await
+        .unwrap();
+    let members = format!("{root}/members");
+    let (roster, rooms) = tokio::join!(
+        fixture.api("GET", &members, owner_token, Value::Null, 200),
+        fixture.api("GET", &channels, owner_token, Value::Null, 200),
+    );
+    assert_eq!(roster["items"].as_array().unwrap().len(), 1);
+    assert_eq!(rooms["items"], json!([]));
+    admin.rollback().await.unwrap();
+
     let revoked = fixture
         .api("POST", &invites, owner_token, Value::Null, 201)
         .await;

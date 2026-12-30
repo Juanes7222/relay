@@ -492,7 +492,7 @@ async fn serve_client(
     )
     .await?;
     let network = (member.sfu.network)();
-    let (peer, mut events) = create_peer(&network, video).await?;
+    let (peer, mut events) = create_peer(&network, video, MAX_PARTICIPANTS - 1).await?;
     let resume = member.resume.take().map(|(_, receiver)| receiver);
     let result = tokio::select! {
         () = member.sfu.stopping() => Ok(()),

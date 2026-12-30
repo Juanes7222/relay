@@ -4,11 +4,14 @@ use iced::widget::column;
 use iced::{border::Radius, color};
 use time::OffsetDateTime;
 
-fn matches_query(query: &str, author: &str, body: &str) -> bool {
+fn matches_query(query: &str, author: &str, label: &str, body: &str) -> bool {
     if let Some(name) = query.strip_prefix("from:") {
         return author.to_lowercase() == name.trim();
     }
-    query.is_empty() || body.to_lowercase().contains(query) || author.to_lowercase().contains(query)
+    query.is_empty()
+        || body.to_lowercase().contains(query)
+        || author.to_lowercase().contains(query)
+        || (label != author && label.to_lowercase().contains(query))
 }
 
 fn author_color(id: &str) -> impl Fn(&iced::Theme) -> text::Style + 'static {
@@ -220,9 +223,7 @@ pub(super) fn conversation(app: &App) -> View<'_> {
         let label = member
             .and_then(|m| m.display_name.as_ref())
             .unwrap_or(username);
-        if !matches_query(&search, username, &line.body)
-            && (search.starts_with("from:") || !matches_query(&search, label, &line.body))
-        {
+        if !matches_query(&search, username, label, &line.body) {
             continue;
         }
         matches += 1;
@@ -316,7 +317,7 @@ pub(super) fn conversation(app: &App) -> View<'_> {
     for pending in app.chat.pending.iter().filter(|p| {
         p.channel == channel.id
             && app.chat.shows_pending(p.key)
-            && matches_query(&search, username, &p.body)
+            && matches_query(&search, username, username, &p.body)
     }) {
         matches += 1;
         let status = if pending.failed {
@@ -646,12 +647,11 @@ fn quick_action<'a>(
 
 fn people(app: &App) -> View<'_> {
     let mut groups = column![].spacing(4);
-    for here in [true, false] {
-        let members = app
-            .members
-            .iter()
-            .filter(|m| app.chat.online.contains(&m.user_id.to_string()) == here)
-            .collect::<Vec<_>>();
+    let (present, absent): (Vec<_>, Vec<_>) = app
+        .members
+        .iter()
+        .partition(|m| app.chat.online.contains(&m.user_id));
+    for (here, members) in [(true, present), (false, absent)] {
         if members.is_empty() {
             continue;
         }
@@ -726,9 +726,10 @@ mod tests {
 
     #[test]
     fn author_filter_excludes_mentions_and_partial_names() {
-        assert!(matches_query("from:theo", "Theo", "hello"));
-        assert!(!matches_query("from:theo", "Theodore", "hi Theo"));
-        assert!(matches_query("theo", "Jamie", "hi Theo"));
+        assert!(matches_query("from:theo", "Theo", "T", "hello"));
+        assert!(!matches_query("from:theo", "Theodore", "Theo", "hi Theo"));
+        assert!(matches_query("theo", "Jamie", "Jamie", "hi Theo"));
+        assert!(matches_query("theo", "user42", "Theo", "hello"));
     }
 
     #[test]

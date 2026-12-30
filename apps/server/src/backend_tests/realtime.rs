@@ -587,6 +587,152 @@ async fn realtime_group_delivery_history_and_reconnect() {
     proxy_task.abort();
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn text_bursts_preserve_receipts_and_command_boundaries() {
+    let run = Run::new().await;
+    let other = run
+        .fixture
+        .api(
+            "POST",
+            &format!("{}/channels", run.community),
+            Some(&run.owner),
+            json!({"name":"Second","kind":"text","minimum_role":"member"}),
+            201,
+        )
+        .await;
+    let second = value(&other, "id").parse().unwrap();
+    let mut writer = Client::start(&endpoint(run.address), &run.owner).unwrap();
+    let key = Uuid::new_v4();
+    let first = writer.create(run.room, key, "first".into()).unwrap();
+    let retry = writer.create(run.room, key, "first".into()).unwrap();
+    let changed = writer.create(run.room, key, "changed".into()).unwrap();
+    let next = writer
+        .create(run.room, Uuid::new_v4(), "next".into())
+        .unwrap();
+    let invalid = writer.create(run.room, Uuid::new_v4(), " ".into()).unwrap();
+    let history = writer.history(run.room, None, 12).unwrap();
+    let reused = writer.create(second, key, "first".into()).unwrap();
+    let other = writer
+        .create(second, Uuid::new_v4(), "other".into())
+        .unwrap();
+    let last = writer
+        .create(run.room, Uuid::new_v4(), "last".into())
+        .unwrap();
+
+    let ack = response(&mut writer, first).await;
+    assert!(
+        matches!(&ack, Payload::TextAccepted(item) if item.message.as_ref().unwrap().sequence == 1)
+    );
+    assert_eq!(response(&mut writer, retry).await, ack);
+    assert!(
+        matches!(response(&mut writer, changed).await, Payload::RealtimeError(error) if error.code == "idempotency_conflict")
+    );
+    assert!(
+        matches!(response(&mut writer, next).await, Payload::TextAccepted(item) if item.message.as_ref().unwrap().sequence == 2)
+    );
+    assert!(
+        matches!(response(&mut writer, invalid).await, Payload::RealtimeError(error) if error.code == "invalid_text")
+    );
+    assert!(
+        matches!(response(&mut writer, history).await, Payload::TextHistory(page) if page.messages.len() == 2 && page.messages[0].text == "next")
+    );
+    assert!(
+        matches!(response(&mut writer, reused).await, Payload::RealtimeError(error) if error.code == "idempotency_conflict")
+    );
+    assert!(
+        matches!(response(&mut writer, other).await, Payload::TextAccepted(item) if item.message.as_ref().unwrap().sequence == 1)
+    );
+    assert!(
+        matches!(response(&mut writer, last).await, Payload::TextAccepted(item) if item.message.as_ref().unwrap().sequence == 3)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn text_single_message_delivery() {
+    let run = Run::new().await;
+    let url = endpoint(run.address);
+    let (bridge, _route, proxy_task) = proxy(run.address).await;
+    let mut writer = Client::start(&url, &run.owner).unwrap();
+    let mut reader = Client::start(&endpoint(bridge), &run.reader).unwrap();
+    connected(&mut writer, run.room).await;
+    connected(&mut reader, run.room).await;
+    presence(&mut writer, 2).await;
+    let mut latency = Vec::new();
+    for cursor in 0..32 {
+        let id = writer
+            .create(run.room, Uuid::new_v4(), unix_micros().to_string())
+            .unwrap();
+        let delivery = messages(&mut reader, 1, cursor).await;
+        assert_eq!(delivery[0].0, cursor + 1);
+        latency.push(delivery[0].1);
+        assert!(matches!(
+            response(&mut writer, id).await,
+            Payload::TextAccepted(_)
+        ));
+    }
+    latency.sort_unstable();
+    println!(
+        "text single delivery: 32 messages, p50_us={}, p95_us={}, max_us={}",
+        latency[15], latency[30], latency[31]
+    );
+    proxy_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn text_repeated_bursts_with_concurrent_readers() {
+    let run = Run::new().await;
+    let url = endpoint(run.address);
+    let mut clients = Vec::new();
+    for token in [&run.owner, &run.member]
+        .into_iter()
+        .chain(std::iter::repeat_n(&run.reader, 6))
+    {
+        let mut client = Client::start(&url, token).unwrap();
+        connected(&mut client, run.room).await;
+        clients.push(client);
+    }
+    presence(&mut clients[0], 3).await;
+    let mut latency = Vec::new();
+    let mut interval = time::interval(Duration::from_millis(600));
+    interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    for round in 0..10 {
+        interval.tick().await;
+        for writer in &clients[..2] {
+            for _ in 0..12 {
+                writer
+                    .create(run.room, Uuid::new_v4(), unix_micros().to_string())
+                    .unwrap();
+            }
+        }
+        let cursor = round * 24;
+        let deliveries = futures_util::future::join_all(
+            clients
+                .iter_mut()
+                .map(|client| messages(client, 24, cursor)),
+        )
+        .await;
+        for delivery in deliveries {
+            for (index, (sequence, elapsed)) in delivery.into_iter().enumerate() {
+                assert_eq!(sequence, cursor + index as u64 + 1);
+                latency.push(elapsed);
+            }
+        }
+    }
+    latency.sort_unstable();
+    let percentile = |percent: usize| latency[(latency.len() * percent).div_ceil(100) - 1];
+    println!(
+        "text repeated bursts: {} deliveries, p50_us={}, p95_us={}, p99_us={}, max_us={}",
+        latency.len(),
+        percentile(50),
+        percentile(95),
+        percentile(99),
+        percentile(100)
+    );
+}
+
 fn raw_request(
     address: SocketAddr,
     token: &str,

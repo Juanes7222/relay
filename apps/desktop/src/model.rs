@@ -337,7 +337,7 @@ pub struct Chat {
     // Keep the durable outbox entry until SQLite records the acknowledgement.
     accepted: HashMap<Uuid, u64>,
     arrivals: VecDeque<(ChatRow, Instant)>,
-    pub online: HashSet<String>,
+    pub online: HashSet<Uuid>,
     pub before: Option<u64>,
     loaded_history: bool,
     pub loading: bool,
@@ -1431,7 +1431,7 @@ impl App {
             {
                 match result {
                     Ok(members) => {
-                        self.members = members;
+                        self.replace_members(members);
                         return self.fetch_pictures();
                     }
                     Err(error) if error.unauthorized() => return self.expired(),
@@ -2160,6 +2160,12 @@ impl App {
                 }
                 if status == Status::Ready {
                     self.error = None;
+                    // The initial socket starts from a freshly authenticated catalog.
+                    // A reconnect invalidates it and still needs a fresh permission check.
+                    if self.account.as_ref().is_some_and(|a| a.catalog_ready) {
+                        self.flush_pending();
+                        return Task::none();
+                    }
                     self.refresh_catalog()
                 } else {
                     self.chat.online.clear();
@@ -2294,7 +2300,11 @@ impl App {
             Some(Payload::TextPresence(presence))
                 if presence.channel_id.parse::<Uuid>().ok() == self.channel =>
             {
-                self.chat.online = presence.user_ids.into_iter().collect();
+                self.chat.online = presence
+                    .user_ids
+                    .iter()
+                    .filter_map(|id| id.parse().ok())
+                    .collect();
                 Task::none()
             }
             Some(Payload::TextSubscription(subscription)) if subscription.active => {
@@ -2771,7 +2781,7 @@ impl App {
             Ok(remote::ViewData::Manage(id, members, invitations))
                 if Some(id) == self.community =>
             {
-                self.members = members;
+                self.replace_members(members);
                 if self.issued.as_ref().is_some_and(|issued| {
                     invitations
                         .iter()
@@ -3208,6 +3218,43 @@ mod tests {
             update(&mut app, Default::default()),
             [None, None, Some(VOLUME_X)]
         );
+    }
+
+    #[test]
+    fn roster_lookup_handles_unordered_pages_and_replacements() {
+        let mut app = voice_room();
+        let member = |id| Member {
+            user_id: Uuid::from_u128(id),
+            username: format!("member{id}"),
+            display_name: None,
+            picture_id: None,
+            role: Role::Member,
+        };
+        app.replace_members(vec![member(9), member(1), member(4)]);
+        assert_eq!(
+            app.member(&Uuid::from_u128(1).to_string())
+                .unwrap()
+                .username,
+            "member1"
+        );
+        assert_eq!(
+            app.member_by_id(Uuid::from_u128(9)).unwrap().username,
+            "member9"
+        );
+        app.replace_members(vec![member(4)]);
+        assert!(app.member_by_id(Uuid::from_u128(9)).is_none());
+    }
+
+    #[test]
+    fn first_socket_uses_the_fresh_catalog_and_recovery_rechecks_access() {
+        let mut app = voice_room();
+        drop(app.chat_event(conversation::Event::Status(Status::Ready)));
+        assert!(!app.account.as_ref().unwrap().refreshing);
+        drop(app.chat_event(conversation::Event::Status(Status::Reconnecting)));
+        assert!(!app.online());
+        drop(app.chat_event(conversation::Event::Status(Status::Ready)));
+        assert!(app.account.as_ref().unwrap().refreshing);
+        assert!(!app.online());
     }
 
     #[test]

@@ -41,7 +41,11 @@ The server admits up to 128 realtime sockets, eight per user, and eight subscrip
 
 Use `relay_client_sdk::Client` in a Tokio runtime to submit commands and receive envelopes independently of any GUI. The SDK exposes a connection status watch receiver, reconnects with jitter and backoff, restores subscriptions from their last enqueued sequence, discards repeated live events, and retries in-flight commands with the same request IDs and idempotency keys. It stops retrying when credentials are rejected or the protocol is incompatible. The SDK bounds its command and event queues. Callers should consume events continuously and persist applied checkpoints if they need recovery after a client process restart. The current CLI and SDK retain pending commands only in memory.
 
-This phase supports immutable text, history, presence in subscribed channels, and recovery. Persistent desktop caching, user availability outside a subscribed channel, message editing and deletion, attachments, and SFU admission remain separate work.
+The SDK flushes commands already queued for transmission together. The server can commit up to twelve consecutive plain messages from one socket to one channel in a single transaction. A single message is submitted immediately. Every message still counts toward the rate limit and receives its own response. See the [bounded append decision](adr/0017-bounded-text-appends.md) for lock ordering and retry handling.
+
+The server reads a page and checks the reader's current permissions in one PostgreSQL statement. A join, departure or ten-second reconciliation also refreshes the authorized presence list. A message alone only wakes readers for a new page. The server still checks the session and role for every page, even when presence is unchanged.
+
+The [desktop client](desktop.md) persists its own history, cursors and plain-text outbox. See the [performance measurements](runtime-performance.md) for the local cache and delivery tests.
 
 ## Verify
 
@@ -61,4 +65,11 @@ cargo test --release --locked -p relay-server realtime_group_delivery_history_an
 Remove-Item Env:RELAY_TEST_TEXT_LONG_OUTAGE
 ```
 
-In one optimized Windows loopback run against PostgreSQL in Docker, two publishers queued a burst of 24 messages and a third client observed all 24 in order. Delivery took 577 ms in total (42 messages per second), with queue-to-observer latency of 330 ms at p50 and 543 ms at p95. The reader recovered both missed messages 346 ms after the route returned from a 30-second cut. Peak sampled working set was 21.6 MiB for the test process hosting the server, clients, and TCP proxy, excluding PostgreSQL. These timings describe that burst and environment.
+To distinguish isolated delivery times from queueing under load, use the same disposable database and run these probes separately.
+
+```powershell
+cargo test --release --locked -p relay-server text_single_message_delivery -- --ignored --nocapture
+cargo test --release --locked -p relay-server text_repeated_bursts_with_concurrent_readers -- --ignored --nocapture
+```
+
+The first waits for delivery and acknowledgment before submitting another message. The second uses two publishers and six additional reading sockets, checks all eight streams for uninterrupted sequence order and reports p50, p95, p99 and maximum delivery latency. See the [measurements](runtime-performance.md#text-delivery) for the test setup and results.

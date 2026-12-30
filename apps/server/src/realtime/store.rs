@@ -1,6 +1,6 @@
 use relay_protocol::v1::TextMessage;
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 use crate::{
@@ -78,7 +78,7 @@ pub(super) async fn visible_channels(
 macro_rules! channel_scope {
     ($locks:literal) => {
         concat!(
-            "SELECT c.community_id, m.role FROM relay.channels c
+            "SELECT c.community_id, m.role, c.id FROM relay.channels c
               JOIN relay.memberships m ON m.community_id = c.community_id
               JOIN relay.sessions s ON s.user_id = m.user_id
               WHERE c.id = $1 AND s.id = $2 AND s.user_id = $3 AND s.expires_at > clock_timestamp()
@@ -87,43 +87,66 @@ macro_rules! channel_scope {
     };
 }
 
-async fn authorize(
-    tx: &mut PgConnection,
+pub(super) async fn head(pool: &PgPool, actor: &Actor, channel: Uuid) -> Result<i64> {
+    sqlx::query_scalar(concat!(
+        "SELECT coalesce((SELECT max(sequence) FROM relay.text_messages WHERE channel_id = allowed.id), 0)
+         FROM (", channel_scope!("FOR SHARE OF c, m, s"), ") allowed"
+    ))
+    .bind(channel)
+    .bind(actor.session_id)
+    .bind(actor.user_id)
+    .bind(ChannelKind::Text)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(ApiError::NotFound)
+}
+
+pub(super) async fn append(
+    pool: &PgPool,
     actor: &Actor,
     channel: Uuid,
-    write: bool,
-) -> Result<(Uuid, Role)> {
-    let query = if write {
-        channel_scope!("FOR NO KEY UPDATE OF c FOR SHARE OF m, s")
-    } else {
-        channel_scope!("FOR SHARE OF c, m, s")
-    };
-    sqlx::query_as(query)
-        .bind(channel)
-        .bind(actor.session_id)
-        .bind(actor.user_id)
-        .bind(ChannelKind::Text)
-        .fetch_optional(tx)
-        .await?
-        .ok_or(ApiError::NotFound)
-}
-
-pub(super) async fn head(pool: &PgPool, actor: &Actor, channel: Uuid) -> Result<i64> {
-    let mut tx = pool.begin().await?;
-    authorize(&mut tx, actor, channel, false).await?;
-    let latest = sqlx::query_scalar(
-        "SELECT coalesce(max(sequence), 0) FROM relay.text_messages WHERE channel_id = $1",
+    posts: &mut [super::batch::Post],
+) -> Result<(Vec<Option<StoredText>>, bool)> {
+    let (keys, bodies): (Vec<_>, Vec<_>) = posts
+        .iter()
+        .map(|post| (post.key, post.body.as_str()))
+        .unzip();
+    // Drain the statement through commit before publishing any acknowledgements.
+    let rows = sqlx::query(
+        "SELECT * FROM relay.append_text($1, $2, $3, $4, $5) WITH ORDINALITY ORDER BY ordinality",
     )
     .bind(channel)
-    .fetch_one(&mut *tx)
+    .bind(actor.session_id)
+    .bind(actor.user_id)
+    .bind(keys)
+    .bind(bodies)
+    .fetch_all(pool)
     .await?;
-    tx.commit().await?;
-    Ok(latest)
-}
-
-pub(super) enum TextInput<'a> {
-    Plain(&'a str),
-    Slash { name: &'a str, argument: &'a str },
+    if rows.is_empty() {
+        session_live(pool, actor).await?;
+        return Err(ApiError::NotFound);
+    }
+    if rows.len() != posts.len() {
+        return Err(ApiError::Internal);
+    }
+    let mut inserted = false;
+    let mut receipts = Vec::with_capacity(rows.len());
+    for (row, post) in rows.into_iter().zip(posts) {
+        inserted |= row.try_get::<bool, _>("inserted")?;
+        let message = match row.try_get::<Option<Uuid>, _>("message_id")? {
+            None => None,
+            Some(id) => Some(StoredText {
+                id,
+                sequence: row.try_get("message_sequence")?,
+                author_id: actor.user_id,
+                author_username: row.try_get("author_username")?,
+                body: std::mem::take(&mut post.body),
+                created_at_ms: row.try_get("created_at_ms")?,
+            }),
+        };
+        receipts.push(message);
+    }
+    Ok((receipts, inserted))
 }
 
 #[derive(sqlx::FromRow)]
@@ -148,48 +171,57 @@ async fn receipt(
     .bind(user).bind(key).bind(channel).fetch_optional(connection).await?)
 }
 
-pub(super) async fn create(
+pub(super) async fn create_slash(
     pool: &PgPool,
     actor: &Actor,
     channel: Uuid,
     key: Uuid,
-    input: TextInput<'_>,
+    name: &str,
+    argument: &str,
 ) -> Result<(StoredText, bool)> {
     let mut tx = pool.begin().await?;
     // Lock the channel through commit so visible sequences follow commit order.
-    let (community, role) = authorize(&mut tx, actor, channel, true).await?;
+    let (community, role, _): (Uuid, Role, Uuid) =
+        sqlx::query_as(channel_scope!("FOR NO KEY UPDATE OF c FOR SHARE OF m, s"))
+            .bind(channel)
+            .bind(actor.session_id)
+            .bind(actor.user_id)
+            .bind(ChannelKind::Text)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(ApiError::NotFound)?;
     let conflict = || ApiError::Conflict("idempotency_conflict");
-    let (body, invocation) = match input {
-        TextInput::Plain(text) => (std::borrow::Cow::Borrowed(text), None),
-        TextInput::Slash { name, argument } => {
-            let invocation = Some(json!([name, argument]));
-            // Return the committed result even if the definition changed since execution.
-            if let Some(stored) = receipt(&mut tx, actor.user_id, channel, key).await? {
-                if stored.slash_invocation != invocation {
-                    return Err(conflict());
-                }
-                tx.commit().await?;
-                return Ok((stored.message, false));
-            }
-            let text = slash::render(
-                &mut tx,
-                community,
-                channel,
-                role,
-                actor.user_id,
-                name,
-                argument,
-            )
-            .await?;
-            (std::borrow::Cow::Owned(text), invocation)
+    let invocation = Some(json!([name, argument]));
+    // Return the committed result even if the definition changed since execution.
+    if let Some(stored) = receipt(&mut tx, actor.user_id, channel, key).await? {
+        if stored.slash_invocation != invocation {
+            return Err(conflict());
         }
-    };
-    let inserted = sqlx::query(
+        tx.commit().await?;
+        return Ok((stored.message, false));
+    }
+    let body = slash::render(
+        &mut tx,
+        community,
+        channel,
+        role,
+        actor.user_id,
+        name,
+        argument,
+    )
+    .await?;
+    let inserted = sqlx::query_as::<_, StoredText>(
         "INSERT INTO relay.text_messages (channel_id, sequence, author_id, client_message_id, body, slash_invocation)
          SELECT $1, coalesce(max(sequence), 0) + 1, $2, $3, $4, $5 FROM relay.text_messages WHERE channel_id = $1
-         ON CONFLICT (author_id, client_message_id) DO NOTHING",
-    ).bind(channel).bind(actor.user_id).bind(key).bind(body.as_ref()).bind(&invocation)
-        .execute(&mut *tx).await?.rows_affected() > 0;
+         ON CONFLICT (author_id, client_message_id) DO NOTHING
+         RETURNING id, sequence, author_id, (SELECT username FROM relay.users WHERE id = $2) AS author_username,
+                   body, floor(extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms",
+    ).bind(channel).bind(actor.user_id).bind(key).bind(&body).bind(&invocation)
+        .fetch_optional(&mut *tx).await?;
+    if let Some(message) = inserted {
+        tx.commit().await?;
+        return Ok((message, true));
+    }
     let stored = receipt(&mut tx, actor.user_id, channel, key)
         .await?
         .ok_or_else(conflict)?;
@@ -197,7 +229,32 @@ pub(super) async fn create(
         return Err(conflict());
     }
     tx.commit().await?;
-    Ok((stored.message, inserted))
+    Ok((stored.message, false))
+}
+
+// A permitted empty channel yields one row with a null message. An inaccessible
+// channel yields no rows. Keep the range and order static for the sequence index.
+macro_rules! read_page {
+    ($range:literal, $order:literal) => {
+        concat!(
+            "SELECT page.*,
+                CASE WHEN $7::uuid[] IS NOT NULL THEN ARRAY(
+                    SELECT DISTINCT s.user_id FROM relay.sessions s
+                    JOIN relay.memberships m ON m.user_id = s.user_id
+                    JOIN relay.channels c ON c.community_id = m.community_id
+                    WHERE s.id = ANY($7) AND s.expires_at > now() AND c.id = $1 AND m.role >= c.minimum_role
+                    ORDER BY s.user_id
+                ) END AS online
+             FROM (", channel_scope!("FOR SHARE OF c, m, s"), ") allowed
+             LEFT JOIN LATERAL (
+                 SELECT t.id, t.sequence, t.author_id, u.username AS author_username, t.body,
+                        floor(extract(epoch FROM t.created_at) * 1000)::bigint AS created_at_ms
+                 FROM relay.text_messages t JOIN relay.users u ON u.id = t.author_id
+                 WHERE t.channel_id = allowed.id AND t.sequence ", $range, " $5
+                 ORDER BY t.sequence ", $order, " LIMIT $6
+             ) page ON true ORDER BY page.sequence ", $order
+        )
+    };
 }
 
 pub(super) async fn history(
@@ -207,20 +264,9 @@ pub(super) async fn history(
     upper: i64,
     limit: u32,
 ) -> Result<(Vec<TextMessage>, Option<u64>)> {
-    let mut tx = pool.begin().await?;
-    authorize(&mut tx, actor, channel, false).await?;
-    let mut rows: Vec<StoredText> = sqlx::query_as(
-        "SELECT t.id, t.sequence, t.author_id, u.username AS author_username, t.body,
-                floor(extract(epoch FROM t.created_at) * 1000)::bigint AS created_at_ms
-         FROM relay.text_messages t JOIN relay.users u ON u.id = t.author_id
-         WHERE t.channel_id = $1 AND t.sequence <= $2 ORDER BY t.sequence DESC LIMIT $3",
-    )
-    .bind(channel)
-    .bind(upper)
-    .bind(i64::from(limit) + 1)
-    .fetch_all(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    let mut rows = read(pool, actor, channel, Page::History { upper, limit })
+        .await?
+        .messages;
     let next_before = if rows.len() > limit as usize {
         rows.pop();
         rows.last().map(|item| item.sequence as u64)
@@ -235,40 +281,54 @@ pub(super) async fn history(
 
 pub(super) struct Delta {
     pub(super) messages: Vec<StoredText>,
-    pub(super) online: Vec<Uuid>,
+    pub(super) online: Option<Vec<Uuid>>,
 }
 
-pub(super) async fn delta(
+pub(super) enum Page<'a> {
+    History {
+        upper: i64,
+        limit: u32,
+    },
+    Live {
+        after: i64,
+        sessions: Option<&'a [Uuid]>,
+    },
+}
+
+pub(super) async fn read(
     pool: &PgPool,
     actor: &Actor,
     channel: Uuid,
-    after: i64,
-    sessions: &[Uuid],
+    page: Page<'_>,
 ) -> Result<Delta> {
-    let mut tx = pool.begin().await?;
-    authorize(&mut tx, actor, channel, false).await?;
-    let messages = sqlx::query_as(
-        "SELECT t.id, t.sequence, t.author_id, u.username AS author_username, t.body,
-                floor(extract(epoch FROM t.created_at) * 1000)::bigint AS created_at_ms
-         FROM relay.text_messages t JOIN relay.users u ON u.id = t.author_id
-         WHERE t.channel_id = $1 AND t.sequence > $2 ORDER BY t.sequence LIMIT $3",
-    )
-    .bind(channel)
-    .bind(after)
-    .bind(i64::from(PAGE))
-    .fetch_all(&mut *tx)
-    .await?;
-    let online = sqlx::query_scalar(
-        "SELECT DISTINCT s.user_id FROM relay.sessions s
-         JOIN relay.memberships m ON m.user_id = s.user_id
-         JOIN relay.channels c ON c.community_id = m.community_id
-         WHERE s.id = ANY($1) AND s.expires_at > now() AND c.id = $2 AND m.role >= c.minimum_role
-         ORDER BY s.user_id",
-    )
-    .bind(sessions)
-    .bind(channel)
-    .fetch_all(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    let (query, bound, limit, sessions) = match page {
+        Page::History { upper, limit } => {
+            (read_page!("<=", "DESC"), upper, i64::from(limit) + 1, None)
+        }
+        Page::Live { after, sessions } => {
+            // A full burst often ends exactly on a page boundary. Look ahead
+            // one row to avoid another round trip for an empty page.
+            (read_page!(">", "ASC"), after, i64::from(PAGE) + 1, sessions)
+        }
+    };
+    let rows = sqlx::query(query)
+        .bind(channel)
+        .bind(actor.session_id)
+        .bind(actor.user_id)
+        .bind(ChannelKind::Text)
+        .bind(bound)
+        .bind(limit)
+        .bind(sessions)
+        .fetch_all(pool)
+        .await?;
+    let first = rows.first().ok_or(ApiError::NotFound)?;
+    let online = first.try_get("online")?;
+    let messages = if first.try_get::<Option<Uuid>, _>("id")?.is_some() {
+        rows.iter()
+            .map(StoredText::from_row)
+            .collect::<sqlx::Result<_>>()?
+    } else {
+        Vec::new()
+    };
     Ok(Delta { messages, online })
 }

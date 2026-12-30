@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -26,6 +26,7 @@ use crate::call::Event as CallEvent;
 
 use super::{
     AudioMode, Event, Request, Selection,
+    cadence::Cadence,
     platform::{self, Capture},
 };
 
@@ -77,6 +78,7 @@ pub async fn run(
     let mut decoders = JoinSet::new();
     let mut running = HashMap::<u64, tokio::task::AbortHandle>::new();
     let mut last_intent = VideoIntent::default();
+    let mut decoder_device = None;
     let mut tick = tokio::time::interval(Duration::from_millis(120));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -114,6 +116,13 @@ pub async fn run(
             subscriptions,
         };
         if intent != last_intent {
+            if intent.subscriptions.is_empty() {
+                decoder_device = None;
+            } else {
+                decoder_device.get_or_insert_with(|| {
+                    tokio::task::spawn_blocking(|| codec::prepare_hardware(false))
+                });
+            }
             session.set_intent_with_audio(
                 intent.camera,
                 intent.screen,
@@ -313,12 +322,16 @@ async fn capture(
     env: CaptureEnvironment<'_>,
 ) -> anyhow::Result<()> {
     let mut capture = None::<Capture>;
+    let _encoder_device = tokio::task::spawn_blocking(|| codec::prepare_hardware(true));
+    let mut catalog_changes = env.catalog.clone();
+    let mut network_changes = env.network.clone();
     let mut still_frame = None::<Arc<RgbaFrame>>;
     let mut encoder: Option<PreferredEncoder> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(160));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut source_ready = false;
     let mut pressure_until = Instant::now();
+    let mut slow_frames = 0u8;
     let mut budget = None;
     let mut upgraded = Instant::now();
     let mut last_sent: Option<Instant> = None;
@@ -384,6 +397,7 @@ async fn capture(
                 upgraded = Instant::now();
                 encoder = None;
                 force_next = true;
+                slow_frames = 0;
             }
         }
         let quality = if current.live && source_ready {
@@ -447,6 +461,8 @@ async fn capture(
             still_frame = None;
             tokio::select! {
                 result = requests.changed() => if result.is_err() { return Ok(()); },
+                result = catalog_changes.changed() => if result.is_err() { return Ok(()); },
+                result = network_changes.changed() => if result.is_err() { return Ok(()); },
                 _ = tick.tick() => {},
             }
             continue;
@@ -516,8 +532,14 @@ async fn capture(
         })
         .await??;
         let encoding_elapsed = start.elapsed();
-        if initialized && encoding_elapsed > quality.interval() {
-            pressure_until = Instant::now() + Duration::from_secs(5);
+        if initialized && !keyframe && encoding_elapsed > quality.interval() {
+            slow_frames = slow_frames.saturating_add(1);
+            if slow_frames >= 3 {
+                pressure_until = Instant::now() + Duration::from_secs(5);
+                slow_frames = 0;
+            }
+        } else {
+            slow_frames = slow_frames.saturating_sub(1);
         }
         encoder = Some(next);
         let allowed = requests.borrow().capture[kind.index()]
@@ -557,23 +579,52 @@ async fn decode(
     events: mpsc::Sender<CallEvent>,
 ) {
     let mut decoder = PreferredDecoder::default();
-    let mut last_presented = Instant::now() - Duration::from_secs(1);
+    let mut cadence = Cadence::default();
+    // Decode while earlier frames wait for paired audio. Coalesce overdue
+    // images and cap the queue at three RGBA surfaces per subscription.
+    let mut pending = VecDeque::<(Instant, RgbaFrame, &'static str)>::with_capacity(3);
     let id = track.id;
     let selected = |request: &Request| request.subscriptions().any(|selected| selected == id);
     let mut waiting_for_keyframe = true;
     loop {
+        let deadline = pending.front().map(|item| item.0);
         let frame = tokio::select! {
-            frame = track.next_frame() => {
-                let Some(frame) = frame else { return };
-                frame
-            }
+            biased;
             result = requests.changed() => {
                 if result.is_err() { return; }
                 if !selected(&requests.borrow()) {
                     waiting_for_keyframe = true;
                     decoder = PreferredDecoder::default();
+                    pending.clear();
+                    cadence = Cadence::default();
                 }
                 continue;
+            }
+            _ = async {
+                if let Some(at) = deadline {
+                    if at > Instant::now() {
+                        tokio::time::sleep_until(at.into()).await;
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let now = Instant::now();
+                let mut ready = pending.pop_front();
+                while pending.front().is_some_and(|item| item.0 <= now) {
+                    ready = pending.pop_front();
+                }
+                if let Some((_, frame, backend)) = ready && selected(&requests.borrow())
+                    && let Ok(slot) = events.try_reserve()
+                {
+                    let handle = Handle::from_rgba(frame.width, frame.height, frame.pixels);
+                    slot.send(CallEvent::Video(Event::Frame(id, handle, backend)));
+                }
+                continue;
+            }
+            frame = track.next_frame() => {
+                let Some(frame) = frame else { return };
+                frame
             }
         };
         if !selected(&requests.borrow()) || (waiting_for_keyframe && !frame.keyframe) {
@@ -583,13 +634,16 @@ async fn decode(
         let audio_buffer =
             Duration::from_millis(u64::from(audio.borrow().playout.current_target_ms));
         let present_at = Instant::now() + sync.presentation_delay(track.id, &frame, audio_buffer);
-        // Keep decoding reference frames, but copy fewer frames for the small player.
-        let interval_ms = if requests.borrow().floating == Some(id) {
-            64
+        // Decode every reference. Only skip RGBA conversion when the display
+        // deadline is too close to the previous one, or the UI is backed up.
+        let fps = if requests.borrow().floating == Some(id) {
+            30.
         } else {
-            48
+            60.
         };
-        let present = last_presented.elapsed() >= Duration::from_millis(interval_ms);
+        let present = pending.len() < 3
+            && events.capacity() > 1
+            && cadence.due(present_at, Duration::from_secs_f64(1.0 / fps));
         let result = tokio::task::spawn_blocking(move || {
             let decoded = decoder.decode(&frame.data, frame.keyframe, present);
             (decoder, decoded)
@@ -598,21 +652,7 @@ async fn decode(
         let Ok((next, frame)) = result else { return };
         decoder = next;
         if let Ok(Some(frame)) = frame {
-            tokio::time::sleep_until(present_at.into()).await;
-            if !selected(&requests.borrow()) {
-                continue;
-            }
-            let handle = Handle::from_rgba(frame.width, frame.height, frame.pixels);
-            if events
-                .try_send(CallEvent::Video(Event::Frame(
-                    track.id,
-                    handle,
-                    decoder.backend(),
-                )))
-                .is_ok()
-            {
-                last_presented = Instant::now();
-            }
+            pending.push_back((present_at, frame, decoder.backend()));
         }
     }
 }
@@ -621,6 +661,166 @@ async fn decode(
 mod tests {
     use super::*;
     use relay_media_server::{MediaNetwork, client::VoiceSession, server::Sfu};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires permission to open the camera and the exact RELAY_VIDEO_TEST_WINDOW"]
+    async fn simultaneous_native_camera_window_and_voice() {
+        use crate::video::SourceGroup;
+        use relay_media_server::audio::{FRAME_SAMPLES, Mixer, VoiceEncoder};
+        let title = std::env::var("RELAY_VIDEO_TEST_WINDOW").unwrap();
+        assert!(!title.is_empty());
+        let sources = platform::sources().unwrap();
+        let camera = sources
+            .iter()
+            .find(|s| s.group() == SourceGroup::Camera)
+            .expect("camera");
+        let window = sources
+            .iter()
+            .find(|s| s.name == title && s.group() == SourceGroup::Window)
+            .expect("test window");
+        let token = "relay-simultaneous-capture-test";
+        let network = MediaNetwork::default();
+        assert!(network.bind_ip.is_loopback() && network.ice_servers.is_empty());
+        let sfu = Sfu::new(token, network.clone()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/voice/native", listener.local_addr().unwrap());
+        let server = tokio::spawn(axum::serve(listener, sfu.router()).into_future());
+        let (mut sender, _incoming) = VoiceSession::connect_with_video(&url, token, &network)
+            .await
+            .unwrap();
+        let (mut viewer, mut packets) = VoiceSession::connect_with_video(&url, token, &network)
+            .await
+            .unwrap();
+        sender.wait_connected().await.unwrap();
+        viewer.wait_connected().await.unwrap();
+        let mut state = Request {
+            visible: true,
+            preset: codec::ProfilePreset::Motion,
+            ..Request::default()
+        };
+        for source in [camera, window] {
+            state.capture[source.kind().index()] = Some(Selection {
+                source: source.clone(),
+                revision: 1,
+                live: false,
+                audio: AudioMode::Off,
+            });
+        }
+        let (control, requests) = watch::channel(state);
+        let (view, watching) = watch::channel(Request {
+            visible: true,
+            ..Request::default()
+        });
+        let (network_tx, stats) = watch::channel(sender.stats().await);
+        let (_audio_tx, audio) = watch::channel(AudioState::default());
+        let (events, mut ui) = mpsc::channel(16);
+        let (stop, stopping) = watch::channel(false);
+        let tx = tokio::spawn(run(
+            sender.take_video().unwrap(),
+            requests,
+            stats.clone(),
+            audio.clone(),
+            events.clone(),
+            stopping.clone(),
+        ));
+        let rx = tokio::spawn(run(
+            viewer.take_video().unwrap(),
+            watching,
+            stats,
+            audio,
+            events,
+            stopping,
+        ));
+        let mut ready = [false; 2];
+        let mut tracks = HashMap::new();
+        let mut frames = [0; 2];
+        let mut received = [false; 2];
+        let mut clock = tokio::time::interval(Duration::from_millis(20));
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut mixer = Mixer::default();
+        let voice = VoiceEncoder::new()
+            .unwrap()
+            .encode(&[0.1; FRAME_SAMPLES])
+            .unwrap();
+        let started = Instant::now();
+        let mut first_audio = None;
+        let mut sample_start = None;
+        let mut sent_voice = 0;
+        while started.elapsed() < Duration::from_secs(22) {
+            tokio::select! {
+                _ = clock.tick() => {
+                    sender.publish(voice.clone()).await.unwrap();
+                    sent_voice += 1;
+                    if sent_voice % 12 == 0 {
+                        network_tx.send_modify(|stats| stats.estimated_uplink_bps = sender.estimated_uplink_bps());
+                    }
+                    while let Ok(packet) = packets.try_recv() { mixer.push(packet).unwrap(); }
+                    if mixer.mix(Instant::now()).iter().any(|sample| sample.abs() > 0.005) {
+                        first_audio.get_or_insert_with(|| started.elapsed());
+                    }
+                }
+                Some(CallEvent::Video(event)) = ui.recv() => match event {
+                    Event::Preview(kind, _, _) => {
+                        ready[kind.index()] = true;
+                        if ready == [true; 2] {
+                            control.send_modify(|request| {
+                                for track in request.capture.iter_mut().flatten() {track.live = true;}
+                            });
+                        }
+                    }
+                    Event::Catalog(catalog) => {
+                        for p in catalog.publications.iter().filter(|p| !p.local) {
+                            let kind = SourceKind::ALL.into_iter().find(|k| k.wire() as i32 == p.kind).unwrap();
+                            if tracks.insert(p.id, kind).is_none() {
+                                view.send_modify(|request| request.watching.push(p.id));
+                            }
+                        }
+                    }
+                    Event::Frame(id, _, _) => {
+                        let index = tracks[&id].index();
+                        if !received[index] {
+                            println!("first {:?} UI frame after {:?}", tracks[&id], started.elapsed());
+                            received[index] = true;
+                        }
+                        if received == [true; 2] {
+                            sample_start.get_or_insert_with(Instant::now);
+                            frames[index] += 1;
+                        }
+                    }
+                    Event::Failed(kind, _, error) => panic!("{kind:?}: {error}"),
+                    Event::Metrics(kind, _, metrics) | Event::Status(kind, _, metrics) => println!("{kind:?} {metrics}"),
+                    _ => {}
+                }
+            }
+            if sample_start.is_some_and(|start| start.elapsed() >= Duration::from_secs(6)) {
+                break;
+            }
+        }
+        let elapsed = sample_start
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or_default();
+        stop.send_replace(true);
+        tx.await.unwrap();
+        rx.await.unwrap();
+        sender.close().await;
+        viewer.close().await;
+        server.abort();
+        println!(
+            "first mixed audio {first_audio:?}, {sent_voice} sent, {:?}, {:?}",
+            mixer.stats(),
+            sfu.stats()
+        );
+        assert!(first_audio.is_some() && elapsed >= 6.0 && frames.iter().all(|n| *n > 0));
+        assert!(
+            mixer.stats().packets * 100 >= sent_voice * 98,
+            "voice starved during video"
+        );
+        println!(
+            "UI events per second: camera {:.1}, screen {:.1}",
+            frames[0] as f64 / elapsed,
+            frames[1] as f64 / elapsed
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "captures an explicitly selected test display in an isolated local call"]

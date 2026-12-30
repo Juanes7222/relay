@@ -182,7 +182,7 @@ impl VoiceSession {
         let media = audio_track("microphone".into());
         let ssrc = media.ssrcs().next().context("voice track has no SSRC")?;
         let track = Arc::new(TrackLocalStaticSample::new(Instant::now(), media)?);
-        let (peer, mut events) = create_peer(network, publisher.is_some()).await?;
+        let (peer, mut events) = create_peer(network, publisher.is_some(), 1).await?;
         let setup = async {
             let offer =
                 tokio::time::timeout(NEGOTIATION_TIMEOUT, read_signal(&mut socket)).await??;
@@ -382,14 +382,19 @@ impl VoiceSession {
         Ok(())
     }
 
+    /// Read TWCC feedback without collecting the full peer connection report.
+    pub fn estimated_uplink_bps(&self) -> Option<f64> {
+        let estimate = self.estimated_bitrate.load(Relaxed);
+        (estimate != 0).then_some(estimate as f64)
+    }
+
     pub async fn stats(&self) -> NetworkStats {
         let report = self
             .peer
             .get_stats(Instant::now(), StatsSelector::None)
             .await;
-        let estimate = self.estimated_bitrate.load(Relaxed);
         let mut stats = NetworkStats {
-            estimated_uplink_bps: (estimate != 0).then_some(estimate as f64),
+            estimated_uplink_bps: self.estimated_uplink_bps(),
             signaling_resumes: self.signaling.resumes.load(Relaxed),
             negotiations: self.signaling.negotiations.load(Relaxed),
             ..Default::default()
