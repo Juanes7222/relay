@@ -93,3 +93,11 @@ The [timestamped video probe](video.md) used one synthetic publisher, two receiv
 | OpenH264 1080p | 19 ms | 59.8 | 11 ms | 15 ms | 25 ms |
 
 The synthetic pattern has low spatial complexity. Physical devices, actual game content, competing GPU workloads, internet links and display timing can change these results. No visual quality equivalence or latency guarantee follows from this probe.
+
+## Camera cadence follow-up
+
+The [camera probe](video.md) used a 1280 × 720 MJPEG device advertising 30 FPS on the same Windows host. Media Foundation returned a median frame interval of 32 ms and a p95 near 48 ms. At a 30 FPS target, applying another deadline to these irregular callbacks reduced the measured capture rate to 28.28 FPS. Following the negotiated sensor rate raised it to 29.85 FPS with no queue drops. Capture to converted RGBA took 2.74 ms at p95 after the read. JPEG conversion averaged 2.36 ms in the standalone probe.
+
+The earlier 20 FPS result did not recur in this session. In the 60 FPS sharing profile the camera was already delivering 29.8 FPS before the pacing correction. That profile used a shorter deadline, so the 30 FPS pacing issue alone cannot explain the earlier result. The original test did not measure the sensor clock.
+
+After the correction, two 15-second local WebRTC tests delivered 29.8 and 29.9 camera FPS alongside 59.9 and 59.8 animated window FPS to the receiving UI with synthetic voice. Camera UI frame intervals were 32.1 ms at the median, 48.0–48.1 ms at p95 and 51.7 ms at maximum. The SFU forwarded all 14,955 packets. The mixer reported zero late, missing and rebuffered frames. The capture path preserves resolution and encoder settings without duplicating frames or changing exposure.

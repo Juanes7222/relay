@@ -670,9 +670,15 @@ mod tests {
         let title = std::env::var("RELAY_VIDEO_TEST_WINDOW").unwrap();
         assert!(!title.is_empty());
         let sources = platform::sources().unwrap();
+        let camera_name = std::env::var("RELAY_VIDEO_TEST_CAMERA")
+            .ok()
+            .map(|name| format!("Camera · {name}"));
         let camera = sources
             .iter()
-            .find(|s| s.group() == SourceGroup::Camera)
+            .find(|s| {
+                s.group() == SourceGroup::Camera
+                    && camera_name.as_ref().is_none_or(|name| &s.name == name)
+            })
             .expect("camera");
         let window = sources
             .iter()
@@ -734,6 +740,8 @@ mod tests {
         let mut ready = [false; 2];
         let mut tracks = HashMap::new();
         let mut frames = [0; 2];
+        let mut previous_camera = None;
+        let mut camera_intervals = Vec::new();
         let mut received = [false; 2];
         let mut clock = tokio::time::interval(Duration::from_millis(20));
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -746,7 +754,8 @@ mod tests {
         let mut first_audio = None;
         let mut sample_start = None;
         let mut sent_voice = 0;
-        while started.elapsed() < Duration::from_secs(22) {
+        let sample_duration = Duration::from_secs(15);
+        while started.elapsed() < sample_duration + Duration::from_secs(16) {
             tokio::select! {
                 _ = clock.tick() => {
                     sender.publish(voice.clone()).await.unwrap();
@@ -785,6 +794,12 @@ mod tests {
                         if received == [true; 2] {
                             sample_start.get_or_insert_with(Instant::now);
                             frames[index] += 1;
+                            if tracks[&id] == SourceKind::Camera {
+                                let now = Instant::now();
+                                if let Some(previous) = previous_camera.replace(now) {
+                                    camera_intervals.push(now - previous);
+                                }
+                            }
                         }
                     }
                     Event::Failed(kind, _, error) => panic!("{kind:?}: {error}"),
@@ -792,7 +807,7 @@ mod tests {
                     _ => {}
                 }
             }
-            if sample_start.is_some_and(|start| start.elapsed() >= Duration::from_secs(6)) {
+            if sample_start.is_some_and(|start| start.elapsed() >= sample_duration) {
                 break;
             }
         }
@@ -810,7 +825,19 @@ mod tests {
             mixer.stats(),
             sfu.stats()
         );
-        assert!(first_audio.is_some() && elapsed >= 6.0 && frames.iter().all(|n| *n > 0));
+        assert!(
+            first_audio.is_some()
+                && elapsed >= sample_duration.as_secs_f64()
+                && frames.iter().all(|n| *n > 0)
+        );
+        assert!(!camera_intervals.is_empty());
+        camera_intervals.sort_unstable();
+        println!(
+            "Camera UI intervals: median {:?}, p95 {:?}, max {:?}",
+            camera_intervals[camera_intervals.len() / 2],
+            camera_intervals[camera_intervals.len() * 95 / 100],
+            camera_intervals.last().unwrap()
+        );
         assert!(
             mixer.stats().packets * 100 >= sent_voice * 98,
             "voice starved during video"

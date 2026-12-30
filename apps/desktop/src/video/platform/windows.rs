@@ -243,6 +243,11 @@ where
         .map_err(|error| anyhow::anyhow!("Screen capture could not stop: {error}"))
 }
 
+enum CameraPacket<'a> {
+    Mjpeg(std::borrow::Cow<'a, [u8]>),
+    Other(nokhwa::Buffer),
+}
+
 fn camera(index: nokhwa::utils::CameraIndex, mut capture: Handler) -> Result<()> {
     let preferred = CameraFormat::new_from(1280, 720, FrameFormat::MJPEG, 30);
     let mut camera = Camera::with_backend(
@@ -311,29 +316,27 @@ fn camera(index: nokhwa::utils::CameraIndex, mut capture: Handler) -> Result<()>
             );
             open = true;
         }
-        // Drain the sensor at its own cadence even when only a slower preview
-        // is requested. Skip decompression before the next output deadline.
-        let raw = camera.frame()?;
-        let Some((at, quality)) = capture.due() else {
-            continue;
+        // For a negotiated MJPEG stream, read the compressed packet directly.
+        // The generic frame path re-queries the media type and copies it again.
+        let packet = if active.format() == FrameFormat::MJPEG {
+            CameraPacket::Mjpeg(camera.frame_raw()?)
+        } else {
+            CameraPacket::Other(camera.frame()?)
         };
+        let at = Instant::now();
+        if capture.stop.load(Relaxed) || *capture.settings.borrow() != Some(quality) {
+            continue;
+        }
+        if !camera_frame_due(&mut capture.cadence, at, active.frame_rate(), quality) {
+            continue;
+        }
         let Ok(slot) = capture.output.try_reserve() else {
             capture.dropped.fetch_add(1, Relaxed);
             continue;
         };
-        let image = if raw.source_frame_format() == FrameFormat::MJPEG {
-            let mut reader = image::ImageReader::with_format(
-                std::io::Cursor::new(raw.buffer()),
-                image::ImageFormat::Jpeg,
-            );
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(4096);
-            limits.max_image_height = Some(4096);
-            limits.max_alloc = Some(80 * 1024 * 1024);
-            reader.limits(limits);
-            reader.decode()?.into_rgba8()
-        } else {
-            raw.decode_image::<RgbAFormat>()?
+        let image = match packet {
+            CameraPacket::Mjpeg(data) => decode_mjpeg(&data)?,
+            CameraPacket::Other(frame) => frame.decode_image::<RgbAFormat>()?,
         };
         let (width, height) = (image.width() as usize, image.height() as usize);
         let frame = if quality.fit(width, height) == (width, height) && width >= 2 && height >= 2 {
@@ -351,6 +354,28 @@ fn camera(index: nokhwa::utils::CameraIndex, mut capture: Handler) -> Result<()>
         camera.stop_stream()?;
     }
     Ok(())
+}
+
+fn camera_frame_due(cadence: &mut Cadence, at: Instant, sensor_fps: u32, quality: Quality) -> bool {
+    // A 30 Hz sensor can deliver at 16/32/48 ms intervals on Windows. A
+    // second 30 Hz timer would discard valid early frames. Keep the timer for
+    // previews, restricted uplinks and unknown Media Foundation rates.
+    if quality.fps >= 30 && (2..=quality.fps).contains(&sensor_fps) {
+        *cadence = Cadence::default();
+        return true;
+    }
+    cadence.due(at, quality.interval())
+}
+
+fn decode_mjpeg(data: &[u8]) -> Result<image::RgbaImage> {
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Jpeg);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(80 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader.decode()?.into_rgba8())
 }
 
 fn camera_mode(formats: &[CameraFormat], initial: CameraFormat, quality: Quality) -> CameraFormat {
@@ -495,10 +520,135 @@ fn resize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use relay_media_server::video::codec::ProfilePreset;
+
+    #[test]
+    fn native_camera_frames_survive_callback_jitter_but_lower_rates_are_limited() {
+        let mut cadence = Cadence::default();
+        let start = Instant::now();
+        let quality = ProfilePreset::Games.quality();
+        for ms in [0, 32, 64, 112, 128, 176, 208, 240, 272] {
+            assert!(camera_frame_due(
+                &mut cadence,
+                start + Duration::from_millis(ms),
+                30,
+                quality
+            ));
+        }
+        for (sensor, fps) in [(60, 30), (30, 20), (30, 8), (1, 30)] {
+            let mut cadence = Cadence::default();
+            let request = Quality { fps, ..quality };
+            assert!(camera_frame_due(&mut cadence, start, sensor, request));
+            assert!(!camera_frame_due(
+                &mut cadence,
+                start + Duration::from_millis(16),
+                sensor,
+                request
+            ));
+            assert!(camera_frame_due(
+                &mut cadence,
+                start + request.interval(),
+                sensor,
+                request
+            ));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires explicit permission for RELAY_VIDEO_TEST_CAMERA at 720p30 MJPEG"]
+    async fn camera_capture_cadence() -> Result<()> {
+        let name = std::env::var("RELAY_VIDEO_TEST_CAMERA")?;
+        ensure!(!name.is_empty(), "select a camera");
+        let source = sources()
+            .map_err(anyhow::Error::msg)?
+            .into_iter()
+            .find(|s| s.group() == SourceGroup::Camera && s.name == format!("Camera · {name}"))
+            .context("selected camera unavailable")?;
+        let Device::Camera(index, _) = source.device.clone() else {
+            unreachable!()
+        };
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mode = CameraFormat::new_from(1280, 720, FrameFormat::MJPEG, 30);
+            let mut camera = Camera::with_backend(
+                index,
+                RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Exact(mode)),
+                ApiBackend::MediaFoundation,
+            )?;
+            camera.open_stream()?;
+            for _ in 0..15 {
+                camera.frame_raw()?;
+            }
+            for path in ["frame", "raw", "inline JPEG"] {
+                let mut previous = Instant::now();
+                let mut intervals = Vec::new();
+                let mut conversion = Duration::ZERO;
+                for _ in 0..90 {
+                    if path == "frame" {
+                        camera.frame()?;
+                    } else {
+                        let raw = camera.frame_raw()?;
+                        if path == "inline JPEG" {
+                            let start = Instant::now();
+                            let image = decode_mjpeg(&raw)?;
+                            assert_eq!(image.dimensions(), (1280, 720));
+                            conversion += start.elapsed();
+                        }
+                    }
+                    let now = Instant::now();
+                    intervals.push(now - previous);
+                    previous = now;
+                }
+                print_cadence(path, intervals);
+                if !conversion.is_zero() {
+                    println!("mean JPEG conversion {:?}", conversion / 90);
+                }
+            }
+            camera.stop_stream()?;
+            Ok(())
+        })
+        .await??;
+        let mut camera = Capture::start(source, ProfilePreset::Games.quality());
+        let mut previous = None;
+        let mut intervals = Vec::new();
+        let mut processing = Vec::new();
+        for i in 0..196 {
+            let frame = tokio::time::timeout(Duration::from_secs(3), camera.frames.recv())
+                .await?
+                .context("camera closed")?;
+            assert_eq!((frame.frame.width, frame.frame.height), (1280, 720));
+            if i >= 15 {
+                if let Some(at) = previous {
+                    intervals.push(frame.at - at);
+                }
+                processing.push(frame.at.elapsed());
+            }
+            previous = Some(frame.at);
+        }
+        camera.close().await;
+        print_cadence("Relay capture", intervals);
+        processing.sort_unstable();
+        println!(
+            "capture to RGBA p95 {:?}, queue drops {}",
+            processing[processing.len() * 95 / 100],
+            camera.dropped.load(Relaxed)
+        );
+        Ok(())
+    }
+
+    fn print_cadence(path: &str, mut intervals: Vec<Duration>) {
+        let seconds = intervals.iter().sum::<Duration>().as_secs_f64();
+        intervals.sort_unstable();
+        println!(
+            "{path}: {:.2} FPS, median {:?}, p95 {:?}, max {:?}",
+            intervals.len() as f64 / seconds,
+            intervals[intervals.len() / 2],
+            intervals[intervals.len() * 95 / 100],
+            intervals.last().unwrap()
+        );
+    }
 
     #[test]
     fn native_camera_rate_is_selected_only_when_supported() {
-        use relay_media_server::video::codec::ProfilePreset;
         let normal = CameraFormat::new_from(1280, 720, FrameFormat::MJPEG, 30);
         let fast = CameraFormat::new_from(1280, 720, FrameFormat::MJPEG, 60);
         let mode = ProfilePreset::Motion.quality();
@@ -512,7 +662,6 @@ mod tests {
 
     #[test]
     fn same_size_capture_skips_padding_and_preserves_visible_rgb() {
-        use relay_media_server::video::codec::ProfilePreset;
         let data = [
             1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99, 9, 10, 11, 12, 13, 14, 15, 16, 99, 99, 99, 99,
         ];
