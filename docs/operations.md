@@ -50,6 +50,7 @@ The loopback media address is suitable for local tests. For remote use, set the 
 - The SFU serves the same probe paths on port 8081. Its readiness describes the SFU admission lifecycle. Check control readiness and an authorized media session to verify dependencies and connectivity.
 - Check `journalctl -u relay-server -u relay-media-server` for startup, route status and SFU counters. Logs omit message bodies and provider tokens. The reverse proxy example disables request logs and suppresses upstream errors that could include callback parameters. Keep any additional load balancer, WAF, and access logs free of query strings, headers, cookies and bodies.
 - Use the desktop call diagnostics to inspect ICE route and RTT, RTP jitter and loss, and playout and device state. RTT alone cannot diagnose the latency of a microphone-to-speaker path. Review dropped packet counters and remaining voice capacity before raising video load.
+- For file sharing, apply the route-specific limits from the NGINX example. The upload route accepts up to 16 MiB and streams request bytes to Relay. Keep the lower general API limit for JSON requests. Backups include the PostgreSQL attachment table.
 - Create an invitation using the protected database environment and the `relay-server invite` command. From an external desktop, verify registration, held-session behavior during a provider outage, chat replay after reconnect, and voice and screen sharing. Revoke a test session during a call and confirm its access ends.
 
 ## Back up and exercise recovery

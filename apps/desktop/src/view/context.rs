@@ -135,17 +135,22 @@ fn item(app: &App, glyph: char, label: &str, action: Message) -> View<'static> {
 }
 
 fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
+    use crate::settings::ChannelAlerts;
     let account = app.account.as_ref()?;
     let item = |glyph, label, action| item(app, glyph, label, action);
     let mut items = Vec::new();
     let mut extra = 0.;
     match target {
         MenuTarget::Message(seq) => {
-            let line = app.chat.lines.get(&seq)?;
+            let line = app.text_line(seq)?;
             let username = app
                 .member(&line.author_id)
                 .map_or(&line.author, |m| &m.username);
             items.push(item(COPY, "Copy message", Message::Copy(line.body.clone())));
+            items.push(item(AUDIO_LINES, "Reply", Message::ReplyTo(seq)));
+            if app.can_edit_text(line) {
+                items.push(item(PENCIL, "Edit message", Message::EditText(seq)));
+            }
             items.push(item(
                 USER_ROUND,
                 "Copy username",
@@ -159,7 +164,8 @@ fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
         }
         MenuTarget::Channel(id) => {
             let channel = account.catalog.channel(id)?;
-            if app.community != Some(channel.community_id) {
+            let direct = account.catalog.is_direct(id);
+            if !direct && app.community != Some(channel.community_id) {
                 return None;
             }
             if channel.kind == Kind::Text {
@@ -167,18 +173,42 @@ fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
                 if app.channel == Some(id) && app.pane == Pane::Chat {
                     items.push(item(SEARCH, "Search messages", Message::Find));
                 }
+                if app.activity.counts(id).0 > 0 {
+                    items.push(item(CHECK, "Mark as read", Message::MarkChannelRead(id)));
+                }
+                let current = app.channel_alerts(id);
+                for (mode, glyph, label) in [
+                    (ChannelAlerts::All, VOLUME_2, "Notify all messages"),
+                    (
+                        ChannelAlerts::MentionsOnly,
+                        USER_ROUND,
+                        "Notify mentions only",
+                    ),
+                    (ChannelAlerts::Muted, VOLUME_X, "Mute notifications"),
+                ] {
+                    items.push(item(
+                        if mode == current { CHECK } else { glyph },
+                        label,
+                        Message::ChannelAlerts(id, mode),
+                    ));
+                }
             } else if app.call.as_ref().is_some_and(|c| c.handle.channel == id) {
                 items.push(item(AUDIO_LINES, "Show room", Message::Pane(Pane::Voice)));
                 items.push(item(PHONE_OFF, "Leave room", Message::Leave));
             } else {
-                items.push(item(PHONE, "Join room", Message::Join(id)));
+                items.push(item(PHONE, "Join group call", Message::Join(id)));
+                items.push(item(
+                    AUDIO_LINES,
+                    "Join direct (LAN/VPN)",
+                    Message::JoinDirect(id),
+                ));
             }
             items.push(item(
                 COPY,
                 "Copy channel name",
                 Message::Copy(channel.name.clone()),
             ));
-            if app.community_role().is_some_and(|r| r >= Role::Admin) {
+            if !direct && app.community_role().is_some_and(|r| r >= Role::Admin) {
                 items.push(item(PENCIL, "Edit channel", Message::EditChannel(id)));
             }
         }
@@ -202,6 +232,13 @@ fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
                 .clip(true)
                 .into(),
             );
+            if uid != account.profile.user.id && app.pane == Pane::Chat && app.channel.is_some() {
+                items.push(item(
+                    USER_ROUND,
+                    "Mention in composer",
+                    Message::Mention(username.clone()),
+                ));
+            }
             if uid != account.profile.user.id
                 && let Some(call) = app.call.as_ref().filter(|call| {
                     if call.roster.is_empty() {

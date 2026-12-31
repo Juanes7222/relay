@@ -15,18 +15,22 @@ use relay_media_server::{
     ProcessingOptions,
     client::NetworkStats,
     devices::{
-        self, AudioControls, AudioSettings, AudioState, CallCue, CallSounds, DeviceSelection,
+        self, AudioControls, AudioSettings, AudioState, AudioTest, CallCue, CallSounds,
+        DeviceSelection, TestKind,
     },
 };
 use relay_protocol::v1::{MAX_TEXT_BYTES, VoiceAudioState, envelope::Payload};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
+pub(crate) mod activity;
 pub(crate) mod discovery;
 pub(crate) mod federation;
+pub(crate) mod files;
 pub(crate) mod identity;
 #[cfg(test)]
 mod login_tests;
+pub(crate) mod message_tools;
 pub(crate) mod player;
 #[cfg(test)]
 mod settings_tests;
@@ -79,11 +83,36 @@ pub enum Message {
     Find,
     Latest,
     Search(String),
+    SearchHistory(bool),
+    SearchResults(u64, u64, Result<relay_protocol::control::TextPage, Error>),
+    ReplyTo(u64),
+    EditText(u64),
+    FinishTextEdit(
+        u64,
+        Uuid,
+        Uuid,
+        Result<relay_protocol::v1::TextMessage, Error>,
+    ),
+    CancelComposerAction,
+    Files(files::Event),
+    JumpToText(u64),
+    TextContextLoaded(
+        u64,
+        u64,
+        u64,
+        Result<relay_protocol::control::TextPage, Error>,
+    ),
+    TextRevisionsLoaded(
+        u64,
+        Uuid,
+        Result<Vec<relay_protocol::v1::TextMessage>, Error>,
+    ),
     Dismiss,
     Diagnostics,
+    ConnectionDetails,
     Confirm,
     CheckMinimized(window::Id),
-    WindowFocused,
+    WindowFocused(window::Id),
     Minimized(bool),
     Channel(Uuid),
     Pane(Pane),
@@ -100,6 +129,7 @@ pub enum Message {
     Call(u64, call::Event),
     CallStopped(u64),
     Join(Uuid),
+    JoinDirect(Uuid),
     Leave,
     Mic,
     Mute,
@@ -112,6 +142,9 @@ pub enum Message {
     Pref(Pref),
     Devices(Result<Vec<devices::AudioDevice>, String>),
     RefreshDevices,
+    StartAudioTest(TestKind),
+    StopAudioTest,
+    AudioTestTick,
     Identity(identity::Target, identity::Event),
     Picture(u64, Uuid, Option<(iced::widget::image::Handle, bool)>),
     LoadMotion(Uuid, bool, bool),
@@ -141,6 +174,13 @@ pub enum Message {
     Logout,
     LoggedOut(Result<(), String>),
     Tick,
+    TextActivity(
+        u64,
+        Result<Vec<relay_protocol::control::TextActivity>, Error>,
+    ),
+    MarkChannelRead(Uuid),
+    ChannelAlerts(Uuid, crate::settings::ChannelAlerts),
+    Mention(String),
     WindowClosed(window::Id),
     WindowResized(f32),
     FocusNext,
@@ -324,6 +364,8 @@ pub enum ChatRow {
 
 #[derive(Default)]
 pub struct Chat {
+    pub tools: message_tools::State,
+    pub files: files::State,
     pub lines: BTreeMap<u64, Line>,
     pub pending: Vec<Pending>,
     requests: HashMap<String, Uuid>,
@@ -331,7 +373,7 @@ pub struct Chat {
     // Keep the durable outbox entry until SQLite records the acknowledgement.
     accepted: HashMap<Uuid, u64>,
     arrivals: VecDeque<(ChatRow, Instant)>,
-    pub online: HashSet<String>,
+    pub online: HashSet<Uuid>,
     pub before: Option<u64>,
     loaded_history: bool,
     pub loading: bool,
@@ -387,6 +429,8 @@ pub struct ActiveCall {
     pub deafened: bool,
     pub audio: AudioState,
     pub network: NetworkStats,
+    pub latency: VecDeque<(Instant, f64)>,
+    pub connection_details: bool,
     pub gains: HashMap<String, f32>,
     pub roster: Vec<String>,
     pub audio_states: HashMap<String, VoiceAudioState>,
@@ -407,6 +451,33 @@ impl PresenceChange {
 }
 
 impl ActiveCall {
+    fn update_network(&mut self, observation: Option<(Instant, NetworkStats)>) {
+        let Some((at, stats)) = observation else {
+            self.network = NetworkStats::default();
+            self.latency.clear();
+            return;
+        };
+        self.network = stats;
+        let Some(ms) = stats.ice_rtt_ms else {
+            self.latency.clear();
+            return;
+        };
+        if let Some(&(last, _)) = self.latency.back() {
+            // Audio updates repeat the latest network observation between polls.
+            if at <= last {
+                return;
+            }
+            // Avoid drawing a continuous line across missed three-second polls.
+            if at.duration_since(last) > Duration::from_secs(7) {
+                self.latency.clear();
+            }
+        }
+        if self.latency.len() == 20 {
+            self.latency.pop_front();
+        }
+        self.latency.push_back((at, ms));
+    }
+
     fn output(&self) -> DeviceSelection {
         self.handle.controls.settings().borrow().output.clone()
     }
@@ -525,6 +596,7 @@ pub struct App {
     pub slash: slash::State,
     pub call: Option<ActiveCall>,
     call_sounds: CallSounds,
+    pub audio_test: Option<AudioTest>,
     pub members: Vec<Member>,
     pub invitations: Vec<Invitation>,
     pub issued: Option<IssuedInvite>,
@@ -549,7 +621,8 @@ pub struct App {
     pub platform: Option<platform::Platform>,
     generation: u64,
     call_id: u64,
-    notified: Option<Instant>,
+    pub activity: activity::Activity,
+    chat_focused: bool,
     pub remote_busy: bool,
     catalog_revision: u64,
     prefs_dirty: bool,
@@ -607,6 +680,7 @@ impl App {
             slash: slash::State::default(),
             call: None,
             call_sounds: CallSounds::default(),
+            audio_test: None,
             members: Vec::new(),
             invitations: Vec::new(),
             issued: None,
@@ -631,7 +705,8 @@ impl App {
             platform,
             generation: 0,
             call_id: 0,
-            notified: None,
+            activity: activity::Activity::default(),
+            chat_focused: false,
             remote_busy: false,
             catalog_revision: 0,
             prefs_dirty: false,
@@ -649,6 +724,15 @@ impl App {
         iced::Subscription::batch([
             iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick),
             self.windows.events(),
+            if self
+                .audio_test
+                .as_ref()
+                .is_some_and(|test| test.status().active())
+            {
+                iced::time::every(Duration::from_millis(60)).map(|_| Message::AudioTestTick)
+            } else {
+                iced::Subscription::none()
+            },
         ])
     }
 
@@ -668,6 +752,12 @@ impl App {
 
     pub fn current_channel(&self) -> Option<&Channel> {
         self.account.as_ref()?.catalog.channel(self.channel?)
+    }
+
+    pub fn is_direct_chat(&self) -> bool {
+        self.channel
+            .zip(self.account.as_ref())
+            .is_some_and(|(channel, account)| account.catalog.is_direct(channel))
     }
 
     pub fn participant_name(&self, id: &str) -> String {
@@ -698,6 +788,10 @@ impl App {
         }
         let was_recording = self.voice_shortcut_editor.recording;
         let task = self.update_inner(msg);
+        self.mark_visible_text_read();
+        if !self.can_test_audio() {
+            self.audio_test = None;
+        }
         if self.pane != Pane::Shortcuts {
             self.voice_shortcut_editor.recording = false;
         }
@@ -901,8 +995,8 @@ impl App {
                 return self.update(*action);
             }
             Message::FindAuthor(author) => {
-                self.search = Some(format!("from:{author}"));
-                return self.update(Message::Find);
+                self.set_text_query(format!("from:{author}"));
+                return self.search_history(false);
             }
             Message::Boot(result) => {
                 self.initializing = false;
@@ -1014,11 +1108,13 @@ impl App {
                 }
                 return self.update_catalog(result);
             }
-            Message::WindowFocused => {
+            Message::WindowFocused(id) if id == self.windows.main => {
+                self.chat_focused = true;
                 self.pictures.paused = false;
                 self.minimized = false;
             }
-            Message::CheckMinimized(id) => {
+            Message::CheckMinimized(id) if id == self.windows.main => {
+                self.chat_focused = false;
                 self.pictures.paused = true;
                 self.voice_shortcut_editor.recording = false;
                 self.voice_shortcut_editor.modifiers = iced::keyboard::Modifiers::empty();
@@ -1028,7 +1124,20 @@ impl App {
             Message::Minimized(value) => {
                 self.minimized = value;
             }
-            Message::Diagnostics => self.diagnostics = !self.diagnostics,
+            Message::Diagnostics => {
+                self.diagnostics = !self.diagnostics;
+                if self.diagnostics {
+                    return iced::widget::operation::snap_to(
+                        "voice-room",
+                        iced::widget::scrollable::RelativeOffset::START,
+                    );
+                }
+            }
+            Message::ConnectionDetails => {
+                if let Some(call) = &mut self.call {
+                    call.connection_details = !call.connection_details;
+                }
+            }
             Message::ToggleCommunities => self.show_communities = !self.show_communities,
             Message::TogglePeople => {
                 self.people = Some(!self.people_visible());
@@ -1052,8 +1161,35 @@ impl App {
                 self.search.get_or_insert_with(String::new);
                 return iced::widget::operation::focus(iced::widget::Id::new("chat-search"));
             }
-            Message::Search(value) => self.search = Some(value),
+            Message::Search(value) => self.set_text_query(value),
+            Message::SearchHistory(more) => return self.search_history(more),
+            Message::SearchResults(generation, request, result)
+                if generation == self.generation =>
+            {
+                self.finish_search(request, result);
+            }
+            Message::ReplyTo(sequence) => return self.reply_to(sequence),
+            Message::EditText(sequence) => return self.start_text_edit(sequence),
+            Message::FinishTextEdit(generation, channel, edit, result)
+                if generation == self.generation =>
+            {
+                return self.finish_text_edit(channel, edit, result);
+            }
+            Message::CancelComposerAction => self.cancel_composer_action(),
+            Message::Files(event) => return self.file_event(event),
+            Message::JumpToText(sequence) => return self.open_message_context(sequence),
+            Message::TextContextLoaded(generation, request, sequence, result)
+                if generation == self.generation =>
+            {
+                return self.finish_context(request, sequence, result);
+            }
+            Message::TextRevisionsLoaded(generation, channel, result)
+                if generation == self.generation =>
+            {
+                return self.finish_message_revisions(channel, result);
+            }
             Message::Latest => {
+                self.chat.tools.context = None;
                 self.chat.follows_live = true;
                 return scroll_bottom();
             }
@@ -1109,6 +1245,29 @@ impl App {
                 }
             }
             Message::Channel(id) => return self.open_channel(Some(id)),
+            Message::TextActivity(generation, result) if generation == self.generation => {
+                return self.apply_text_activity(result);
+            }
+            Message::MarkChannelRead(id) if self.has_channel(id) => {
+                return self.mark_channel_read(id);
+            }
+            Message::ChannelAlerts(id, mode) => return self.set_channel_alerts(id, mode),
+            Message::Mention(username) if self.pane == Pane::Chat && self.channel.is_some() => {
+                if self.chat.compose.len() + username.len() + 3 > MAX_TEXT_BYTES {
+                    return Task::none();
+                }
+                if !self.chat.compose.is_empty()
+                    && !self.chat.compose.ends_with(char::is_whitespace)
+                {
+                    self.chat.compose.push(' ');
+                }
+                self.chat.compose.push('@');
+                self.chat.compose.push_str(&username);
+                self.chat.compose.push(' ');
+                let composer = iced::widget::Id::new("composer");
+                return iced::widget::operation::focus(composer.clone())
+                    .chain(iced::widget::operation::move_cursor_to_end(composer));
+            }
             Message::Pane(pane) => {
                 self.confirmation = None;
                 self.show_communities = false;
@@ -1142,7 +1301,7 @@ impl App {
                 match result {
                     Ok(timeline) => {
                         for line in timeline.items {
-                            self.chat.lines.insert(line.sequence, line);
+                            self.insert(line, false);
                         }
                         self.chat_select(Some((channel, timeline.cursor)));
                     }
@@ -1175,6 +1334,15 @@ impl App {
                 self.slash_connection_ended();
             }
             Message::Compose(value) => {
+                if self
+                    .chat
+                    .tools
+                    .editing
+                    .as_ref()
+                    .is_some_and(|edit| edit.saving)
+                {
+                    return Task::none();
+                }
                 if value.len() <= MAX_TEXT_BYTES {
                     let entered_slash = slash::input(&self.chat.compose).is_none()
                         && slash::input(&value).is_some();
@@ -1199,7 +1367,7 @@ impl App {
                         }
                         self.chat.pending.push(pending);
                         self.flush_pending();
-                        if visible {
+                        if visible && self.chat.tools.context.is_none() {
                             self.chat.follows_live = true;
                             return scroll_bottom();
                         }
@@ -1207,6 +1375,15 @@ impl App {
                     Err(error) => {
                         if self.channel == Some(pending.channel) && self.chat.compose.is_empty() {
                             self.chat.compose = pending.body;
+                            if let Some(sequence) = pending.reply_to {
+                                self.chat.tools.reply = self.text_line(sequence).map(|line| {
+                                    relay_protocol::v1::TextReply {
+                                        sequence,
+                                        author_username: line.author.clone(),
+                                        excerpt: line.body.chars().take(160).collect(),
+                                    }
+                                });
+                            }
                             if self.chat.compose.starts_with('/') {
                                 self.chat.compose.insert(0, '/');
                             }
@@ -1235,8 +1412,13 @@ impl App {
                     self.chat_send(conversation::Command::Older(channel, before));
                 }
             }
-            Message::Scrolled(follows) if self.search.is_none() => self.chat.follows_live = follows,
-            Message::Join(channel) => return self.join(channel),
+            Message::Scrolled(follows)
+                if self.search.is_none() && self.chat.tools.context.is_none() =>
+            {
+                self.chat.follows_live = follows
+            }
+            Message::Join(channel) => return self.join(channel, call::Mode::Group),
+            Message::JoinDirect(channel) => return self.join(channel, call::Mode::Direct),
             Message::Leave => self.end_call(),
             Message::Mic => {
                 if let Some(call) = &mut self.call {
@@ -1299,16 +1481,23 @@ impl App {
                 if let Some(call) = &mut self.call {
                     match event {
                         call::Event::Joining => call.status = "Joining",
+                        call::Event::WaitingForPeer => call.status = "Waiting for peer",
                         call::Event::Connected => {
+                            if call.status != "Connected" {
+                                call.update_network(None);
+                            }
                             call.status = "Connected";
                             if !std::mem::replace(&mut call.connected_once, true) {
                                 self.call_sounds.play(call.output(), CallCue::Join);
                             }
                         }
-                        call::Event::Recovering => call.status = "Recovering",
+                        call::Event::Recovering => {
+                            call.status = "Recovering";
+                            call.latency.clear();
+                        }
                         call::Event::Stats(audio, network) => {
                             call.audio = *audio;
-                            call.network = network;
+                            call.update_network(network);
                         }
                         call::Event::Roster { snapshot, initial } => {
                             call.audio_states = snapshot.audio_states;
@@ -1336,6 +1525,9 @@ impl App {
                 }
             }
             Message::RefreshDevices => return self.refresh_devices(),
+            Message::StartAudioTest(kind) => self.start_audio_test(kind),
+            Message::StopAudioTest => self.audio_test = None,
+            Message::AudioTestTick => {}
             Message::Remote(
                 change @ (remote::Change::DeleteChannel(..)
                 | remote::Change::RemoveMember(..)
@@ -1358,7 +1550,7 @@ impl App {
             {
                 match result {
                     Ok(members) => {
-                        self.members = members;
+                        self.replace_members(members);
                         return self.fetch_pictures();
                     }
                     Err(error) if error.unauthorized() => return self.expired(),
@@ -1536,15 +1728,17 @@ impl App {
                 if self.account.as_ref().is_some_and(|a| !a.verified) {
                     return Task::batch([federation, self.verify()]);
                 }
+                let activity = self.poll_text_activity();
+                let revisions = self.poll_message_revisions();
                 if self
                     .account
                     .as_ref()
                     .is_some_and(|account| account.verified)
                     && Instant::now() >= self.next_sync
                 {
-                    return Task::batch([federation, self.refresh_catalog()]);
+                    return Task::batch([federation, activity, revisions, self.refresh_catalog()]);
                 }
-                return federation;
+                return Task::batch([federation, activity, revisions]);
             }
             _ => {}
         }
@@ -1747,6 +1941,11 @@ impl App {
         };
         account.catalog = catalog.clone();
         account.catalog_ready = true;
+        self.activity.retain(|id| {
+            catalog
+                .channel(id)
+                .is_some_and(|channel| channel.kind == Kind::Text)
+        });
         self.chat
             .drafts
             .retain(|id, _| catalog.channel(*id).is_some());
@@ -1908,7 +2107,8 @@ impl App {
 
     fn close_search(&mut self) -> Task<Message> {
         self.search = None;
-        self.chat.follows_live = true;
+        self.chat.tools.clear_search();
+        self.chat.follows_live = self.chat.tools.context.is_none();
         Task::batch([
             iced::widget::operation::focus(iced::widget::Id::new("composer")),
             scroll_bottom(),
@@ -1920,6 +2120,8 @@ impl App {
         self.show_communities = false;
         self.confirmation = None;
         self.search = None;
+        self.chat.tools.clear_search();
+        self.chat.follows_live |= self.chat.tools.context.take().is_some();
         self.pane = Pane::Chat;
         if self.channel == channel {
             return if self.chat.follows_live {
@@ -1928,6 +2130,8 @@ impl App {
                 Task::none()
             };
         }
+        self.cancel_composer_action();
+        self.chat.files.reset_channel();
         if let Some(previous) = self.channel
             && self.has_channel(previous)
             && !self.chat.compose.is_empty()
@@ -1984,6 +2188,12 @@ impl App {
         if self.chat.saving {
             return Task::none();
         }
+        if self.chat.tools.editing.is_some() {
+            return self.save_text_edit();
+        }
+        if self.chat.files.draft.is_some() {
+            return self.upload_chat_file();
+        }
         let Some((channel, store, account)) = self
             .channel
             .zip(self.store.clone())
@@ -1995,7 +2205,7 @@ impl App {
         if account.catalog.channel(channel).is_none() || self.chat.compose.trim().is_empty() {
             return Task::none();
         }
-        if slash::input(&self.chat.compose).is_some() {
+        if self.chat.tools.reply.is_none() && slash::input(&self.chat.compose).is_some() {
             return self.invoke_slash(channel);
         }
         let mut body = std::mem::take(&mut self.chat.compose);
@@ -2006,6 +2216,7 @@ impl App {
             key: Uuid::new_v4(),
             channel,
             body,
+            reply_to: self.chat.tools.reply.take().map(|quote| quote.sequence),
             failed: false,
         };
         let scope = account.profile.scope();
@@ -2087,6 +2298,12 @@ impl App {
                 }
                 if status == Status::Ready {
                     self.error = None;
+                    // The initial socket starts from a freshly authenticated catalog.
+                    // A reconnect invalidates it and still needs a fresh permission check.
+                    if self.account.as_ref().is_some_and(|a| a.catalog_ready) {
+                        self.flush_pending();
+                        return Task::none();
+                    }
                     self.refresh_catalog()
                 } else {
                     self.chat.online.clear();
@@ -2094,7 +2311,7 @@ impl App {
                     Task::none()
                 }
             }
-            conversation::Event::Protocol(event) => self.envelope(event),
+            conversation::Event::Protocol(event) => self.envelope(*event),
             conversation::Event::Submitted { key, request } => {
                 self.chat.requests.insert(request.to_string(), key);
                 Task::none()
@@ -2131,26 +2348,6 @@ impl App {
                 }
                 let line = Line::from(message);
                 let cursor = line.sequence;
-                let notify = self.hidden
-                    && self.prefs.notifications
-                    && self
-                        .account
-                        .as_ref()
-                        .is_some_and(|a| line.author_id != a.profile.user.id.to_string())
-                    && self
-                        .notified
-                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(10));
-                let notification = if notify {
-                    self.notified = Some(Instant::now());
-                    Task::perform(
-                        async {
-                            let _ = tokio::task::spawn_blocking(platform::notify).await;
-                        },
-                        |_| Message::Tick,
-                    )
-                } else {
-                    Task::none()
-                };
                 let follow = self.channel == Some(channel)
                     && self.chat.loaded_history
                     && self.search.is_none()
@@ -2160,7 +2357,6 @@ impl App {
                 }
                 Task::batch([
                     self.record(channel, vec![line], Some(cursor), None),
-                    notification,
                     if follow {
                         scroll_bottom()
                     } else {
@@ -2221,7 +2417,11 @@ impl App {
             Some(Payload::TextPresence(presence))
                 if presence.channel_id.parse::<Uuid>().ok() == self.channel =>
             {
-                self.chat.online = presence.user_ids.into_iter().collect();
+                self.chat.online = presence
+                    .user_ids
+                    .iter()
+                    .filter_map(|id| id.parse().ok())
+                    .collect();
                 Task::none()
             }
             Some(Payload::TextSubscription(subscription)) if subscription.active => {
@@ -2258,6 +2458,11 @@ impl App {
                         for channels in account.catalog.channels.values_mut() {
                             channels.retain(|item| item.id != channel);
                         }
+                        account
+                            .catalog
+                            .direct_threads
+                            .retain(|thread| thread.id != channel);
+                        self.activity.retain(|id| id != channel);
                     }
                     if self.channel == Some(channel) {
                         let _ = self.open_channel(None);
@@ -2345,6 +2550,14 @@ impl App {
     }
 
     fn insert(&mut self, line: Line, older: bool) {
+        if self
+            .chat
+            .lines
+            .get(&line.sequence)
+            .is_some_and(|current| current.revision > line.revision)
+        {
+            return;
+        }
         self.chat.lines.insert(line.sequence, line);
         while self.chat.lines.len() > MAX_VISIBLE {
             if older {
@@ -2418,7 +2631,7 @@ impl App {
         )
     }
 
-    fn join(&mut self, channel: Uuid) -> Task<Message> {
+    fn join(&mut self, channel: Uuid, mode: call::Mode) -> Task<Message> {
         if self.quitting {
             return Task::none();
         }
@@ -2455,6 +2668,7 @@ impl App {
             item.community_id,
             channel,
             controls,
+            mode,
         );
         match start {
             Ok((handle, task)) => {
@@ -2471,6 +2685,8 @@ impl App {
                     deafened: false,
                     audio: AudioState::default(),
                     network: NetworkStats::default(),
+                    latency: VecDeque::new(),
+                    connection_details: false,
                     gains: HashMap::new(),
                     roster: Vec::new(),
                     audio_states: HashMap::new(),
@@ -2489,6 +2705,7 @@ impl App {
     }
 
     fn end_call(&mut self) {
+        self.diagnostics = false;
         self.menu.target = None;
         if let Some(platform) = &self.platform {
             platform.target(None);
@@ -2517,9 +2734,43 @@ impl App {
         Task::perform(list_devices(), Message::Devices)
     }
 
+    pub fn can_test_audio(&self) -> bool {
+        self.pane == Pane::Preferences
+            && self.account.is_some()
+            && self.call.is_none()
+            && !self.quitting
+            && !self.hidden
+            && !self.minimized
+    }
+
+    fn start_audio_test(&mut self, kind: TestKind) {
+        if !self.can_test_audio()
+            || self
+                .audio_test
+                .as_ref()
+                .is_some_and(|test| test.status().active())
+        {
+            return;
+        }
+        let input = device(&self.prefs.input, true, &self.devices);
+        let output = device(&self.prefs.output, false, &self.devices);
+        if (kind == TestKind::Microphone && input == DeviceSelection::Disabled)
+            || (kind == TestKind::Output && output == DeviceSelection::Disabled)
+        {
+            return;
+        }
+        match AudioTest::start(kind, input, output) {
+            Ok(test) => self.audio_test = Some(test),
+            Err(_) => self.error = Some("Could not start the audio test.".into()),
+        }
+    }
+
     fn preference(&mut self, preference: Pref) -> Task<Message> {
         let input = matches!(&preference, Pref::Input(_));
         let output = matches!(&preference, Pref::Output(_));
+        if input || output {
+            self.audio_test = None;
+        }
         let processing = matches!(&preference, Pref::Noise(_) | Pref::Echo(_));
         match preference {
             Pref::ReduceMotion(value) => self.prefs.reduce_motion = value,
@@ -2660,7 +2911,7 @@ impl App {
             Ok(remote::ViewData::Manage(id, members, invitations))
                 if Some(id) == self.community =>
             {
-                self.members = members;
+                self.replace_members(members);
                 if self.issued.as_ref().is_some_and(|issued| {
                     invitations
                         .iter()
@@ -2742,6 +2993,7 @@ impl App {
         self.community = None;
         self.pictures = Default::default();
         self.chat = Chat::default();
+        self.activity = activity::Activity::default();
         self.slash = slash::State::default();
         self.discovery = discovery::Discovery::default();
         self.confirmation = None;
@@ -2969,6 +3221,7 @@ mod tests {
             setup: None,
         };
         let catalog = Catalog {
+            direct_threads: Vec::new(),
             communities: vec![Community {
                 id: community,
                 name: "Club".into(),
@@ -3097,6 +3350,43 @@ mod tests {
             update(&mut app, Default::default()),
             [None, None, Some(VOLUME_X)]
         );
+    }
+
+    #[test]
+    fn roster_lookup_handles_unordered_pages_and_replacements() {
+        let mut app = voice_room();
+        let member = |id| Member {
+            user_id: Uuid::from_u128(id),
+            username: format!("member{id}"),
+            display_name: None,
+            picture_id: None,
+            role: Role::Member,
+        };
+        app.replace_members(vec![member(9), member(1), member(4)]);
+        assert_eq!(
+            app.member(&Uuid::from_u128(1).to_string())
+                .unwrap()
+                .username,
+            "member1"
+        );
+        assert_eq!(
+            app.member_by_id(Uuid::from_u128(9)).unwrap().username,
+            "member9"
+        );
+        app.replace_members(vec![member(4)]);
+        assert!(app.member_by_id(Uuid::from_u128(9)).is_none());
+    }
+
+    #[test]
+    fn first_socket_uses_the_fresh_catalog_and_recovery_rechecks_access() {
+        let mut app = voice_room();
+        drop(app.chat_event(conversation::Event::Status(Status::Ready)));
+        assert!(!app.account.as_ref().unwrap().refreshing);
+        drop(app.chat_event(conversation::Event::Status(Status::Reconnecting)));
+        assert!(!app.online());
+        drop(app.chat_event(conversation::Event::Status(Status::Ready)));
+        assert!(app.account.as_ref().unwrap().refreshing);
+        assert!(!app.online());
     }
 
     #[test]
@@ -3229,6 +3519,10 @@ mod tests {
             author: "Theo".into(),
             body: "Good evening".into(),
             unix_ms: 0,
+            revision: 0,
+            reply: None,
+            command_result: false,
+            attachment: None,
         };
         app.insert(line(1), false);
         app.insert_live(line(2), false);
@@ -3255,6 +3549,7 @@ mod tests {
             channel,
             key,
             body: "Hello".into(),
+            reply_to: None,
             failed: false,
         };
         drop(app.update(Message::Queued(app.generation, pending, Ok(()))));
@@ -3270,6 +3565,10 @@ mod tests {
                 author_id: "1".into(),
                 author: "Mira".into(),
                 unix_ms: 0,
+                revision: 0,
+                reply: None,
+                command_result: false,
+                attachment: None,
             },
             false,
         );
@@ -3306,6 +3605,7 @@ mod tests {
             channel: Uuid::new_v4(),
             key: Uuid::new_v4(),
             body: "Hello".into(),
+            reply_to: None,
             failed: false,
         };
         drop(app.update(Message::Queued(app.generation, pending, Ok(()))));

@@ -68,55 +68,38 @@ fn mic_status(app: &App, call: &ActiveCall) -> &'static str {
 }
 
 pub(super) fn controls<'a>(app: &'a App, call: &'a ActiveCall) -> View<'a> {
-    let name = app
-        .account
-        .as_ref()
-        .and_then(|a| a.catalog.channel(call.handle.channel))
-        .map_or("Voice room", |ch| ch.name.as_str());
-    let connected = call.status == "Connected";
     let small = compact(app);
-    let info = control(
-        app,
-        button(
-            row![
-                container(
-                    icon(if connected { AUDIO_LINES } else { ACTIVITY })
-                        .size(21)
-                        .style(if connected {
-                            text::success
-                        } else {
-                            text::primary
-                        })
-                )
-                .center(if small { 32 } else { 40 })
-                .style(move |theme| {
-                    let c = colors(theme);
-                    surface(
-                        if connected { c.live } else { c.accent }.scale_alpha(0.11),
-                        14.,
-                    )
-                }),
-                column![
-                    heading(name, 15).wrapping(text::Wrapping::None),
-                    quiet(if call.muted || call.deafened {
-                        call.status.to_owned()
-                    } else if small {
-                        mic_status(app, call).to_owned()
-                    } else {
-                        format!("{} · {}", call.status, mic_status(app, call))
-                    })
-                    .size(12)
+    let info: View = if app.pane == Pane::Voice {
+        Space::new().into()
+    } else {
+        let name = app
+            .account
+            .as_ref()
+            .and_then(|a| a.catalog.channel(call.handle.channel))
+            .map_or("Voice room", |ch| ch.name.as_str());
+        control(
+            app,
+            button(
+                row![
+                    icon(HEADPHONES).size(18),
+                    column![
+                        heading("Back to room", 14),
+                        quiet(format!("{name} · {}", connection::status(call)))
+                            .size(12)
+                            .wrapping(text::Wrapping::None)
+                    ]
+                    .spacing(2)
+                    .width(Fill),
                 ]
-                .spacing(2)
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+                .spacing(9)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 5])
+            .on_press(Message::Pane(Pane::Voice)),
+            Tone::Quiet,
+            Effect::Control,
         )
-        .padding([4, 5])
-        .on_press(Message::Pane(Pane::Voice)),
-        Tone::Quiet,
-        Effect::Control,
-    );
+    };
     let mic = if call.microphone {
         "Mic off"
     } else {
@@ -205,7 +188,9 @@ pub(super) fn controls<'a>(app: &'a App, call: &'a ActiveCall) -> View<'a> {
     ]
     .spacing(6)
     .align_y(Alignment::Center);
-    if !small && app.prefs.push_to_talk {
+    let in_room = app.pane == Pane::Voice && call.video.panel == crate::video::Panel::Room;
+    let compact_video = app.width * 100. / f32::from(app.prefs.scale) < 920.;
+    if !small && app.prefs.push_to_talk && (!in_room || !compact_video) {
         controls = controls.push(quiet(format!("PTT · {}", app.prefs.shortcut)).font(MEDIUM));
     }
     controls = controls.push(tool(
@@ -215,15 +200,35 @@ pub(super) fn controls<'a>(app: &'a App, call: &'a ActiveCall) -> View<'a> {
         Message::Pane(Pane::Preferences),
         Tone::Quiet,
     ));
-    let controls = container(context::area(controls, MenuTarget::Audio))
-        .padding([6, 7])
-        .style(|theme| {
-            let c = colors(theme);
-            container::Style {
-                border: Border::default().rounded(18).width(1).color(c.line),
-                ..surface(c.base, 18.)
-            }
-        });
+    let mut group = row![context::area(controls, MenuTarget::Audio)]
+        .spacing(6)
+        .align_y(Alignment::Center);
+    if in_room {
+        group = group
+            .push(
+                container(Space::new())
+                    .width(1)
+                    .height(24)
+                    .style(|theme| surface(colors(theme).line, 0.)),
+            )
+            .push(sharing::capture_button(
+                call,
+                SourceKind::Camera,
+                compact_video,
+            ))
+            .push(sharing::capture_button(
+                call,
+                SourceKind::Screen,
+                compact_video,
+            ));
+    }
+    let controls = container(group).padding([6, 7]).style(|theme| {
+        let c = colors(theme);
+        container::Style {
+            border: Border::default().rounded(18).width(1).color(c.line),
+            ..surface(c.base, 18.)
+        }
+    });
     let leave = if small {
         tool(
             app,
@@ -264,30 +269,40 @@ pub(super) fn controls<'a>(app: &'a App, call: &'a ActiveCall) -> View<'a> {
     let bar = row![
         container(info).width(Fill),
         controls,
-        container(leave).align_right(if small { Length::Shrink } else { Fill })
+        container(leave).align_right(if small && app.pane != Pane::Voice {
+            Length::Shrink
+        } else {
+            Fill
+        })
     ]
     .spacing(if small { 7 } else { 14 })
     .align_y(Alignment::Center);
     let mut panel = column![bar].spacing(6);
-    let mut sharing = row![].spacing(8).align_y(Alignment::Center);
-    let mut sharing_active = false;
-    for kind in SourceKind::ALL {
-        if call.video.request.capture[kind as usize]
-            .as_ref()
-            .is_some_and(|source| source.live)
-        {
-            sharing_active = true;
-            let (status, action) = match kind {
-                SourceKind::Camera => ("Camera on", "Stop camera"),
-                SourceKind::Screen => ("Sharing screen", "Stop sharing"),
-            };
-            sharing = sharing.push(quiet(status)).push(
-                command(action, Message::Video(Video::Stop(kind))).style(paint(Tone::Danger)),
-            );
+    if in_room {
+        if let Some(reason) = sharing::unavailable(call) {
+            panel = panel.push(container(quiet(reason).center()).center_x(Fill));
         }
-    }
-    if sharing_active {
-        panel = panel.push(sharing);
+    } else {
+        let mut sharing = row![].spacing(8).align_y(Alignment::Center);
+        let mut sharing_active = false;
+        for kind in SourceKind::ALL {
+            if call.video.request.capture[kind as usize]
+                .as_ref()
+                .is_some_and(|source| source.live)
+            {
+                sharing_active = true;
+                let (status, action) = match kind {
+                    SourceKind::Camera => ("Camera on", "Stop camera"),
+                    SourceKind::Screen => ("Sharing screen", "Stop sharing"),
+                };
+                sharing = sharing.push(quiet(status)).push(
+                    command(action, Message::Video(Video::Stop(kind))).style(paint(Tone::Danger)),
+                );
+            }
+        }
+        if sharing_active {
+            panel = panel.push(sharing);
+        }
     }
     container(panel)
         .padding(if small { [6, 8] } else { [12, 22] })
@@ -427,49 +442,17 @@ pub(super) fn room(app: &App) -> View<'_> {
         }
         peers = peers.push(group);
     }
-    let rtt = call
-        .network
-        .ice_rtt_ms
-        .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms"));
-    let route = match call.network.turn_relay {
-        Some(true) => "TURN relay",
-        Some(false) => "Direct",
-        None => "Detecting",
-    };
-    let diagnostics = column![
-        heading("Connection diagnostics", 16),
-        text(format!("ICE RTT {rtt}   ·   {route}")).size(14),
-        text(format!(
-            "Jitter {:.1} ms   ·   Playout buffer {} ms",
-            call.network.max_rtp_jitter_ms, call.audio.playout.current_target_ms
-        ))
-        .size(14),
-        text(format!(
-            "RTP lost {}   ·   Underruns {}   ·   Overruns {}",
-            call.network.packets_lost, call.audio.underruns, call.audio.overruns
-        ))
-        .size(14),
-        text(format!(
-            "Signaling resumes {}   ·   Negotiations {}",
-            call.network.signaling_resumes, call.network.negotiations
-        ))
-        .size(14),
-    ]
-    .spacing(7);
-
-    let connected = call.status == "Connected";
-    let mut connection = row![
-        icon(ACTIVITY).size(15),
-        text(call.status).size(13).font(MEDIUM)
-    ]
-    .spacing(7)
-    .align_y(Alignment::Center);
-    if !compact(app) && connected && call.network.ice_rtt_ms.is_some() {
-        connection = connection.push(text(format!("·  {rtt} RTT")).size(12));
-    }
     let mut content = column![]
         .spacing(16)
         .padding(if compact(app) { 14 } else { 22 });
+    if app.diagnostics {
+        content = content.push(connection::panel(app, call));
+    }
+    if compact(app)
+        && let Some(notice) = notice(app)
+    {
+        content = content.push(notice);
+    }
     if call.video.available {
         content = sharing::streams(app, &call.video, content);
     }
@@ -480,15 +463,6 @@ pub(super) fn room(app: &App) -> View<'_> {
                 container(quiet(count.to_string()).font(MEDIUM))
                     .padding([3, 9])
                     .style(|theme| surface(colors(theme).hover, 12.)),
-                Space::new().width(Fill),
-                container(connection).padding([6, 11]).style(move |theme| {
-                    let c = colors(theme);
-                    let ink = if connected { c.live } else { c.accent };
-                    container::Style {
-                        text_color: Some(ink),
-                        ..surface(ink.scale_alpha(0.09), 16.)
-                    }
-                })
             ]
             .spacing(9)
             .align_y(Alignment::Center),
@@ -505,9 +479,6 @@ pub(super) fn room(app: &App) -> View<'_> {
                 .size(14)
                 .style(text::danger),
         );
-    }
-    if app.diagnostics {
-        content = content.push(section(diagnostics.into()));
     }
     scrollable(container(content.max_width(1000)).center_x(Fill))
         .id("voice-room")

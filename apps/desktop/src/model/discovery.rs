@@ -21,6 +21,7 @@ pub enum Event {
     FindCommunities(Option<Uuid>),
     RefreshFriends,
     ChangeFriend(Uuid, Method),
+    OpenDirect(Uuid),
     Join(Uuid),
     Finished(u64, Result<Output, Error>),
 }
@@ -30,6 +31,7 @@ pub enum Output {
     User(Option<User>),
     Communities(Page<PublicCommunity>),
     Friends(Vec<Friend>),
+    DirectOpened(relay_protocol::control::DirectThread),
     Joined(Uuid),
 }
 
@@ -62,6 +64,21 @@ impl App {
                         return self.fetch_pictures();
                     }
                     Ok(Output::Friends(friends)) => self.discovery.friends = friends,
+                    Ok(Output::DirectOpened(thread)) => {
+                        let channel = thread.id;
+                        let Some(account) = self.account.as_mut() else {
+                            return Task::none();
+                        };
+                        account.catalog.insert_direct_thread(thread);
+                        let catalog = account.catalog.clone();
+                        self.catalog_revision += 1;
+                        return Task::batch([
+                            self.open_channel(Some(channel)),
+                            self.write(move |store, scope| async move {
+                                store.save_catalog(&scope, &catalog).await
+                            }),
+                        ]);
+                    }
                     Ok(Output::Joined(id)) => {
                         if let Some(entry) = self
                             .discovery
@@ -109,6 +126,15 @@ impl App {
                             .await?;
                         api.pages("friends", &token).await.map(Output::Friends)
                     }
+                    Event::OpenDirect(id) => api
+                        .send(
+                            Method::POST,
+                            &format!("direct-threads/{id}"),
+                            Some(&token),
+                            None,
+                        )
+                        .await
+                        .map(Output::DirectOpened),
                     Event::Join(id) => {
                         api.send::<()>(
                             Method::POST,

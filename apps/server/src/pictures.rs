@@ -151,6 +151,7 @@ async fn edit_community(
     let mut tx = app.pool.begin().await?;
     let role = lock_role(&mut tx, id, actor.user_id).await?;
     role.require_manager()?;
+    confirm_session(&mut tx, actor.user_id, actor.session_id, false).await?;
     let community = sqlx::query_as(
         "UPDATE relay.communities SET name = COALESCE($2, name),
            description = CASE WHEN $3::text IS NULL THEN description ELSE NULLIF($3, '') END,

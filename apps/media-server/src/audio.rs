@@ -11,7 +11,7 @@ use crate::client::{FRAME_DURATION, VoicePacket};
 
 pub const RATE: u32 = 48_000;
 pub const FRAME_SAMPLES: usize = 960;
-const MIN_FRAMES: usize = 2;
+const START_FRAMES: usize = 2;
 const MAX_FRAMES: usize = 6;
 const BUFFER_LIMIT: usize = MAX_FRAMES * 2;
 const TRACK_IDLE: Duration = Duration::from_secs(1);
@@ -123,16 +123,13 @@ impl Mixer {
             self.stats.invalid += 1;
             return Ok(());
         }
-        let participant = packet.participant.clone();
-        if !self.tracks.contains_key(&participant) {
-            if self.tracks.len() >= 24 {
-                return Ok(());
-            }
-            self.tracks
-                .insert(participant.clone(), Playout::new(packet.received_at)?);
-        }
-        if let Some(track) = self.tracks.get_mut(&participant) {
+        if let Some(track) = self.tracks.get_mut(&packet.participant) {
             track.push(packet, &mut self.stats);
+        } else if self.tracks.len() < 24 {
+            let mut track = Playout::new(packet.received_at)?;
+            let participant = packet.participant.clone();
+            track.push(packet, &mut self.stats);
+            self.tracks.insert(participant, track);
         }
         Ok(())
     }
@@ -206,40 +203,54 @@ impl Playout {
             last_arrival: now,
             last_timestamp: None,
             jitter_ms: 0.0,
-            target: MIN_FRAMES,
-            active_target: MIN_FRAMES,
+            target: START_FRAMES,
+            active_target: START_FRAMES,
             ticks_since_trim: 0,
             missing_run: 0,
             audible_at: None,
         })
     }
 
+    fn reset_playout(&mut self) {
+        self.pending.clear();
+        self.next_sequence = None;
+        self.started = false;
+        self.last_timestamp = None;
+        self.missing_run = 0;
+        self.jitter_ms = 0.0;
+        self.target = START_FRAMES;
+        self.active_target = START_FRAMES;
+        self.ticks_since_trim = 0;
+        let _ = self.decoder.reset_state();
+    }
+
     fn push(&mut self, packet: VoicePacket, stats: &mut AudioStats) {
         let sequence = packet.rtp.header.sequence_number;
         if let Some(next) = self.next_sequence {
             let distance = sequence.wrapping_sub(next) as i16;
-            if distance < 0 {
-                if self.started || usize::from(distance.unsigned_abs()) >= BUFFER_LIMIT {
-                    stats.late_or_duplicate += 1;
-                    return;
-                }
-                self.next_sequence = Some(sequence);
-            } else if distance as usize >= BUFFER_LIMIT {
-                self.pending.clear();
-                self.next_sequence = Some(sequence);
-                self.started = false;
-                self.first_arrival = packet.received_at;
-                self.last_timestamp = None;
-                self.missing_run = 0;
-                let _ = self.decoder.reset_state();
+            if distance >= BUFFER_LIMIT as i16 {
+                self.reset_playout();
+            } else if distance < 0
+                && (self.started || usize::from(distance.unsigned_abs()) >= BUFFER_LIMIT)
+            {
+                stats.late_or_duplicate += 1;
+                return;
             }
-        } else {
-            self.next_sequence = Some(sequence);
-            self.first_arrival = packet.received_at;
         }
         if self.pending.len() >= BUFFER_LIMIT || self.pending.contains_key(&sequence) {
             stats.late_or_duplicate += 1;
             return;
+        }
+        // A rejected packet must not move the start of a full reorder buffer.
+        match self.next_sequence {
+            None => {
+                self.next_sequence = Some(sequence);
+                self.first_arrival = packet.received_at;
+            }
+            Some(next) if (sequence.wrapping_sub(next) as i16) < 0 => {
+                self.next_sequence = Some(sequence);
+            }
+            _ => {}
         }
         if let Some(timestamp) = self.last_timestamp {
             let elapsed = packet
@@ -250,8 +261,29 @@ impl Playout {
             let rtp_ms =
                 f64::from(packet.rtp.header.timestamp.wrapping_sub(timestamp) as i32) / 48.0;
             self.jitter_ms += ((elapsed - rtp_ms).abs() - self.jitter_ms) / 16.0;
-            let desired =
-                (MIN_FRAMES + (self.jitter_ms * 4.0 / 20.0).round() as usize).min(MAX_FRAMES);
+            // Start one packet earlier only when the following Opus frame is
+            // already available for FEC. Keep screen audio on its A/V clock.
+            let stable = !is_shared_audio(&packet.participant)
+                && self.jitter_ms < 2.5
+                && self.missing_run == 0;
+            if stable
+                && !self.started
+                && self.target == START_FRAMES
+                && self
+                    .next_sequence
+                    .is_some_and(|first| sequence == first.wrapping_add(1))
+                && rtp_ms == 20.0
+                && (8.0..=35.0).contains(&elapsed)
+            {
+                self.target = 1;
+            }
+            let desired = if stable {
+                1
+            } else {
+                // Absorb small timer variations within the two-frame reserve.
+                let extra = ((self.jitter_ms - 5.0).max(0.0) / 4.0).floor() as usize;
+                (START_FRAMES + extra).min(MAX_FRAMES)
+            };
             self.target = self.target.max(desired);
             if self.ticks_since_trim >= 50 && desired < self.target {
                 self.target -= 1;
@@ -312,14 +344,11 @@ impl Playout {
             stats.invalid += 1;
         }
         stats.missing_frames += 1;
+        self.target = self.target.max(START_FRAMES);
+        self.ticks_since_trim = 0;
         self.missing_run += 1;
         if self.missing_run > MAX_FRAMES {
-            self.started = false;
-            self.next_sequence = None;
-            self.pending.clear();
-            self.last_timestamp = None;
-            self.missing_run = 0;
-            let _ = self.decoder.reset_state();
+            self.reset_playout();
             return false;
         }
         if let Some(next) = self.pending.get(&following) {
@@ -337,6 +366,84 @@ impl Playout {
 mod tests {
     use super::*;
     use rtc::rtp::{header::Header, packet::Packet};
+
+    #[test]
+    fn early_playout_requires_contiguous_voice_and_preserves_shared_audio_delay() {
+        let start = Instant::now();
+        let payload = VoiceEncoder::new()
+            .unwrap()
+            .encode(&[0.1; FRAME_SAMPLES])
+            .unwrap();
+        for (participant, second, delay, early) in [
+            ("voice", 2, 31, true),
+            ("voice", 3, 20, false),
+            ("voice", 2, 1, false),
+            (crate::video::SHARE_AUDIO_PREFIX, 2, 20, false),
+        ] {
+            let mut track = Playout::new(start).unwrap();
+            let mut stats = AudioStats::default();
+            for (sequence_number, ms) in [(1u16, 0), (second, delay)] {
+                track.push(
+                    VoicePacket {
+                        participant: participant.into(),
+                        received_at: start + Duration::from_millis(ms),
+                        rtp: Packet {
+                            header: Header {
+                                sequence_number,
+                                timestamp: u32::from(sequence_number) * FRAME_SAMPLES as u32,
+                                ..Header::default()
+                            },
+                            payload: payload.clone(),
+                        },
+                    },
+                    &mut stats,
+                );
+            }
+            let mut pcm = [0.; FRAME_SAMPLES];
+            assert_eq!(
+                track.render(start + Duration::from_millis(32), &mut pcm, &mut stats),
+                early
+            );
+            assert!(track.render(
+                start + Duration::from_millis(if early { 52 } else { 40 }),
+                &mut pcm,
+                &mut stats
+            ));
+        }
+    }
+
+    #[test]
+    fn playout_recovers_after_a_gap_without_carrying_over_stale_jitter() {
+        let start = Instant::now();
+        let mut track = Playout::new(start).unwrap();
+        let mut stats = AudioStats::default();
+        let payload = VoiceEncoder::new()
+            .unwrap()
+            .encode(&[0.1; FRAME_SAMPLES])
+            .unwrap();
+        let packet = |sequence: u16, ms| VoicePacket {
+            participant: "remote".into(),
+            received_at: start + Duration::from_millis(ms),
+            rtp: Packet {
+                header: Header {
+                    sequence_number: sequence,
+                    timestamp: u32::from(sequence) * FRAME_SAMPLES as u32,
+                    ..Header::default()
+                },
+                payload: payload.clone(),
+            },
+        };
+        track.push(packet(1, 0), &mut stats);
+        track.push(packet(2, 380), &mut stats);
+        assert_eq!(stats.max_target_ms, 120);
+        track.push(packet(30, 600), &mut stats);
+        track.push(packet(31, 620), &mut stats);
+        let mut pcm = [0.0; FRAME_SAMPLES];
+        assert!(!track.render(start + Duration::from_millis(619), &mut pcm, &mut stats));
+        assert!(track.render(start + Duration::from_millis(620), &mut pcm, &mut stats));
+        assert!(track.render(start + Duration::from_millis(640), &mut pcm, &mut stats));
+        assert_eq!(stats.missing_frames, 0);
+    }
 
     #[test]
     fn reordered_frames_stay_ordered_and_gain_survives_new_stream_epochs() {

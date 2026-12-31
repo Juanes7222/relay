@@ -29,6 +29,8 @@ message Envelope {
     VideoIntent video_intent = 30;
     VideoCatalog video_catalog = 31;
     InvokeSlashCommand invoke_slash_command = 32;
+    DirectCallPeer direct_call_peer = 33;
+    CreateTextReply create_text_reply = 34;
   }
 }
 
@@ -40,14 +42,24 @@ message ServerHello {
   uint32 selected_protocol_major = 1;
 }
 
-// Only the media service initiates negotiation. An answer echoes the
-// offer's envelope message_id.
+// The media service initiates SFU negotiation. In a direct call, the
+// designated offerer initiates negotiation. Answers echo the offer ID.
 message VoiceOffer {
   string sdp = 1;
 }
 
 message VoiceAnswer {
   string sdp = 1;
+}
+
+// The control server sends this once on a direct-call socket after pairing
+// two authorized members of the same voice channel.
+message DirectCallPeer {
+  string local_user_id = 1;
+  string peer_user_id = 2;
+  bool offerer = 3;
+  // Present when the client requested signaling resumption on upgrade.
+  optional string resume_id = 4;
 }
 
 // Requests a fresh ICE negotiation from the SFU.
@@ -62,8 +74,8 @@ message VoiceRoster {
   bool supports_audio_state = 3;
 }
 
-// Sent only after the media server advertises support. The sender's
-// identity and room come from the authenticated signaling connection.
+// Sent after the SFU advertises support or after direct SDP negotiation.
+// The sender's identity comes from the authenticated signaling connection.
 message VoiceAudioState {
   bool muted = 1;
   bool deafened = 2;
@@ -120,6 +132,11 @@ message CreateText {
   string text = 3;
 }
 
+message CreateTextReply {
+  CreateText message = 1;
+  uint64 reply_to = 2;
+}
+
 // Publishes one command result. A successful reply is TextAccepted.
 message InvokeSlashCommand {
   string channel_id = 1;
@@ -136,6 +153,24 @@ message TextMessage {
   string author_username = 5;
   string text = 6;
   int64 created_at_ms = 7;
+  TextReply reply = 8;
+  optional uint64 revision = 9;
+  bool command_result = 10;
+  TextAttachment attachment = 11;
+}
+
+// The file bytes are transferred on the authenticated HTTP route.
+message TextAttachment {
+  string name = 1;
+  uint64 size = 2;
+  string sha256 = 3;
+  bool image = 4;
+}
+
+message TextReply {
+  uint64 sequence = 1;
+  string author_username = 2;
+  string excerpt = 3;
 }
 
 message TextAccepted {

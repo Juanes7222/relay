@@ -1,4 +1,4 @@
-# Render pilot for login and text chat
+# Relay pilot on Render
 
 The [Dockerfile](../Dockerfile) builds the Linux control server from `Cargo.lock` and runs it as an unprivileged user. [The Blueprint](../render.yaml) defines a single Free web service in Ohio. Free services can sleep when idle. After a cold start, wait for the readiness endpoint before signing in. [Render Free plan limits](https://render.com/docs/free).
 
@@ -63,6 +63,28 @@ Run the backend on Render and use the existing Supabase project as its managed P
 4. Have both users sign out and back in with their own passwords. Open the same text channel, exchange messages in both directions, then restart one client and confirm that it can load the history. Redeploy the service once and confirm that the clients reconnect and their existing accounts and messages are still available.
 
 If startup cannot connect to PostgreSQL, verify the session pooler URI, the CA file path and contents, the Supabase project's availability, and any network restrictions. If migrations fail, check the database role's privileges and SQLx history before retrying. If chat does not reconnect, verify that both clients use the Render HTTPS origin and are members of the same channel. Keep passwords, database URLs, session tokens, and invite tokens out of logs and support reports.
+
+## Enable voice, camera, and screen sharing
+
+The pilot starts with login and text chat. Its HTTPS health check verifies the control server and database. The default desktop voice address uses the same hostname, so a chat-only deployment leaves `/voice/{room}` absent.
+
+The Docker image includes the SFU. Set `RELAY_EMBEDDED_MEDIA=true` to serve its authenticated WebSocket on the same HTTPS ingress. Render forwards one HTTP port. Place a public Coturn server on a host that can accept TURN and relay traffic, as described in the [voice guide](voice.md). [Render port binding](https://render.com/docs/web-services#port-binding)
+
+Configure these together in Render before enabling embedded media.
+
+| Variable | Value |
+| --- | --- |
+| `RELAY_EMBEDDED_MEDIA` | `true` |
+| `RELAY_MEDIA_AUTH_PORT` | `8082`, bound to loopback |
+| `RELAY_MEDIA_NODE_TOKEN` | A new 32-byte random token encoded as unpadded base64url |
+| `RELAY_MEDIA_IP` | `0.0.0.0` |
+| `RELAY_ICE_RELAY_ONLY` | `1` |
+| `RELAY_TURN_URL` | The public Coturn URI used by both the SFU and desktop clients |
+| `RELAY_TURN_SHARED_SECRET` | The matching Coturn REST credential secret, stored as a Render secret |
+
+Enable `use-auth-secret` on Coturn. Relay issues short-lived credentials separately to each desktop client and each new SFU peer. The existing client uses the same public origin for signaling.
+
+After redeploying, verify `/health/ready` returns HTTP 204. A WebSocket upgrade to `/voice/{room}` for a valid room UUID without a grant should return HTTP 401. A 404 indicates the media route is missing. Join the same room from two different networks, speak in both directions, and check camera and screen sharing in the receiving client. The HTTP checks alone do not verify ICE or media delivery.
 
 ## Updates and data retention
 

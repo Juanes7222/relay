@@ -18,3 +18,9 @@ Signaling belongs in this protocol. Media packets travel on the WebRTC transport
 An account client requesting the voice roster may send a `VoiceAudioState` envelope only after receiving a `VoiceRoster` with `supports_audio_state` set. The two flags replace the sender's previous state. The media server derives the user and room from the admitted connection, drops the state on departure, and includes active indicators in each complete roster snapshot. Absence from `audio_states` clears any prior icons for that user. Local volume, capture devices, and push-to-talk activity stay private.
 
 Older binary clients read `user_ids` and ignore the new fields. New clients keep sending no audio state to older servers. Update the media service and participating clients to enable remote indicators. No stored data changes.
+
+## Direct-call signaling
+
+`GET /api/v1/communities/{community}/channels/{channel}/direct-call` upgrades to a binary WebSocket using the account bearer credential. The usual `ClientHello` and `ServerHello` run first. Once two authorized users have joined, the control server sends `DirectCallPeer` with both identities and designates exactly one offerer. That client sends `VoiceOffer` with message ID `direct`. The second client returns `VoiceAnswer` with the same ID. The server forwards these messages only within the pairing. After exchanging SDP, clients can also exchange `VoiceAudioState` and `VideoIntent` on that socket. A fatal `RealtimeError` or a closed socket ends the direct session.
+
+The `DirectCallPeer` payload is additive and emitted only on the new endpoint. Existing clients and servers can continue to use the SFU endpoint with the current protocol major. Deploy the updated control server before using direct calls with the updated desktop clients. Signaling and room state are ephemeral.

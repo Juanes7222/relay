@@ -1,14 +1,16 @@
 # syntax=docker/dockerfile:1
 FROM rust:1.97.0-bookworm AS build
+RUN apt-get update && apt-get install --yes --no-install-recommends cmake libasound2-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /source
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY apps/ apps/
 COPY crates/ crates/
-RUN cargo build --locked --release --package relay-server
+RUN cargo build --locked --release --package relay-server --features embedded-media
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates \
+    && apt-get install --yes --no-install-recommends ca-certificates libasound2 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 relay \
     && useradd --uid 10001 --gid relay --create-home relay

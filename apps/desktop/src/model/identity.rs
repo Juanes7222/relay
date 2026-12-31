@@ -294,9 +294,21 @@ impl App {
             .find(|entry| Some(entry.id) == self.community)
     }
 
+    pub(super) fn replace_members(&mut self, mut members: Vec<super::Member>) {
+        members.sort_unstable_by_key(|member| member.user_id);
+        self.members = members;
+    }
+
     pub fn member(&self, id: &str) -> Option<&super::Member> {
-        let uid = Uuid::parse_str(id).ok()?;
-        self.members.iter().find(|member| member.user_id == uid)
+        self.member_by_id(Uuid::parse_str(id).ok()?)
+    }
+
+    pub fn member_by_id(&self, id: Uuid) -> Option<&super::Member> {
+        let index = self
+            .members
+            .binary_search_by_key(&id, |member| member.user_id)
+            .ok()?;
+        self.members.get(index)
     }
 
     pub(super) fn dropped(&mut self, path: PathBuf) -> Task<Message> {

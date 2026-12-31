@@ -60,5 +60,12 @@ lto = "thin"
 [profile.dev]
 debug = "line-tables-only"
 
+# Keep software rendering responsive while debugging the desktop application.
+[profile.dev.package.iced_tiny_skia]
+opt-level = 2
+
+[profile.dev.package.tiny-skia]
+opt-level = 2
+
 [profile.test]
 debug = "line-tables-only"

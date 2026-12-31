@@ -103,7 +103,7 @@ struct ForwardedPacket {
 
 pub struct Sfu {
     authorization: Authority,
-    network: MediaNetwork,
+    network: Box<dyn Fn() -> MediaNetwork + Send + Sync>,
     permits: Arc<Semaphore>,
     rooms: Mutex<HashMap<String, Room>>,
     stopping: watch::Sender<bool>,
@@ -132,18 +132,29 @@ impl Sfu {
         );
         Ok(Self::with_authority(
             Authority::Development(format!("Bearer {token}")),
-            network,
+            move || network.clone(),
         ))
     }
 
     pub fn authenticated(authorizer: NodeAuthorizer, network: MediaNetwork) -> Arc<Self> {
+        Self::authenticated_with_network(authorizer, move || network.clone())
+    }
+
+    /// Resolve current ICE settings for each newly authorized peer.
+    pub fn authenticated_with_network(
+        authorizer: NodeAuthorizer,
+        network: impl Fn() -> MediaNetwork + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Self::with_authority(Authority::Accounts(authorizer), network)
     }
 
-    fn with_authority(authorization: Authority, network: MediaNetwork) -> Arc<Self> {
+    fn with_authority(
+        authorization: Authority,
+        network: impl Fn() -> MediaNetwork + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             authorization,
-            network,
+            network: Box::new(network),
             permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             rooms: Mutex::new(HashMap::new()),
             stopping: watch::channel(false).0,
@@ -159,6 +170,13 @@ impl Sfu {
         Router::new()
             .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
             .route("/health/ready", get(ready))
+            .with_state(self.clone())
+            .merge(self.signaling_router())
+    }
+
+    /// Mount signaling on a shared HTTPS ingress while keeping authorization private.
+    pub fn signaling_router(self: &Arc<Self>) -> Router {
+        Router::new()
             .route("/voice/{room}", get(upgrade))
             .with_state(self.clone())
     }
@@ -473,7 +491,8 @@ async fn serve_client(
         )),
     )
     .await?;
-    let (peer, mut events) = create_peer(&member.sfu.network, video).await?;
+    let network = (member.sfu.network)();
+    let (peer, mut events) = create_peer(&network, video, MAX_PARTICIPANTS - 1).await?;
     let resume = member.resume.take().map(|(_, receiver)| receiver);
     let result = tokio::select! {
         () = member.sfu.stopping() => Ok(()),
@@ -634,7 +653,7 @@ async fn run_session(
     let mut subscriptions = HashMap::new();
     let mut video_subscriptions = HashMap::new();
     let mut audio_subscriptions = HashMap::new();
-    let video_count = Arc::new(AtomicU64::new(1));
+    let (selected_video, _) = watch::channel(Vec::new());
     let mut membership = member.changes.clone();
     let mut incoming = JoinSet::new();
     let mut publishing = false;
@@ -667,7 +686,7 @@ async fn run_session(
                 &mut video_subscriptions,
                 &mut audio_subscriptions,
                 events.estimated_bitrate.clone(),
-                &video_count,
+                &selected_video,
             )
             .await?;
         }

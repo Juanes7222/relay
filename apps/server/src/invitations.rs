@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     api::{App, Body, Cursor, Ids, Page},
-    communities::lock_role,
+    communities::{lock_role, read_role},
     credentials::{new_token, token_hash},
     domain::Role,
     error::{ApiError, Result},
@@ -145,7 +145,7 @@ async fn list(
     cursor: Cursor,
 ) -> Result<Json<Page<Invitation>>> {
     let mut tx = app.pool.begin().await?;
-    lock_role(&mut tx, community, actor.user_id)
+    read_role(&mut tx, community, &actor)
         .await?
         .require_manager()?;
     let invitations = sqlx::query_as(

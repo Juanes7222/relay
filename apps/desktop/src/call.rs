@@ -1,4 +1,5 @@
 use std::{
+    net::{IpAddr, Ipv4Addr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -6,11 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::StreamExt;
 use iced::Task;
 use relay_media_server::{
     MediaNetwork,
     admission::{AdmissionError, GrantProvider},
-    client::{NetworkStats, VoiceSession},
+    client::{DirectCallError, MissingVoiceEndpoint, NetworkStats, VoiceSession},
     devices::{self, AudioControls, AudioState},
 };
 use tokio::sync::{mpsc, watch};
@@ -21,9 +23,10 @@ use crate::{Message, cache::Profile, video};
 #[derive(Clone)]
 pub enum Event {
     Joining,
+    WaitingForPeer,
     Connected,
     Recovering,
-    Stats(Box<AudioState>, NetworkStats),
+    Stats(Box<AudioState>, Option<(Instant, NetworkStats)>),
     Roster {
         snapshot: relay_protocol::v1::VoiceRoster,
         initial: bool,
@@ -35,9 +38,16 @@ pub enum Event {
 pub struct Call {
     pub id: u64,
     pub channel: Uuid,
+    pub mode: Mode,
     pub controls: Arc<AudioControls>,
     pub video: watch::Sender<video::Request>,
     state: watch::Sender<CallState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Group,
+    Direct,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,33 +88,50 @@ pub fn start(
     community: Uuid,
     channel: Uuid,
     controls: Arc<AudioControls>,
+    mode: Mode,
 ) -> anyhow::Result<(Call, Task<Message>)> {
-    let url = relay_client_sdk::control::voice_room_url(&profile.voice_origin, channel)?;
-    let provider = GrantProvider::new(&profile.origin, secret, community, channel)?;
     let (state, stopping) = watch::channel(CallState::Visible);
     let (video, _) = watch::channel(video::Request::default());
     let (events, incoming) = mpsc::channel(12);
-    let stream = futures_util::stream::unfold(incoming, |mut incoming| async {
-        incoming.recv().await.map(|event| (event, incoming))
-    });
-    let task = Task::batch([
-        Task::run(stream, move |event| Message::Call(id, event)),
-        Task::perform(
-            run(
+    let stream = futures_util::stream::unfold(incoming, move |mut incoming| async move {
+        incoming
+            .recv()
+            .await
+            .map(|event| (Message::Call(id, event), incoming))
+    })
+    .chain(futures_util::stream::iter([Message::CallStopped(id)]));
+    let runner = match mode {
+        Mode::Group => {
+            let url = relay_client_sdk::control::voice_room_url(&profile.voice_origin, channel)?;
+            let provider = GrantProvider::new(&profile.origin, secret, community, channel)?;
+            Task::future(run(
                 url,
                 provider,
                 controls.clone(),
                 stopping,
                 events,
                 video.clone(),
-            ),
-            move |()| Message::CallStopped(id),
-        ),
-    ]);
+            ))
+        }
+        Mode::Direct => {
+            let control = relay_client_sdk::control::Control::new(&profile.origin)?;
+            let url = control.direct_call_url(community, channel);
+            Task::future(run_direct(
+                url,
+                secret,
+                controls.clone(),
+                stopping,
+                events,
+                video.subscribe(),
+            ))
+        }
+    };
+    let task = Task::batch([Task::run(stream, std::convert::identity), runner.discard()]);
     Ok((
         Call {
             id,
             channel,
+            mode,
             controls,
             state,
             video,
@@ -115,6 +142,73 @@ pub fn start(
 
 async fn stopped(stop: &mut watch::Receiver<CallState>) {
     let _ = stop.wait_for(|value| *value == CallState::Stopped).await;
+}
+
+async fn run_direct(
+    url: String,
+    token: String,
+    controls: Arc<AudioControls>,
+    mut stopping: watch::Receiver<CallState>,
+    events: mpsc::Sender<Event>,
+    video: watch::Receiver<video::Request>,
+) {
+    let bind = match std::env::var_os("RELAY_DIRECT_MEDIA_IP") {
+        Some(value) => value
+            .to_str()
+            .and_then(|value| value.parse::<IpAddr>().ok()),
+        None => Some(Ipv4Addr::UNSPECIFIED.into()),
+    };
+    let Some(bind) = bind else {
+        let _ = events
+            .send(Event::Ended(
+                "Set RELAY_DIRECT_MEDIA_IP to a local LAN or VPN address.",
+            ))
+            .await;
+        return;
+    };
+    let _ = events.send(Event::WaitingForPeer).await;
+    let result = tokio::select! {
+        _ = stopped(&mut stopping) => return,
+        result = VoiceSession::connect_direct(&url, &token, bind) => result,
+    };
+    let explanation = match result {
+        Ok((mut session, packets)) => {
+            let _ = events.send(Event::Joining).await;
+            let ready = tokio::select! {
+                _ = stopped(&mut stopping) => { session.close().await; return; }
+                result = session.wait_connected() => result.is_ok(),
+            };
+            if ready {
+                if !active(session, packets, &controls, &mut stopping, &events, video).await {
+                    return;
+                }
+                "The direct call ended. Check your connection and channel access before rejoining."
+            } else {
+                session.close().await;
+                "Could not connect directly. Check the LAN or VPN connection, or join the group call."
+            }
+        }
+        Err(error) if error.is::<MissingVoiceEndpoint>() => {
+            "Direct calls are unavailable for this channel. Check server support and channel permissions."
+        }
+        Err(error) => match error
+            .downcast_ref::<DirectCallError>()
+            .map(|error| error.0.as_str())
+        {
+            Some("direct_call_full") => {
+                "Two participants are already in the direct call. Join the group call instead."
+            }
+            Some("direct_call_already_joined") => "This account already has a direct call open.",
+            Some("direct_call_access_ended") => {
+                "Direct call access ended. Check your session and channel permissions."
+            }
+            Some("direct_peer_left") => "The other participant left the direct call.",
+            _ => {
+                "Could not set up the direct call. Check the server connection and try joining again."
+            }
+        },
+    };
+    let _ = events.send(Event::Ended(explanation)).await;
 }
 
 async fn run(
@@ -151,7 +245,7 @@ async fn run(
             _ = stopped(&mut stopping) => return,
             result = VoiceSession::connect_account_with_video(&url, &provider, &network) => result,
         };
-        match result {
+        let failure = match result {
             Ok((mut session, packets)) => {
                 let ready = tokio::select! {
                     _ = stopped(&mut stopping) => { session.close().await; return; }
@@ -182,8 +276,10 @@ async fn run(
                     if started.elapsed() > Duration::from_secs(10) {
                         attempt = 0;
                     }
+                    "The media connection was interrupted. Try joining the room again."
                 } else {
                     session.close().await;
+                    "Signaling connected, but audio and video could not reach the media server. Check its ICE and TURN configuration."
                 }
             }
             Err(error)
@@ -199,7 +295,21 @@ async fn run(
                     .await;
                 return;
             }
-            Err(_) => {}
+            Err(error) if error.is::<MissingVoiceEndpoint>() => {
+                let _ = events.send(Event::Ended("This server has no voice WebSocket endpoint. Ask the server operator to enable voice and video.")).await;
+                return;
+            }
+            Err(error) if error.is::<AdmissionError>() => {
+                "The server did not issue a voice grant. Ask the server operator to check media authorization."
+            }
+            Err(_) => {
+                "Could not connect to the voice service. Check the media server URL and availability."
+            }
+        };
+        const MAX_ATTEMPTS: u32 = 4;
+        if attempt + 1 >= MAX_ATTEMPTS {
+            let _ = events.send(Event::Ended(failure)).await;
+            return;
         }
         let ceiling = (500_u64 << attempt.min(6)).min(30_000);
         attempt = (attempt + 1).min(6);
@@ -222,7 +332,10 @@ async fn active(
     let _ = events.send(Event::Connected).await;
     let stop_audio = Arc::new(AtomicBool::new(false));
     let (output, mut encoded) = mpsc::channel::<devices::CapturedVoice>(3);
-    let (quality, receiver) = watch::channel(NetworkStats::default());
+    let (quality, receiver) = watch::channel(NetworkStats {
+        estimated_uplink_bps: session.estimated_uplink_bps(),
+        ..NetworkStats::default()
+    });
     let (stop_video, video_stopping) = watch::channel(false);
     let video_worker = session.take_video().map(|video| {
         tokio::spawn(video::run(
@@ -245,8 +358,9 @@ async fn active(
     let mut initial = true;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut network = NetworkStats::default();
+    let mut network = None;
     let mut refresh = Instant::now();
+    let mut reports = futures_util::stream::FuturesUnordered::new();
     let mut last_frame: Option<u64> = None;
     let mut degraded = None;
     let mut joined = false;
@@ -282,6 +396,12 @@ async fn active(
                     if matches!(sent, Ok(Ok(()))) { last_frame = Some(frame.frame_number); }
                 }
             }
+            Some(Ok(stats)) = reports.next(), if !reports.is_empty() => {
+                if session.media_connected() {
+                    quality.send_replace(stats);
+                    network = Some((Instant::now(), stats));
+                }
+            }
             _ = tick.tick() => {
                 session.set_audio_state(controls.voice_state());
                 if session.media_connected() {
@@ -289,11 +409,17 @@ async fn active(
                         controls.set_connected(true);
                         let _ = events.try_send(Event::Connected);
                     }
-                    if Instant::now() >= refresh {
-                        if let Ok(stats) = tokio::time::timeout(Duration::from_millis(250), session.stats()).await {
-                            quality.send_replace(stats);
-                            network = stats;
-                        }
+                    if video_worker.is_some() {
+                        let estimate = session.estimated_uplink_bps();
+                        quality.send_if_modified(|stats| {
+                            let changed = stats.estimated_uplink_bps != estimate;
+                            stats.estimated_uplink_bps = estimate;
+                            changed
+                        });
+                    }
+                    // Keep forwarding 20 ms audio frames while diagnostics run.
+                    if reports.is_empty() && Instant::now() >= refresh {
+                        reports.push(tokio::time::timeout(Duration::from_millis(250), session.stats()));
                         refresh = Instant::now() + Duration::from_secs(3);
                     }
                     if *stopping.borrow() == CallState::Visible {
@@ -301,12 +427,14 @@ async fn active(
                     }
                 } else {
                     controls.set_connected(false);
+                    network = None;
                     if degraded.is_none() { let _ = events.try_send(Event::Recovering); }
                     if degraded.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(18) { break true; }
                 }
             }
         }
     };
+    drop(reports);
     controls.set_connected(false);
     stop_audio.store(true, Ordering::Relaxed);
     stop_video.send_replace(true);

@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use relay_client_sdk::control::{Channel, Community, Session, User};
-use relay_protocol::v1::TextMessage;
+use relay_protocol::{
+    control::DirectThread,
+    v1::{TextAttachment, TextMessage, TextReply},
+};
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
@@ -59,9 +62,41 @@ impl Profile {
 pub struct Catalog {
     pub communities: Vec<Community>,
     pub channels: HashMap<Uuid, Vec<Channel>>,
+    #[serde(default)]
+    pub direct_threads: Vec<DirectThread>,
 }
 
 impl Catalog {
+    pub fn insert_direct_thread(&mut self, thread: DirectThread) {
+        self.channels.insert(
+            thread.community_id,
+            vec![Channel {
+                id: thread.id,
+                community_id: thread.community_id,
+                name: thread.username.clone(),
+                kind: relay_client_sdk::control::Kind::Text,
+                minimum_role: relay_client_sdk::control::Role::Member,
+            }],
+        );
+        if let Some(previous) = self
+            .direct_threads
+            .iter_mut()
+            .find(|item| item.id == thread.id)
+        {
+            *previous = thread;
+        } else {
+            self.direct_threads.push(thread);
+            self.direct_threads
+                .sort_unstable_by(|left, right| left.username.cmp(&right.username));
+        }
+    }
+
+    pub fn is_direct(&self, channel: Uuid) -> bool {
+        self.direct_threads
+            .iter()
+            .any(|thread| thread.id == channel)
+    }
+
     pub fn channel(&self, id: Uuid) -> Option<&Channel> {
         self.channels
             .values()
@@ -78,6 +113,14 @@ pub struct Line {
     pub author: String,
     pub body: String,
     pub unix_ms: i64,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub reply: Option<TextReply>,
+    #[serde(default)]
+    pub command_result: bool,
+    #[serde(default)]
+    pub attachment: Option<TextAttachment>,
 }
 
 impl From<TextMessage> for Line {
@@ -89,6 +132,10 @@ impl From<TextMessage> for Line {
             author: value.author_username,
             body: value.text,
             unix_ms: value.created_at_ms,
+            revision: value.revision.unwrap_or_default(),
+            reply: value.reply,
+            command_result: value.command_result,
+            attachment: value.attachment.map(|attachment| *attachment),
         }
     }
 }
@@ -98,6 +145,7 @@ pub struct Pending {
     pub key: Uuid,
     pub channel: Uuid,
     pub body: String,
+    pub reply_to: Option<u64>,
     pub failed: bool,
 }
 
@@ -193,6 +241,7 @@ impl SettingsStore {
             for channels in catalog.channels.values_mut() {
                 channels.retain(|item| item.id != channel);
             }
+            catalog.direct_threads.retain(|thread| thread.id != channel);
             sqlx::query("UPDATE channel_catalog SET data=? WHERE origin=? AND account=?")
                 .bind(serde_json::to_string(&catalog)?)
                 .bind(&scope.origin)
@@ -235,21 +284,27 @@ impl SettingsStore {
     pub async fn timeline(&self, scope: &Scope, channel: Uuid) -> Result<Timeline> {
         let account = scope.account.to_string();
         let channel = channel.to_string();
-        let items: Vec<String> = sqlx::query_scalar(
-            "SELECT data FROM cached_text WHERE origin=? AND account=? AND channel=? ORDER BY sequence DESC LIMIT 120",
-        ).bind(&scope.origin).bind(&account).bind(&channel).fetch_all(&self.0).await?;
-        let cursor: Option<i64> = sqlx::query_scalar(
-            "SELECT sequence FROM text_cursor WHERE origin=? AND account=? AND channel=?",
+        // Read both in one snapshot so a concurrent delivery cannot advance the
+        // resume cursor past a message missing from this view.
+        let rows: Vec<(Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT checkpoint.sequence, recent.data
+             FROM (SELECT (SELECT sequence FROM text_cursor
+                           WHERE origin=?1 AND account=?2 AND channel=?3) AS sequence) checkpoint
+             LEFT JOIN (SELECT sequence, data FROM cached_text
+                        WHERE origin=?1 AND account=?2 AND channel=?3
+                        ORDER BY sequence DESC LIMIT 120) recent ON TRUE
+             ORDER BY recent.sequence",
         )
         .bind(&scope.origin)
         .bind(account)
         .bind(channel)
-        .fetch_optional(&self.0)
+        .fetch_all(&self.0)
         .await?;
+        let cursor = rows.first().and_then(|row| row.0);
         Ok(Timeline {
-            items: items
+            items: rows
                 .into_iter()
-                .rev()
+                .filter_map(|(_, data)| data)
                 .map(|data| serde_json::from_str(&data))
                 .collect::<Result<_, _>>()?,
             cursor: cursor.map(u64::try_from).transpose()?,
@@ -267,15 +322,33 @@ impl SettingsStore {
         let mut tx = self.0.begin().await?;
         let account = scope.account.to_string();
         let channel = channel.to_string();
-        for line in lines {
-            sqlx::query("INSERT INTO cached_text VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING")
-                .bind(&scope.origin)
-                .bind(&account)
-                .bind(&channel)
-                .bind(i64::try_from(line.sequence)?)
-                .bind(serde_json::to_string(&line)?)
+        let mut inserted = false;
+        for batch in lines.chunks(100) {
+            let rows = batch
+                .iter()
+                .map(|line| -> Result<_> {
+                    Ok((i64::try_from(line.sequence)?, serde_json::to_string(line)?))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut query = sqlx::QueryBuilder::new("INSERT INTO cached_text ");
+            query.push_values(rows, |mut row, (sequence, data)| {
+                row.push_bind(&scope.origin)
+                    .push_bind(&account)
+                    .push_bind(&channel)
+                    .push_bind(sequence)
+                    .push_bind(data);
+            });
+            inserted |= query
+                .push(
+                    " ON CONFLICT DO UPDATE SET data=excluded.data
+                      WHERE coalesce(json_extract(excluded.data, '$.revision'), 0)
+                          > coalesce(json_extract(cached_text.data, '$.revision'), 0)",
+                )
+                .build()
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected()
+                > 0;
         }
         if let Some(cursor) = cursor {
             sqlx::query("INSERT INTO text_cursor VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET sequence=max(sequence,excluded.sequence)")
@@ -292,25 +365,29 @@ impl SettingsStore {
             .execute(&mut *tx)
             .await?;
         }
-        sqlx::query("DELETE FROM cached_text WHERE origin=?1 AND account=?2 AND channel=?3 AND sequence IN
-            (SELECT sequence FROM cached_text WHERE origin=?1 AND account=?2 AND channel=?3 ORDER BY sequence DESC LIMIT -1 OFFSET ?4)")
-            .bind(&scope.origin).bind(&account).bind(channel).bind(CACHE_PER_CHANNEL).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM cached_text WHERE rowid IN (SELECT rowid FROM cached_text WHERE origin=? AND account=? ORDER BY rowid DESC LIMIT -1 OFFSET ?)")
-            .bind(&scope.origin).bind(account).bind(CACHE_TOTAL).execute(&mut *tx).await?;
+        if inserted {
+            sqlx::query("DELETE FROM cached_text WHERE origin=?1 AND account=?2 AND channel=?3 AND sequence IN
+                (SELECT sequence FROM cached_text WHERE origin=?1 AND account=?2 AND channel=?3 ORDER BY sequence DESC LIMIT -1 OFFSET ?4)")
+                .bind(&scope.origin).bind(&account).bind(channel).bind(CACHE_PER_CHANNEL).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM cached_text WHERE rowid IN (SELECT rowid FROM cached_text WHERE origin=? AND account=? ORDER BY rowid DESC LIMIT -1 OFFSET ?)")
+                .bind(&scope.origin).bind(account).bind(CACHE_TOTAL).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
 
     pub async fn enqueue(&self, scope: &Scope, pending: &Pending) -> Result<()> {
         let result = sqlx::query(
-            "INSERT INTO outgoing_text SELECT ?1, ?2, ?3, ?4, ?5, 0 WHERE
-            (SELECT count(*) FROM outgoing_text WHERE origin=?1 AND account=?2) < ?6",
+            "INSERT INTO outgoing_text (origin, account, channel, key, body, reply_to)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE
+             (SELECT count(*) FROM outgoing_text WHERE origin=?1 AND account=?2) < ?7",
         )
         .bind(&scope.origin)
         .bind(scope.account.to_string())
         .bind(pending.channel.to_string())
         .bind(pending.key.to_string())
         .bind(&pending.body)
+        .bind(pending.reply_to.map(i64::try_from).transpose()?)
         .bind(OUTGOING_LIMIT)
         .execute(&self.0)
         .await?;
@@ -322,17 +399,18 @@ impl SettingsStore {
     }
 
     pub async fn pending(&self, scope: &Scope) -> Result<Vec<Pending>> {
-        let entries: Vec<(String, String, String, bool)> = sqlx::query_as(
-            "SELECT key,channel,body,failed FROM outgoing_text WHERE origin=? AND account=? ORDER BY rowid",
+        let entries: Vec<(String, String, String, bool, Option<i64>)> = sqlx::query_as(
+            "SELECT key,channel,body,failed,reply_to FROM outgoing_text WHERE origin=? AND account=? ORDER BY rowid",
         ).bind(&scope.origin).bind(scope.account.to_string()).fetch_all(&self.0).await?;
         entries
             .into_iter()
-            .map(|(key, channel, body, failed)| {
+            .map(|(key, channel, body, failed, reply_to)| {
                 Ok(Pending {
                     key: key.parse()?,
                     channel: channel.parse()?,
                     body,
                     failed,
+                    reply_to: reply_to.map(u64::try_from).transpose()?,
                 })
             })
             .collect()
@@ -399,6 +477,28 @@ async fn clear_timeline(
 mod tests {
     use super::*;
 
+    #[test]
+    fn direct_threads_keep_one_hidden_channel_and_survive_cache_restore() {
+        let mut catalog = Catalog::default();
+        let id = Uuid::new_v4();
+        let peer_id = Uuid::new_v4();
+        let community_id = Uuid::new_v4();
+        for username in ["before", "after"] {
+            catalog.insert_direct_thread(DirectThread {
+                id,
+                community_id,
+                peer_id,
+                username: username.into(),
+            });
+        }
+        let restored: Catalog =
+            serde_json::from_str(&serde_json::to_string(&catalog).unwrap()).unwrap();
+        assert!(restored.communities.is_empty());
+        assert_eq!(restored.direct_threads.len(), 1);
+        assert_eq!(restored.channel(id).unwrap().name, "after");
+        assert!(restored.is_direct(id));
+    }
+
     fn scope() -> Scope {
         Scope {
             origin: "http://127.0.0.1:8080".into(),
@@ -414,6 +514,10 @@ mod tests {
             author: "sample".into(),
             body: "Local test message".into(),
             unix_ms: 0,
+            revision: 0,
+            reply: None,
+            command_result: false,
+            attachment: None,
         }
     }
 
@@ -451,6 +555,7 @@ mod tests {
             key: Uuid::new_v4(),
             channel,
             body: "Queued while disconnected".into(),
+            reply_to: Some(1),
             failed: false,
         };
         let store = SettingsStore::open_in(dir.path()).await.unwrap();
@@ -459,6 +564,7 @@ mod tests {
         store.0.close().await;
         let store = SettingsStore::open_in(dir.path()).await.unwrap();
         assert_eq!(store.pending(&first).await.unwrap()[0].key, pending.key);
+        assert_eq!(store.pending(&first).await.unwrap()[0].reply_to, Some(1));
         assert!(
             store
                 .record(
@@ -503,6 +609,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_older_history_page_cannot_overwrite_an_edited_message_in_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope();
+        let channel = Uuid::new_v4();
+        let store = SettingsStore::open_in(dir.path()).await.unwrap();
+        let original = line(1);
+        let mut edited = original.clone();
+        edited.revision = 1;
+        edited.body = "Edited".into();
+        store
+            .record(&scope, channel, vec![original.clone()], Some(1), None)
+            .await
+            .unwrap();
+        store
+            .record(&scope, channel, vec![edited], None, None)
+            .await
+            .unwrap();
+        store
+            .record(&scope, channel, vec![original], Some(1), None)
+            .await
+            .unwrap();
+        let timeline = store.timeline(&scope, channel).await.unwrap();
+        assert_eq!(timeline.items.len(), 1);
+        assert_eq!(timeline.items[0].body, "Edited");
+        assert_eq!(timeline.items[0].revision, 1);
+        assert_eq!(timeline.cursor, Some(1));
+    }
+
+    #[tokio::test]
+    async fn account_eviction_keeps_other_accounts_and_independent_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open_in(dir.path()).await.unwrap();
+        let first = scope();
+        let second = scope();
+        let channel = Uuid::new_v4();
+        store
+            .record(&second, channel, vec![line(1)], None, None)
+            .await
+            .unwrap();
+        store
+            .record(&first, channel, vec![line(1)], Some(1), None)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            store
+                .record(
+                    &first,
+                    Uuid::new_v4(),
+                    (1..=150).map(line).collect(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let evicted = store.timeline(&first, channel).await.unwrap();
+        assert!(evicted.items.is_empty());
+        assert_eq!(evicted.cursor, Some(1));
+        let other = store.timeline(&second, channel).await.unwrap();
+        assert_eq!(other.items.len(), 1);
+        assert_eq!(other.cursor, None);
+        store
+            .record(
+                &first,
+                channel,
+                (2..=151).map(line).collect(),
+                Some(151),
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .record(&first, channel, vec![line(151)], Some(140), None)
+            .await
+            .unwrap();
+        let recent = store.timeline(&first, channel).await.unwrap();
+        assert_eq!(recent.cursor, Some(151));
+        assert_eq!(
+            recent
+                .items
+                .iter()
+                .map(|line| line.sequence)
+                .collect::<Vec<_>>(),
+            (32..=151).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
     async fn history_is_bounded_and_access_loss_clears_history_and_blocks_pending_items() {
         let dir = tempfile::tempdir().unwrap();
         let store = SettingsStore::open_in(dir.path()).await.unwrap();
@@ -512,6 +706,7 @@ mod tests {
             key: Uuid::new_v4(),
             channel,
             body: "Pending message".into(),
+            reply_to: None,
             failed: false,
         };
         store.enqueue(&first, &pending).await.unwrap();

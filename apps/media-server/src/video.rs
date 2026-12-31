@@ -94,24 +94,47 @@ impl VideoSession {
 }
 
 #[derive(Clone)]
-pub struct VideoPublisher(pub(crate) Arc<[VideoUplink; 3]>);
+pub struct VideoPublisher {
+    pub(crate) uplinks: Arc<[VideoUplink; 3]>,
+    pub(crate) stopping: Option<watch::Receiver<bool>>,
+}
 
 impl VideoPublisher {
     pub(crate) fn new() -> Result<Self> {
-        Ok(Self(Arc::new([
-            VideoUplink::new(SourceKind::Camera)?,
-            VideoUplink::new(SourceKind::Screen)?,
-            VideoUplink::audio()?,
-        ])))
+        Ok(Self {
+            uplinks: Arc::new([
+                VideoUplink::new(SourceKind::Camera)?,
+                VideoUplink::new(SourceKind::Screen)?,
+                VideoUplink::audio()?,
+            ]),
+            stopping: None,
+        })
+    }
+
+    pub(crate) fn direct(first_id: u64) -> Result<Self> {
+        let camera = SourceKind::Camera.uplink();
+        let screen = SourceKind::Screen.uplink();
+        Ok(Self {
+            uplinks: Arc::new([
+                VideoUplink::from_media(video_track(first_id.to_string(), camera.into()))?,
+                VideoUplink::from_media(video_track((first_id + 1).to_string(), screen.into()))?,
+                VideoUplink::from_media(audio_track(format!(
+                    "{SHARE_AUDIO_PREFIX}{}",
+                    first_id + 1
+                )))?,
+            ]),
+            stopping: None,
+        })
     }
 
     pub fn take_keyframe_request(&self, kind: SourceKind) -> bool {
-        self.0[kind.index()].keyframe.swap(false, Relaxed)
+        self.uplinks[kind.index()].keyframe.swap(false, Relaxed)
     }
 
     /// Send a 20 ms Opus frame from explicitly authorized screen loopback.
     pub async fn publish_audio(&self, opus: Bytes, at: Instant, missed: u16) -> Result<()> {
-        let uplink = &self.0[2];
+        self.check_open()?;
+        let uplink = &self.uplinks[2];
         uplink
             .track
             .write_sample(
@@ -137,7 +160,8 @@ impl VideoPublisher {
         captured: Instant,
         duration: Duration,
     ) -> Result<()> {
-        let uplink = &self.0[kind.index()];
+        self.check_open()?;
+        let uplink = &self.uplinks[kind.index()];
         uplink
             .track
             .write_sample(
@@ -151,6 +175,14 @@ impl VideoPublisher {
                 &[],
             )
             .await?;
+        Ok(())
+    }
+
+    fn check_open(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.stopping.as_ref().is_none_or(|stop| !*stop.borrow()),
+            "video transport is closed"
+        );
         Ok(())
     }
 }

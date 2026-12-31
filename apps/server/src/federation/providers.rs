@@ -27,6 +27,9 @@ const MAX_CONFIG_BYTES: usize = 32 * 1024;
 type OAuthClient =
     BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
 
+#[cfg(test)]
+type SimulatedRequest = fn(HttpRequest, &Url) -> Result<HttpResponse, Failure>;
+
 #[derive(Clone)]
 pub(super) enum Protocol {
     Discord(Credentials),
@@ -65,7 +68,7 @@ pub(crate) struct Federation {
     pub(super) starts: crate::credentials::RateLimit,
     http: Client,
     #[cfg(test)]
-    pub(super) simulated: Option<fn(HttpRequest) -> Result<HttpResponse, Failure>>,
+    simulated: Option<SimulatedRequest>,
 }
 
 #[derive(Deserialize)]
@@ -461,7 +464,7 @@ impl Federation {
     async fn request(&self, request: HttpRequest) -> Result<HttpResponse, Failure> {
         #[cfg(test)]
         if let Some(simulated) = self.simulated {
-            return simulated(request);
+            return simulated(request, &self.origin);
         }
         let (parts, body) = request.into_parts();
         let url = Url::parse(&parts.uri.to_string()).map_err(|_| Failure::Unavailable)?;

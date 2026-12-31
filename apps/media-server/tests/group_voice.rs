@@ -146,6 +146,58 @@ async fn exercise(clients: &mut [&mut Client], impair: bool) {
     exercise_for(clients, impair, 75).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in Opus pulse timing probe on local WebRTC sockets"]
+async fn opus_pulse_to_mixed_audio() {
+    let sfu = Sfu::new(TOKEN, MediaNetwork::default()).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let base = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, sfu.router()).into_future());
+    let (sender, _) = connect(&base, "pulse").await;
+    let (listener, mut incoming) = connect(&base, "pulse").await;
+    let mut mixer = Mixer::default();
+    let mut encoder = VoiceEncoder::new().unwrap();
+    let tone = std::array::from_fn(|i| (std::f32::consts::TAU * i as f32 / 80.).sin() * 0.3);
+    let silence = [0.; FRAME_SAMPLES];
+    let mut tick = tokio::time::interval(FRAME_DURATION);
+    let mut pulse = None;
+    let mut delays = Vec::new();
+    for i in 0..315 {
+        tick.tick().await;
+        let input = if i % 15 == 0 && i > 0 {
+            assert!(pulse.is_none(), "previous pulse did not arrive");
+            pulse = Some(Instant::now());
+            &tone
+        } else {
+            &silence
+        };
+        sender
+            .publish(encoder.encode(input).unwrap())
+            .await
+            .unwrap();
+        while let Ok(packet) = incoming.try_recv() {
+            mixer.push(packet).unwrap();
+        }
+        if mixer.mix(Instant::now()).iter().any(|v| v.abs() > 0.06)
+            && let Some(started) = pulse.take()
+        {
+            delays.push(started.elapsed());
+        }
+    }
+    assert_eq!(delays.len(), 20);
+    delays.sort_unstable();
+    println!(
+        "Opus input to local mix: p50={:?}, p95={:?}, max={:?}, {:?}",
+        delays[9],
+        delays[18],
+        delays[19],
+        mixer.stats()
+    );
+    sender.close().await;
+    listener.close().await;
+    server.abort();
+}
+
 async fn exercise_for(clients: &mut [&mut Client], impair: bool, frames: usize) {
     let pcm: [f32; FRAME_SAMPLES] =
         std::array::from_fn(|i| (std::f32::consts::TAU * 300.0 * i as f32 / 48_000.0).sin() * 0.15);
@@ -198,6 +250,17 @@ async fn exercise_for(clients: &mut [&mut Client], impair: bool, frames: usize) 
             assert!(stats.missing_frames > 0);
             assert!(stats.fec_attempts > 0);
             assert!(stats.concealed_frames > 0);
+        } else if frames >= 500
+            && std::env::var_os("RELAY_ICE_URL").is_none()
+            && std::env::var_os("RELAY_MEDIA_IP").is_none()
+        {
+            // A successful SFU write can still leave audio queued past playout.
+            // Allow startup and scheduling slack on the local load probe.
+            let expected = (frames * (clients.len() - 1)) as u64;
+            assert!(
+                stats.packets >= expected * 9 / 10 && stats.missing_frames <= expected / 10,
+                "receiver {index} fell behind on loopback, expected {expected} packets, got {stats:?}"
+            );
         }
         eprintln!(
             "first decoded audio after {audible:?}; playout {stats:?}; transport {:?}",

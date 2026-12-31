@@ -169,6 +169,30 @@ impl Control {
             .await
     }
 
+    pub async fn start_browser_account_verification(
+        &self,
+        token: &str,
+        request: AccountVerification,
+        loopback_port: NonZeroU16,
+        loopback_key: Uuid,
+    ) -> Result<Attempt, Error> {
+        let attempt = self
+            .start_federation(
+                "me/federation/browser",
+                Some(token),
+                json!({
+                    "request": request,
+                    "loopback_port": loopback_port,
+                    "loopback_key": loopback_key,
+                }),
+            )
+            .await?;
+        if !attempt.pairing_code.is_empty() {
+            return Err(Error::Response);
+        }
+        Ok(attempt)
+    }
+
     async fn start_federation(
         &self,
         route: &str,
@@ -208,7 +232,17 @@ impl Control {
         attempt: &Attempt,
         receipt: Option<&str>,
     ) -> Result<Completion, Error> {
-        self.submit_federation(attempt, None, "complete", receipt)
+        self.complete_browser_federation(attempt, None, receipt)
+            .await
+    }
+
+    pub async fn complete_browser_federation(
+        &self,
+        attempt: &Attempt,
+        token: Option<&str>,
+        receipt: Option<&str>,
+    ) -> Result<Completion, Error> {
+        self.submit_federation(attempt, token, "complete", receipt)
             .await
     }
 

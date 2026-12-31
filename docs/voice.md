@@ -2,6 +2,16 @@
 
 The media service forwards Opus between members of the same room. The voice CLI plays through the initially selected system output and enables capture only when an input is explicitly selected. Use headphones for microphone sessions on the same machine.
 
+## Direct calls over LAN or VPN
+
+Use two current Relay Desktop clients and a current control server. Connect both computers to a LAN or a VPN that allows them to reach each other over UDP. Sign in with distinct accounts that can join the same voice channel. On both clients, right-click that channel and select **Join direct (LAN/VPN)**. Enable the microphone or select a capture source after connecting. The connection details identify the WebRTC route as **Direct to peer** once ICE stats are available.
+
+The first participant waits for the second. Each channel has one direct-call slot for two participants. To talk with a larger group or use the SFU media route, leave the direct call and click the channel or choose **Join group call**. The two modes have independent participant rosters. Leaving, losing signaling, or losing access to the channel ends the direct call. Both users can rejoin after a connection failure.
+
+The direct route uses local ICE candidates. By default, the desktop gathers addresses from IPv4 interfaces. To select a specific LAN or VPN interface, set `RELAY_DIRECT_MEDIA_IP` to that computer's address on the interface before launching Relay. Each computer can use a different address. Allow the desktop to exchange UDP on that interface if the local firewall blocks it. A VPN can relay its own tunnel traffic even when Relay's connection details show a direct WebRTC route. Participants receive each other's advertised ICE addresses as part of signaling.
+
+Remote access to the control server still uses HTTPS and WSS. The control server can run with the SFU stopped. The direct call uses neither Relay's SFU nor its configured STUN or TURN services. See the [direct-call ADR](adr/0016-direct-lan-calls.md) for the transport and authorization details.
+
 ## Join an authenticated room
 
 Start PostgreSQL and the control server. Enable the private media listener with `RELAY_MEDIA_AUTH_PORT` and `RELAY_MEDIA_NODE_TOKEN` as described in the [backend guide](backend.md#media-authorization-contract). Create a voice channel in a community and invite the participants. Each participant needs their own account session.
@@ -59,6 +69,8 @@ cargo test --locked -p relay-media-server --test group_voice -- --nocapture
 
 The test opens real WebSocket and UDP sockets. Three clients send Opus simultaneously and decode and mix the other two streams. A fourth client checks room isolation. The test cuts one client's WebSocket without a close frame, verifies room cleanup, and reconnects that client. Subsequent RTP sequence gaps exercise isolated and burst losses, FEC attempts, and Opus concealment. Statistics include the interval from test start to the first decoded sample and the WebRTC handshake time for the returning client. Those timings exclude microphone and speaker latency.
 
+Voice starts with a 40 ms playout target. A contiguous second 20 ms packet arriving after 8–35 ms on a stable stream permits a 20 ms target. The mixer retains Opus loss recovery, increases buffering under jitter up to 120 ms and resets after prolonged gaps. Shared screen audio keeps a minimum 40 ms target for synchronization. To measure synthetic input through local WebRTC and the mixer, run `cargo test --release --locked -p relay-media-server --test group_voice opus_pulse_to_mixed_audio -- --ignored --nocapture`.
+
 To exercise Coturn with this test, configure `RELAY_ICE_URL`, credentials, and `RELAY_ICE_RELAY_ONLY=1` in the test environment. Each WebRTC peer will use the relay policy, while the test's WebSocket endpoints remain on loopback.
 
 ## Verification snapshot
@@ -82,6 +94,8 @@ To stress two concurrent rooms with synthetic clients, optionally set `RELAY_VOI
 ```powershell
 cargo test --release --locked -p relay-media-server --test group_voice concurrent_room_load -- --ignored --nocapture
 ```
+
+Without a custom ICE URL or media IP, runs of at least ten seconds also check that each receiver accepts at least 90% of expected packets into playout and reports at most one missing frame per ten expected packets. This is a regression check for excessive queuing on loopback. See the [pacing measurements](runtime-performance.md#voice-playout) for the receiver counters.
 
 In one optimized Windows x64 loopback run, 20 synthetic peers published simultaneously for 20 seconds in two rooms of ten. The SFU received 20,000 packets and forwarded 180,000, with zero ingress or egress drops. The first decoded PCM appeared after 54–60 ms across the peers. The combined test process peaked at 73.5 MiB working set and used 17.0 CPU seconds over 20.9 seconds of wall time. The test uses generated PCM without physical audio devices or capture DSP.
 

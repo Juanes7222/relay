@@ -3,21 +3,51 @@ use relay_client_sdk::control::Method;
 use relay_client_sdk::control::{
     Channel, Community, Control, Error, Invitation, Kind, Member, Role, Sessions,
 };
+use relay_protocol::control::{MAX_ACTIVITY_CHANNELS, TextActivity, TextActivityRequest};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::cache::Catalog;
 
+pub async fn text_activity(
+    api: Control,
+    token: String,
+    channels: Vec<TextActivityRequest>,
+) -> Result<Vec<TextActivity>, Error> {
+    let mut activity = Vec::with_capacity(channels.len());
+    for batch in channels.chunks(MAX_ACTIVITY_CHANNELS) {
+        let mut rows = api
+            .send(
+                Method::POST,
+                "text/activity",
+                Some(&token),
+                Some(json!(batch)),
+            )
+            .await?;
+        activity.append(&mut rows);
+    }
+    Ok(activity)
+}
+
 pub async fn catalog(api: Control, token: String) -> Result<Catalog, Error> {
-    let communities: Vec<Community> = api.pages("communities", &token).await?;
+    let direct = async {
+        match api.pages("direct-threads", &token).await {
+            Err(Error::Rejected { status: 404, .. }) => Ok(Vec::new()),
+            other => other,
+        }
+    };
+    let (communities, direct_threads): (
+        Vec<Community>,
+        Vec<relay_protocol::control::DirectThread>,
+    ) = tokio::try_join!(api.pages("communities", &token), direct)?;
     let community_ids: Vec<_> = communities.iter().map(|community| community.id).collect();
     let channels = stream::iter(community_ids)
         .map(|id| {
-            let api = api.clone();
-            let secret = token.clone();
+            let api = &api;
+            let secret = &token;
             async move {
                 let collection: Vec<Channel> = api
-                    .pages(&format!("communities/{id}/channels"), &secret)
+                    .pages(&format!("communities/{id}/channels"), secret)
                     .await?;
                 Ok((id, collection))
             }
@@ -25,10 +55,15 @@ pub async fn catalog(api: Control, token: String) -> Result<Catalog, Error> {
         .buffer_unordered(4)
         .try_collect()
         .await?;
-    Ok(Catalog {
+    let mut catalog = Catalog {
         communities,
         channels,
-    })
+        direct_threads: Vec::new(),
+    };
+    for thread in direct_threads {
+        catalog.insert_direct_thread(thread);
+    }
+    Ok(catalog)
 }
 
 #[derive(Clone)]
@@ -62,12 +97,14 @@ pub async fn manage(
     manager: bool,
 ) -> Result<ViewData, Error> {
     let route = format!("communities/{id}");
-    let members = api.pages(&format!("{route}/members"), &token).await?;
-    let invitations = if manager {
-        api.pages(&format!("{route}/invitations"), &token).await?
-    } else {
-        Vec::new()
-    };
+    let members_path = format!("{route}/members");
+    let (members, invitations) = tokio::try_join!(api.pages(&members_path, &token), async {
+        if manager {
+            api.pages(&format!("{route}/invitations"), &token).await
+        } else {
+            Ok(Vec::new())
+        }
+    })?;
     Ok(ViewData::Manage(id, members, invitations))
 }
 

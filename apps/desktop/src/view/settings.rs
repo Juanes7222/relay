@@ -212,11 +212,11 @@ fn desktop(app: &App) -> iced::widget::Column<'_, Message> {
         .platform
         .as_ref()
         .is_some_and(crate::platform::Platform::supports_tray);
-    let notifications = cfg!(windows) && tray && app.prefs.close_to_tray;
+    let notifications = cfg!(windows);
     let sections = column![
         intro("Window & notifications", "Choose what happens when you close the Relay window."),
         switch("Close to the system tray", if tray { "Stay connected until you choose Quit Relay." } else { "The system tray is unavailable on this device." }, app.prefs.close_to_tray, tray.then_some(Pref::Tray)),
-        switch("Message notifications", if notifications { "Get alerts for the open channel while Relay is in the tray. Message content stays hidden." } else { "Requires closing to the system tray on Windows." },app.prefs.notifications, notifications.then_some(Pref::Notifications)),
+        switch("Message notifications", if notifications { "Get alerts for new activity outside the conversation you are reading. Right-click a channel to choose its alerts." } else { "Desktop alerts are available on Windows." },app.prefs.notifications, notifications.then_some(Pref::Notifications)),
     ].spacing(20);
     #[cfg(windows)]
     let sections = sections.push(divider()).push(appearance::overlay(app));

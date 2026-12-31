@@ -1,4 +1,8 @@
+mod activity;
+mod attachments;
+mod batch;
 mod hub;
+mod messages;
 mod store;
 
 pub(crate) use hub::Hub;
@@ -16,8 +20,8 @@ use axum::{
 };
 use prost::Message as _;
 use relay_protocol::v1::{
-    Envelope, MAX_REALTIME_BYTES, MAX_TEXT_BYTES, PROTOCOL_MAJOR, RealtimeError, ServerHello,
-    TextAccepted, TextCreated, TextHistory, TextPresence, TextSubscription, envelope::Payload,
+    Envelope, MAX_REALTIME_BYTES, PROTOCOL_MAJOR, RealtimeError, ServerHello, TextAccepted,
+    TextCreated, TextHistory, TextPresence, TextSubscription, envelope::Payload,
 };
 use tokio::time::{self, Instant, MissedTickBehavior};
 use uuid::Uuid;
@@ -37,7 +41,11 @@ const ACCESS_CHECK: Duration = Duration::from_secs(2);
 const REPLAY_CHECK: Duration = Duration::from_secs(10);
 
 pub(crate) fn routes() -> Router<App> {
-    Router::new().route("/realtime", get(upgrade))
+    Router::new()
+        .route("/realtime", get(upgrade))
+        .route("/text/activity", axum::routing::post(activity::sync))
+        .merge(messages::routes())
+        .merge(attachments::routes())
 }
 
 async fn upgrade(State(app): State<App>, actor: Actor, ws: WebSocketUpgrade) -> Result<Response> {
@@ -59,6 +67,7 @@ struct Subscription {
     membership: hub::Membership,
     cursor: i64,
     seen_revision: Option<u64>,
+    seen_presence: Option<u64>,
     online: Option<Vec<Uuid>>,
 }
 
@@ -122,6 +131,7 @@ async fn run(
     let mut awaiting_pong: Option<(u64, Instant)> = None;
     let mut ping_id = 0u64;
     let mut rate = Rate::new();
+    let mut pending_frame = None;
     loop {
         tokio::select! {
             _ = shutdown_signal(&mut shutdown) => break,
@@ -149,7 +159,12 @@ async fn run(
             }
             _ = reconcile.tick() => client.flush(socket, true).await?,
             _ = client.connection.wake.notified() => client.flush(socket, false).await?,
-            frame = socket.recv() => {
+            frame = async {
+                match pending_frame.take() {
+                    Some(frame) => Some(frame),
+                    None => socket.recv().await,
+                }
+            } => {
                 match frame {
                     Some(Ok(Message::Pong(bytes))) => {
                         if awaiting_pong.is_some_and(|(id, _)| bytes.as_ref() == id.to_be_bytes()) {
@@ -171,11 +186,20 @@ async fn run(
                             send_error(socket, "", "invalid_envelope", true, None).await?;
                             break;
                         }
-                        if let Err(error) = store::session_live(&client.app.pool, &client.actor).await {
+                        let reply = if let Some(input @ (Payload::CreateText(_) | Payload::CreateTextReply(_))) = request.payload {
+                            match batch::Post::parse(request.message_id.clone(), input) {
+                                Ok(post) => {
+                                    client.publish_batch(socket, post, &mut rate, &mut pending_frame).await?;
+                                    continue;
+                                }
+                                Err(error) => Err(error),
+                            }
+                        } else if let Err(error) = store::session_live(&client.app.pool, &client.actor).await {
                             send_error(socket, &request.message_id, error_code(&error), true, None).await?;
                             break;
-                        }
-                        let reply = client.command(request.payload).await;
+                        } else {
+                            client.command(request.payload).await
+                        };
                         match reply {
                             Ok(payload) => send(socket, &request.message_id, None, payload).await?,
                             Err(ApiError::Busy | ApiError::Internal) => {
@@ -278,6 +302,7 @@ impl Client {
                         membership: self.connection.subscribe(channel),
                         cursor,
                         seen_revision: None,
+                        seen_presence: None,
                         online: None,
                     },
                 );
@@ -296,35 +321,13 @@ impl Client {
                     cursor: 0,
                 }))
             }
-            Some(Payload::CreateText(input)) => {
-                let channel = uuid(&input.channel_id)?;
-                let key = uuid(&input.client_message_id)?;
-                if input.text.len() > MAX_TEXT_BYTES
-                    || input.text.trim().is_empty()
-                    || input
-                        .text
-                        .chars()
-                        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
-                {
-                    return Err(ApiError::Invalid("invalid_text"));
-                }
-                self.publish_text(channel, key, store::TextInput::Plain(&input.text))
-                    .await
-            }
             Some(Payload::InvokeSlashCommand(input)) => {
                 let channel = uuid(&input.channel_id)?;
                 let key = uuid(&input.client_message_id)?;
                 crate::slash::validate_name(&input.name)?;
                 crate::slash::validate_argument(&input.argument)?;
-                self.publish_text(
-                    channel,
-                    key,
-                    store::TextInput::Slash {
-                        name: &input.name,
-                        argument: &input.argument,
-                    },
-                )
-                .await
+                self.publish_slash(channel, key, &input.name, &input.argument)
+                    .await
             }
             Some(Payload::ReadTextHistory(input)) => {
                 let channel = uuid(&input.channel_id)?;
@@ -350,15 +353,16 @@ impl Client {
         }
     }
 
-    async fn publish_text(
+    async fn publish_slash(
         &self,
         channel: Uuid,
         key: Uuid,
-        input: store::TextInput<'_>,
+        name: &str,
+        argument: &str,
     ) -> Result<Payload> {
         let started = Instant::now();
         let (message, inserted) =
-            store::create(&self.app.pool, &self.actor, channel, key, input).await?;
+            store::create_slash(&self.app.pool, &self.actor, channel, key, name, argument).await?;
         if inserted {
             self.app.realtime.bump(channel);
         }
@@ -380,17 +384,25 @@ impl Client {
     ) -> std::result::Result<(), ()> {
         let mut removed = Vec::new();
         for (&channel, subscription) in &mut self.subscriptions {
-            let revision = subscription.membership.revision();
-            if !periodic && subscription.seen_revision == Some(revision) {
+            let snapshot = subscription
+                .membership
+                .snapshot(if periodic {
+                    None
+                } else {
+                    subscription.seen_presence
+                })
+                .ok_or(())?;
+            if !periodic && subscription.seen_revision == Some(snapshot.revision) {
                 continue;
             }
-            let sessions = subscription.membership.sessions();
-            let delta = match store::delta(
+            let delta = match store::read(
                 &self.app.pool,
                 &self.actor,
                 channel,
-                subscription.cursor,
-                &sessions,
+                store::Page::Live {
+                    after: subscription.cursor,
+                    sessions: snapshot.sessions.as_deref(),
+                },
             )
             .await
             {
@@ -405,8 +417,11 @@ impl Client {
                     return Err(());
                 }
             };
-            if subscription.online.as_ref() != Some(&delta.online) {
-                let user_ids = delta.online.iter().map(Uuid::to_string).collect();
+            subscription.seen_presence = Some(snapshot.presence_revision);
+            if let Some(online) = delta.online
+                && subscription.online.as_ref() != Some(&online)
+            {
+                let user_ids = online.iter().map(Uuid::to_string).collect();
                 send(
                     socket,
                     "",
@@ -417,10 +432,10 @@ impl Client {
                     }),
                 )
                 .await?;
-                subscription.online = Some(delta.online);
+                subscription.online = Some(online);
             }
-            let more = delta.messages.len() == store::PAGE as usize;
-            for message in delta.messages {
+            let more = delta.messages.len() > store::PAGE as usize;
+            for message in delta.messages.into_iter().take(store::PAGE as usize) {
                 let cursor = message.sequence;
                 let event = message.wire(channel);
                 let event_id = event.id.clone();
@@ -439,7 +454,7 @@ impl Client {
                 subscription.seen_revision = None;
                 self.connection.wake.notify_one();
             } else {
-                subscription.seen_revision = Some(revision);
+                subscription.seen_revision = Some(snapshot.revision);
             }
         }
         for channel in removed {

@@ -3,6 +3,77 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const MAX_CHAT_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CHAT_FILENAME_BYTES: usize = 180;
+pub const CHAT_ATTACHMENT_DIGEST: &str = "x-relay-content-sha256";
+
+pub fn chat_attachment_digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    const HEX: &[u8] = b"0123456789abcdef";
+    Sha256::digest(bytes)
+        .iter()
+        .flat_map(|&byte| {
+            [
+                char::from(HEX[usize::from(byte >> 4)]),
+                char::from(HEX[usize::from(byte & 15)]),
+            ]
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DirectThread {
+    pub id: Uuid,
+    pub community_id: Uuid,
+    pub peer_id: Uuid,
+    pub username: String,
+}
+
+pub const MAX_ACTIVITY_CHANNELS: usize = 64;
+pub const ACTIVITY_COUNT_LIMIT: u32 = 100;
+pub const MAX_TEXT_SEARCH_BYTES: usize = 256;
+pub const MAX_TEXT_REVISIONS: usize = 160;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextSearch {
+    pub query: String,
+    pub author: Option<String>,
+    pub before: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextEdit {
+    pub text: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TextPage {
+    pub messages: Vec<crate::v1::TextMessage>,
+    pub next_before: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextActivityRequest {
+    pub channel_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_through: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct TextActivity {
+    pub channel_id: Uuid,
+    pub head: u64,
+    pub read_through: u64,
+    pub unread: u32,
+    pub mentions: u32,
+    pub latest_unread: u64,
+    pub latest_mention: u64,
+}
+
 /// Identity thumbnails are tightly packed, row-major RGBA8 pixels.
 pub const PICTURE_SIDE: u32 = 128;
 /// Decoded length of a single identity thumbnail.

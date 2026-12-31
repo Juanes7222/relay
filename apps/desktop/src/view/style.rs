@@ -48,7 +48,6 @@ pub const CHEVRON_RIGHT: char = '\u{e06f}';
 pub const ARROW_LEFT: char = '\u{e048}';
 pub const EYE: char = '\u{e0ba}';
 pub const MONITOR: char = '\u{e11d}';
-pub const ACTIVITY: char = '\u{e038}';
 pub const CLOUD_OFF: char = '\u{e08d}';
 pub const CHECK: char = '\u{e06c}';
 pub const USER_ROUND: char = '\u{e468}';

@@ -69,7 +69,7 @@ impl TurnIssuer {
         }
     }
 
-    fn issue(&self, user: Uuid, expires_at: i64) -> VoiceTurnCredentials {
+    pub(crate) fn issue(&self, user: Uuid, expires_at: i64) -> VoiceTurnCredentials {
         let username = format!("{expires_at}:{user}");
         let credential = STANDARD.encode(hmac::sign(&self.key, username.as_bytes()).as_ref());
         VoiceTurnCredentials {

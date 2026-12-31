@@ -24,7 +24,7 @@ pub(super) fn portrait(app: &App, id: &str, size: f32) -> Option<View<'static>> 
     let key = if uid == user.id {
         user.picture_id
     } else {
-        app.member(id)?.picture_id
+        app.member_by_id(uid)?.picture_id
     }?;
     visual(app, Some(key), None, Shape::Portrait(size), false)
 }

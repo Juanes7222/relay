@@ -1,6 +1,7 @@
 mod art;
 mod chat;
 mod community;
+mod connection;
 mod context;
 mod discovery;
 mod federation;
@@ -552,11 +553,28 @@ fn navigation(app: &App) -> View<'_> {
             .width(Fill),
         );
     }
+    let (unread_elsewhere, mentions_elsewhere) = account
+        .catalog
+        .communities
+        .iter()
+        .filter(|community| Some(community.id) != app.community)
+        .map(|community| app.community_activity(community.id))
+        .fold((0u32, 0u32), |(total, mentions), (u, m)| {
+            (total.saturating_add(u), mentions.saturating_add(m))
+        });
+    let other_activity = if mentions_elsewhere > 0 {
+        activity_badge(mentions_elsewhere, true)
+    } else if unread_elsewhere > 0 {
+        activity_badge(unread_elsewhere, false)
+    } else {
+        Space::new().into()
+    };
     let selector = selector.push(
         container(
             row![
                 identity::community_icon(app, selected.and_then(|c| c.picture_id), 26.),
                 clipped_name(name, 16),
+                other_activity,
                 art::disclosure(app.show_communities, app.motion_enabled())
             ]
             .align_y(Alignment::Center)
@@ -598,6 +616,25 @@ fn navigation(app: &App) -> View<'_> {
                 Message::Pane(Pane::JoinCommunity),
             ))
             .push(divider());
+    }
+    if !account.catalog.direct_threads.is_empty() {
+        items = items.push(
+            container(quiet("Direct messages").font(BOLD).size(13))
+                .padding(iced::Padding::default().left(10.).top(15.).bottom(3.)),
+        );
+        for thread in &account.catalog.direct_threads {
+            let active = app.channel == Some(thread.id) && app.pane == Pane::Chat;
+            items = items.push(context::area(
+                nav_item(
+                    app,
+                    USER_ROUND,
+                    &thread.username,
+                    if active { Tone::Selected } else { Tone::Quiet },
+                    Message::Channel(thread.id),
+                ),
+                MenuTarget::Channel(thread.id),
+            ));
+        }
     }
     let channels = app
         .community
@@ -870,32 +907,92 @@ fn nav_item(app: &App, glyph: char, label: &str, tone: Tone, action: Message) ->
     } else {
         icon(glyph).size(18).width(20).into()
     };
+    let (unread, mentions, muted) = if let Message::Channel(id) = &action {
+        let (unread, mentions) = app.activity.counts(*id);
+        (
+            unread,
+            mentions,
+            app.channel_alerts(*id) == crate::settings::ChannelAlerts::Muted,
+        )
+    } else if let Message::Community(id) = &action {
+        let (unread, mentions) = app.community_activity(*id);
+        (unread, mentions, false)
+    } else {
+        (0, 0, false)
+    };
+    let mut content = row![
+        leading,
+        text(label.to_owned())
+            .size(14)
+            .font(if unread > 0 { BOLD } else { MEDIUM })
+            .width(Fill)
+            .wrapping(text::Wrapping::WordOrGlyph)
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center);
+    if muted {
+        content = content.push(tooltip(
+            icon(VOLUME_X).size(14),
+            text("Channel notifications muted").size(12),
+            tooltip::Position::FollowCursor,
+        ));
+    }
+    if mentions > 0 {
+        content = content.push(activity_badge(mentions, true));
+    }
+    if unread > 0 {
+        content = content.push(activity_badge(unread, false));
+    }
     control(
         app,
-        button(
-            row![
-                leading,
-                text(label.to_owned())
-                    .size(14)
-                    .font(MEDIUM)
-                    .width(Fill)
-                    .wrapping(text::Wrapping::WordOrGlyph)
-            ]
-            .spacing(11)
-            .align_y(Alignment::Center),
-        )
-        .width(Fill)
-        .padding([7, 10])
-        .on_press(action),
+        button(content)
+            .width(Fill)
+            .padding([7, 10])
+            .on_press(action),
         tone,
         Effect::Navigation,
     )
 }
 
+fn activity_badge(count: u32, mention: bool) -> View<'static> {
+    let count = if count >= relay_protocol::control::ACTIVITY_COUNT_LIMIT {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    };
+    tooltip(
+        container(
+            text(if mention { format!("@{count}") } else { count })
+                .size(12)
+                .font(BOLD),
+        )
+        .padding([1, 5])
+        .style(move |theme| {
+            let c = colors(theme);
+            container::Style {
+                text_color: Some(if mention { c.accent } else { c.title }),
+                ..surface(if mention { c.selected } else { c.hover }, 6.)
+            }
+        }),
+        text(if mention {
+            "Unread mentions"
+        } else {
+            "Unread messages"
+        })
+        .size(12),
+        tooltip::Position::FollowCursor,
+    )
+    .into()
+}
+
 fn header(app: &App) -> View<'_> {
     let (glyph, title) = match app.pane {
         Pane::Chat => (
-            HASH,
+            if app.is_direct_chat() {
+                USER_ROUND
+            } else {
+                HASH
+            },
             app.current_channel()
                 .map_or("Conversations", |c| c.name.as_str()),
         ),
@@ -977,7 +1074,7 @@ fn header(app: &App) -> View<'_> {
             bar = bar.push(tool(
                 app,
                 SEARCH,
-                "Find in loaded messages",
+                "Search channel history",
                 Message::ToggleSearch,
                 if app.search.is_some() {
                     Tone::Selected
@@ -986,7 +1083,7 @@ fn header(app: &App) -> View<'_> {
                 },
             ));
         }
-        if !compact(app) {
+        if !compact(app) && !app.is_direct_chat() {
             bar = bar.push(tool(
                 app,
                 USERS,
@@ -1013,26 +1110,29 @@ fn header(app: &App) -> View<'_> {
     } else if app.pane == Pane::Desktop {
         bar = bar.push(command("Quit Relay", Message::Quit).style(paint(Tone::Quiet)));
     } else if app.pane == Pane::Voice {
-        if let Some(notice) = voice::notice(app) {
+        if !compact(app)
+            && let Some(notice) = voice::notice(app)
+        {
             bar = bar.push(notice);
         }
         if let Some(call) = &app.call
-            && call.video.available
+            && sharing::unavailable(call).is_none()
+            && call
+                .video
+                .request
+                .capture
+                .iter()
+                .flatten()
+                .any(|source| source.live)
             && call.video.panel == crate::video::Panel::Room
         {
-            bar = bar.push(sharing::open_button(app, &call.video));
+            bar = bar.push(sharing::change_source(app, &call.video));
         }
-        bar = bar.push(tool(
-            app,
-            ACTIVITY,
-            "Connection diagnostics",
-            Message::Diagnostics,
-            if app.diagnostics {
-                Tone::Selected
-            } else {
-                Tone::Quiet
-            },
-        ));
+        if let Some(call) = &app.call
+            && call.video.panel == crate::video::Panel::Room
+        {
+            bar = bar.push(connection::toggle(app, call));
+        }
     }
     container(bar)
         .padding([12, 22])

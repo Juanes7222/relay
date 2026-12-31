@@ -4,6 +4,7 @@ use iced::widget::image::Handle;
 use relay_media_server::video::{MAX_VIDEO_SUBSCRIPTIONS, SourceKind, codec::ProfilePreset};
 use relay_protocol::v1::{VideoCatalog, VideoSourceKind};
 
+mod cadence;
 mod platform;
 mod runtime;
 mod thumbnails;
@@ -232,7 +233,9 @@ impl ViewState {
                     Ok(sources) => {
                         if group != SourceGroup::Camera
                             && !sources.iter().any(|s| s.group() == group)
-                            && let Some(first) = sources.first()
+                            && let Some(first) = sources
+                                .iter()
+                                .find(|source| source.kind() == SourceKind::Screen)
                         {
                             self.tiles.open(first.group());
                             self.panel = Panel::Sources(first.group());

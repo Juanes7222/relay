@@ -2,7 +2,7 @@ use std::{net::IpAddr, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use sqlx::{
-    ConnectOptions, PgPool,
+    ConnectOptions, Connection, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 
@@ -11,6 +11,17 @@ pub async fn connect(url: &str) -> Result<PgPool> {
     let pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_secs(5))
         .max_connections(5)
+        // SQLx already pings on release. Avoid a second round trip on hot
+        // connections while still probing idle ones before reuse.
+        .test_before_acquire(false)
+        .before_acquire(|connection, metadata| {
+            Box::pin(async move {
+                if metadata.idle_for >= Duration::from_secs(1) {
+                    connection.ping().await?;
+                }
+                Ok(true)
+            })
+        })
         // Session poolers can discard startup options. Initialize each connection before use.
         .after_connect(|connection, _| {
             Box::pin(async move {

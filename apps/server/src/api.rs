@@ -25,12 +25,14 @@ pub(crate) struct App {
     pub(crate) passwords: Arc<PasswordWork>,
     pub(crate) media_key: Option<[u8; 32]>,
     pub(crate) realtime: Arc<crate::realtime::Hub>,
+    pub(crate) direct_calls: Arc<crate::direct_call::Hub>,
     pub(crate) turn: Option<Arc<crate::voice::TurnIssuer>>,
     pub(crate) federation: Option<Arc<crate::federation::Federation>>,
     pub(crate) legacy_registration: bool,
     pub(crate) open_federated_registration: bool,
     pub(crate) discovery_attempts: Arc<RateLimit>,
     requests: Arc<Semaphore>,
+    pub(crate) transfers: Arc<Semaphore>,
 }
 
 impl App {
@@ -39,6 +41,7 @@ impl App {
             pool,
             media_key,
             realtime: Arc::new(crate::realtime::Hub::default()),
+            direct_calls: Arc::new(crate::direct_call::Hub::default()),
             turn: None,
             federation: None,
             legacy_registration: true,
@@ -46,6 +49,7 @@ impl App {
             discovery_attempts: Arc::default(),
             passwords: Arc::new(PasswordWork::new().await?),
             requests: Arc::new(Semaphore::new(64)),
+            transfers: Arc::new(Semaphore::new(4)),
         })
     }
 }
@@ -61,6 +65,8 @@ pub(crate) fn public(app: App) -> Router {
                 .merge(crate::pictures::routes())
                 .merge(crate::slash::routes())
                 .merge(crate::voice::routes())
+                .merge(crate::direct_call::routes())
+                .merge(crate::direct_threads::routes())
                 .merge(crate::realtime::routes()),
         )
         .fallback(|| async { ApiError::NotFound })
@@ -88,7 +94,13 @@ pub(crate) async fn observe_and_limit(
     let start = Instant::now();
     let mut response = match app.requests.try_acquire() {
         Ok(_permit) => {
-            match tokio::time::timeout(std::time::Duration::from_secs(10), next.run(request)).await
+            let seconds = if route.as_deref() == Some("/api/v1/text/{channel}/files") {
+                120
+            } else {
+                10
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(seconds), next.run(request))
+                .await
             {
                 Ok(response) => response,
                 Err(_) => ApiError::Busy.into_response(),

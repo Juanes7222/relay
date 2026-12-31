@@ -21,6 +21,7 @@ Upgrade `GET /api/v1/realtime` using the same bearer session as the REST API. Th
 | `SubscribeText` | Returns `TextSubscription` with the starting cursor. Omit `after` to start live at the current head, use zero to replay from the beginning, or resume with the last applied sequence. |
 | `UnsubscribeText` | Returns an inactive `TextSubscription`. This ends both message and presence delivery for the channel. |
 | `CreateText` | Returns `TextAccepted` only after PostgreSQL commits. Send a UUID `client_message_id`, the channel ID, and up to 4,096 UTF-8 bytes of nonblank text. An identical retry returns the original message. A different body or channel with the same key returns `idempotency_conflict`. |
+| `CreateTextReply` | Uses the same acknowledgement and retry rules and adds the sequence of a message in the same channel. Reusing an identifier with a different reply target conflicts. |
 | `ReadTextHistory` | Returns `TextHistory` in newest-first order. The optional `before` cursor is exclusive. Pass `next_before` to fetch the next page. Pages cap at 12 messages. |
 
 `TextCreated` events arrive oldest first within each subscribed channel. The envelope ID is the stable message UUID and the envelope cursor is the decimal channel sequence. Live events and history contain the same message identifiers. Merge them by channel and sequence or by message ID. An acknowledgment confirms one send. Advance the live cursor only after applying an ordered event. `TextPresence` carries a full snapshot of unique user IDs with active, authorized subscriptions to that channel. A final disconnect removes the user's presence. Multiple sockets for a user count once.
@@ -41,7 +42,35 @@ The server admits up to 128 realtime sockets, eight per user, and eight subscrip
 
 Use `relay_client_sdk::Client` in a Tokio runtime to submit commands and receive envelopes independently of any GUI. The SDK exposes a connection status watch receiver, reconnects with jitter and backoff, restores subscriptions from their last enqueued sequence, discards repeated live events, and retries in-flight commands with the same request IDs and idempotency keys. It stops retrying when credentials are rejected or the protocol is incompatible. The SDK bounds its command and event queues. Callers should consume events continuously and persist applied checkpoints if they need recovery after a client process restart. The current CLI and SDK retain pending commands only in memory.
 
-This phase supports immutable text, history, presence in subscribed channels, and recovery. Persistent desktop caching, user availability outside a subscribed channel, message editing and deletion, attachments, and SFU admission remain separate work.
+The SDK flushes commands already queued for transmission together. The server can commit up to twelve consecutive plain messages from one socket to one channel in a single transaction. A single message is submitted immediately. Every message still counts toward the rate limit and receives its own response. See the [bounded append decision](adr/0017-bounded-text-appends.md) for lock ordering and retry handling.
+
+The server reads a page and checks the reader's current permissions in one PostgreSQL statement. A join, departure or ten-second reconciliation also refreshes the authorized presence list. A message alone only wakes readers for a new page. The server still checks the session and role for every page, even when presence is unchanged.
+
+The [desktop client](desktop.md) persists its own history, cursors and plain-text outbox. See the [performance measurements](runtime-performance.md) for the local cache and delivery tests.
+
+## Unread activity
+
+The authenticated `POST /api/v1/text/activity` endpoint accepts up to 64 distinct text channel IDs in objects with `channel_id` and an optional `read_through` sequence. It returns channel heads, read positions, unread and mention counts, and the newest unread sequence of each type. The query filters channels by current membership and role. The server clamps proposed read positions to the current channel head and advances them monotonically per account. The counts exclude the reader's own messages and are capped at 100. The desktop displays that value as 99+.
+
+The desktop polls the activity endpoint in bounded batches while signed in. The active chat still receives messages over its existing WebSocket subscription. Mention targets resolve to eligible account IDs when a plain-text message commits. Exact usernames are case insensitive. Repeated occurrences count once per message. The initial migration indexes mentions in new messages and starts without existing read positions. Older messages can therefore appear as unread until opened or marked read. This endpoint uses JSON and leaves the existing Protobuf envelopes intact.
+
+## Replies, editing and search
+
+Replies and edited messages use additional fields on `TextMessage`. A reply holds the original sequence and a short excerpt from the time of sending. A new command carries the reply target so an older server rejects a reply explicitly. Channels, subscriptions and message sequences remain compatible with the earlier client.
+
+- `PUT /api/v1/text/{channel}/messages/{sequence}` saves a plain message from its original author given the current revision and replacement text. The server rejects stale changes with `text_edit_conflict`. Edit revisions do not advance the delivery cursor or trigger new unread counts and mention notifications.
+- `POST /api/v1/text/{channel}/revisions` accepts up to 160 sequence and revision pairs. It returns up to twelve newer versions of those messages. The desktop reconciles the displayed history periodically and preserves newer versions across delayed responses.
+- `POST /api/v1/text/{channel}/search` accepts a text query, optional exact author username and exclusive `before` sequence. PostgreSQL indexes words and matches quoted phrases. Responses contain up to twelve newest-first results and the next cursor. `GET /api/v1/text/{channel}/context/{sequence}` loads the original message and nearby preceding history.
+
+Deploy the server migrations before shipping the new desktop. See the [decision record](adr/0018-text-message-history.md) for the synchronization design.
+
+## Direct threads and files
+
+An accepted friend can open a private thread with `POST /api/v1/direct-threads/{peer}`. Both accounts get the same channel. The paginated `GET /api/v1/direct-threads` lists open direct conversations for the caller. Existing text subscription, replay, search and read markers apply to these channels.
+
+To publish a file, send bytes to `POST /api/v1/text/{channel}/files?name=…&key=…` with `Content-Length` and the lowercase SHA-256 digest in `X-Relay-Content-Sha256`. Reuse the UUID key and the exact bytes and name after a lost acknowledgement. Fetch bytes through `GET /api/v1/text/{channel}/files/{sequence}` after authorizing the caller. The Protobuf message carries file metadata. The client checks the size and digest before preview or save.
+
+Upload limits are 16 MiB per file, 256 MiB and 1,000 files per account. The control service bounds concurrent transfers. Set reverse proxy request limits and timeouts to accommodate uploads on this route. See [the decision record](adr/0019-direct-chat-and-files.md).
 
 ## Verify
 
@@ -53,6 +82,8 @@ cargo test --locked -p relay-server realtime -- --ignored --nocapture
 
 These tests run clients over real sockets against PostgreSQL. They exercise concurrent writes, paging, repeated requests, loss of the TCP connection, automatic replay, presence, permission changes, malformed and oversized frames, connection limits, and recovery after a non-reading client hits its write deadline. See the [text stream ADR](adr/0004-realtime-text-streams.md) for the persistence and delivery decisions.
 
+The `text_activity_counts_background_channels_and_keeps_read_marks_monotonic` integration test covers mentions and read positions across channels, including idempotent sends and restricted channel access.
+
 To include a 30-second TCP cut and print loopback delivery and catch-up timings from an optimized build:
 
 ```powershell
@@ -61,4 +92,11 @@ cargo test --release --locked -p relay-server realtime_group_delivery_history_an
 Remove-Item Env:RELAY_TEST_TEXT_LONG_OUTAGE
 ```
 
-In one optimized Windows loopback run against PostgreSQL in Docker, two publishers queued a burst of 24 messages and a third client observed all 24 in order. Delivery took 577 ms in total (42 messages per second), with queue-to-observer latency of 330 ms at p50 and 543 ms at p95. The reader recovered both missed messages 346 ms after the route returned from a 30-second cut. Peak sampled working set was 21.6 MiB for the test process hosting the server, clients, and TCP proxy, excluding PostgreSQL. These timings describe that burst and environment.
+To distinguish isolated delivery times from queueing under load, use the same disposable database and run these probes separately.
+
+```powershell
+cargo test --release --locked -p relay-server text_single_message_delivery -- --ignored --nocapture
+cargo test --release --locked -p relay-server text_repeated_bursts_with_concurrent_readers -- --ignored --nocapture
+```
+
+The first waits for delivery and acknowledgment before submitting another message. The second uses two publishers and six additional reading sockets, checks all eight streams for uninterrupted sequence order and reports p50, p95, p99 and maximum delivery latency. See the [measurements](runtime-performance.md#text-delivery) for the test setup and results.

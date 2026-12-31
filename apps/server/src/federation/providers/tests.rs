@@ -59,7 +59,7 @@ fn provider_response(body: Value) -> HttpResponse {
         .unwrap()
 }
 
-fn simulated_provider(request: HttpRequest) -> Result<HttpResponse, Failure> {
+fn simulated_provider(request: HttpRequest, origin: &Url) -> Result<HttpResponse, Failure> {
     let host = request.uri().host().unwrap();
     let path = request.uri().path();
     let issuer = if host == "accounts.google.com" {
@@ -80,7 +80,10 @@ fn simulated_provider(request: HttpRequest) -> Result<HttpResponse, Failure> {
             assert_eq!(form["grant_type"], "authorization_code");
             assert_eq!(
                 form["redirect_uri"],
-                format!("{SITE}/api/v1/auth/federation/callback/discord")
+                origin
+                    .join("/api/v1/auth/federation/callback/discord")
+                    .unwrap()
+                    .as_str()
             );
             assert_eq!(challenge, challenge_for(&form["code_verifier"]));
             provider_response(
@@ -564,6 +567,17 @@ async fn browser_sign_in(
             }),
         )
         .await;
+    let receipt = browser_receipt(fixture, &attempt, provider, subject, key).await;
+    (attempt, receipt)
+}
+
+async fn browser_receipt(
+    fixture: &Fixture,
+    attempt: &Attempt,
+    provider: &str,
+    subject: &str,
+    key: uuid::Uuid,
+) -> String {
     assert!(attempt.browser.fragment().is_some());
     let entry = fixture
         .app
@@ -581,7 +595,7 @@ async fn browser_sign_in(
     assert!(html.contains("browser.js"));
     assert!(!html.contains("Pairing code"));
     let (callback, cookie) = fixture
-        .provider_callback(&attempt, subject, provider, "valid")
+        .provider_callback(attempt, subject, provider, "valid")
         .await;
     assert_eq!(fixture.callback(&callback, None).await, StatusCode::GONE);
     let response = fixture.callback_response(&callback, Some(&cookie)).await;
@@ -594,7 +608,95 @@ async fn browser_sign_in(
         fixture.callback(&callback, Some(&cookie)).await,
         StatusCode::GONE
     );
-    (attempt, receipt)
+    receipt
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn browser_handoff_links_google_and_discord_to_the_initiating_relay_account() {
+    use std::num::NonZeroU16;
+
+    use relay_client_sdk::{
+        control::{Control, Error},
+        federation::{AccountVerification, Completion},
+    };
+
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", socket.local_addr().unwrap());
+    let fixture = Fixture::on_origin(Url::parse(&origin).unwrap()).await;
+    let router = fixture.app.clone();
+    let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+    let sdk = Control::new(&origin).unwrap();
+    let steam_subject = subject();
+    let account = fixture.register("steam", &steam_subject).await;
+    let token = str_field(&account, "token");
+    let (_, other_session) = fixture
+        .flow(
+            None,
+            json!({"operation": "login", "provider": "steam"}),
+            "steam",
+            &steam_subject,
+        )
+        .await;
+    let other_token = str_field(&other_session["login"], "token");
+
+    for provider in ["google", "discord"] {
+        let key = uuid::Uuid::new_v4();
+        let attempt = sdk
+            .start_browser_account_verification(
+                token,
+                AccountVerification::Link {
+                    provider: provider.into(),
+                    sign_in_enabled: true,
+                },
+                NonZeroU16::new(49152).unwrap(),
+                key,
+            )
+            .await
+            .unwrap();
+        assert!(attempt.pairing_code.is_empty());
+        let browser = Attempt {
+            id: attempt.id.to_string(),
+            browser: attempt.browser_url.clone(),
+            pairing: attempt.browser_url.fragment().unwrap().into(),
+            proof: "opaque-sdk-proof".into(),
+        };
+        let external_subject = subject();
+        let receipt = browser_receipt(&fixture, &browser, provider, &external_subject, key).await;
+        assert!(matches!(
+            sdk.complete_browser_federation(&attempt, Some(token), None)
+                .await
+                .unwrap(),
+            Completion::Pending
+        ));
+        assert!(matches!(
+            sdk.complete_browser_federation(&attempt, Some(other_token), Some(&receipt))
+                .await,
+            Err(Error::Rejected { code, .. }) if code == "authentication_attempt_ended"
+        ));
+        assert!(matches!(
+            sdk.complete_browser_federation(&attempt, Some(token), Some(&receipt))
+                .await
+                .unwrap(),
+            Completion::Updated
+        ));
+        assert!(matches!(
+            sdk.complete_browser_federation(&attempt, Some(token), Some(&receipt))
+                .await,
+            Err(Error::Rejected { code, .. }) if code == "authentication_attempt_ended"
+        ));
+        let (status, signed_in) = fixture
+            .flow(
+                None,
+                json!({"operation": "login", "provider": provider}),
+                provider,
+                &external_subject,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{signed_in}");
+        assert_eq!(signed_in["login"]["user"]["id"], account["user"]["id"]);
+    }
+    server.abort();
 }
 
 #[tokio::test]

@@ -143,14 +143,32 @@ impl Client {
 
     /// Reuse the same key and text when retrying an operation from persistent client storage.
     pub fn create(&self, channel: Uuid, key: Uuid, text: String) -> Result<Uuid, SubmitError> {
+        self.create_reply(channel, key, text, None)
+    }
+
+    pub fn create_reply(
+        &self,
+        channel: Uuid,
+        key: Uuid,
+        text: String,
+        reply_to: Option<u64>,
+    ) -> Result<Uuid, SubmitError> {
         if text.len() > MAX_TEXT_BYTES {
             return Err(SubmitError::TextTooLarge);
         }
-        self.submit(Payload::CreateText(CreateText {
+        let message = CreateText {
             channel_id: channel.to_string(),
             client_message_id: key.to_string(),
             text,
-        }))
+        };
+        self.submit(if let Some(reply_to) = reply_to {
+            Payload::CreateTextReply(relay_protocol::v1::CreateTextReply {
+                message: Some(message),
+                reply_to,
+            })
+        } else {
+            Payload::CreateText(message)
+        })
     }
 
     /// Submit a slash command from the channel's catalog. Retry with the same key and argument.
@@ -252,7 +270,7 @@ impl Worker {
             .map_err(|_| Motion::Stop(Status::UnsupportedProtocol))?;
         let config = WebSocketConfig::default()
             .read_buffer_size(8192)
-            .write_buffer_size(0)
+            .write_buffer_size(8192)
             .max_write_buffer_size(2 * MAX_REALTIME_BYTES)
             .max_message_size(Some(MAX_REALTIME_BYTES))
             .max_frame_size(Some(MAX_REALTIME_BYTES));
@@ -317,20 +335,25 @@ impl Worker {
                 return motion;
             }
         }
-        for request in &self.pending {
-            if let Err(motion) = send(socket, request).await {
-                return motion;
-            }
+        if !self.pending.is_empty()
+            && let Err(motion) = send_frames(socket, self.pending.iter()).await
+        {
+            return motion;
         }
         self.state.send_replace(Status::Ready);
         loop {
             tokio::select! {
                 command = self.outgoing.recv(), if self.pending.len() < PENDING_LIMIT => {
                     let Some(command) = command else { return Motion::Closed };
+                    let start = self.pending.len();
                     self.pending.push_back(command);
-                    if let Some(command) = self.pending.back()
-                        && let Err(motion) = send(socket, command).await
-                    {
+                    // Drain only ready commands. Keep every request for retry
+                    // even if the connection fails midway through the flush.
+                    while self.pending.len() < PENDING_LIMIT {
+                        let Ok(next) = self.outgoing.try_recv() else { break };
+                        self.pending.push_back(next);
+                    }
+                    if let Err(motion) = send_frames(socket, self.pending.range(start..)).await {
                         return motion;
                     }
                 }
@@ -446,8 +469,22 @@ fn envelope(id: Uuid, payload: Payload) -> Envelope {
 }
 
 async fn send(socket: &mut Socket, request: &Envelope) -> Result<(), Motion> {
-    let frame = Message::Binary(request.encode_to_vec().into());
-    match time::timeout(IO_TIMEOUT, socket.send(frame)).await {
+    send_frames(socket, std::iter::once(request)).await
+}
+
+async fn send_frames<'a>(
+    socket: &mut Socket,
+    requests: impl Iterator<Item = &'a Envelope>,
+) -> Result<(), Motion> {
+    let write = async {
+        for request in requests {
+            socket
+                .feed(Message::Binary(request.encode_to_vec().into()))
+                .await?;
+        }
+        socket.flush().await
+    };
+    match time::timeout(IO_TIMEOUT, write).await {
         Ok(Ok(())) => Ok(()),
         _ => Err(Motion::Retry),
     }

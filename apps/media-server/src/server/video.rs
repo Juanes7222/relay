@@ -160,7 +160,7 @@ pub(super) async fn sync(
     subscriptions: &mut HashMap<u64, Downlink>,
     audio_subscriptions: &mut HashMap<u64, Downlink>,
     budget: Arc<AtomicU64>,
-    count: &Arc<AtomicU64>,
+    selected: &watch::Sender<Vec<Arc<VideoSource>>>,
 ) -> Result<bool> {
     let (available, viewing) = {
         let rooms = member.sfu.rooms();
@@ -215,7 +215,12 @@ pub(super) async fn sync(
     for (&id, downlink) in audio_subscriptions.iter() {
         downlink.viewing.store(viewing.contains(&id), Relaxed);
     }
-    count.store(viewing.len().max(1) as u64, Relaxed);
+    selected.send_replace(
+        viewing
+            .iter()
+            .filter_map(|id| available.get(id).cloned())
+            .collect(),
+    );
     for (id, source) in available.into_iter().filter(|(id, _)| viewing.contains(id)) {
         if source.audio_active.load(Relaxed) && !audio_subscriptions.contains_key(&id) {
             ensure!(
@@ -293,7 +298,7 @@ pub(super) async fn sync(
             packets,
             source,
             member.sfu.clone(),
-            (budget.clone(), count.clone()),
+            (budget.clone(), selected.subscribe()),
             viewing.clone(),
         ));
         subscriptions.insert(
@@ -414,13 +419,24 @@ pub(super) async fn publish(
     }
 }
 
+// A fast screen can borrow the unused portion of a camera's share when the
+// measured total fits. Fall back to fair shares if the downlink is congested.
+fn fits_downlink(estimate: u64, rate: u64, rates: impl ExactSizeIterator<Item = u64>) -> bool {
+    let available = estimate.saturating_sub(crate::video::VOICE_RESERVE_BPS);
+    let required = |bps: u64| bps.saturating_mul(9).div_ceil(8).max(160_000);
+    estimate == 0
+        || required(rate) <= available / rates.len().max(1) as u64
+        || (required(rate) <= available
+            && rates.map(required).fold(0u64, u64::saturating_add) <= available)
+}
+
 async fn forward(
     track: Arc<TrackLocalStaticRTP>,
     ssrc: u32,
     mut packets: broadcast::Receiver<ForwardedPacket>,
     source: Arc<VideoSource>,
     sfu: Arc<Sfu>,
-    (budget, count): (Arc<AtomicU64>, Arc<AtomicU64>),
+    (budget, selected): (Arc<AtomicU64>, watch::Receiver<Vec<Arc<VideoSource>>>),
     viewing: Arc<AtomicBool>,
 ) {
     let mut previous = None;
@@ -453,11 +469,12 @@ async fn forward(
                 if previous != Some(packet.packet.header.timestamp) {
                     previous = Some(packet.packet.header.timestamp);
                     let estimate = budget.load(Relaxed);
-                    let share = estimate.saturating_sub(crate::video::VOICE_RESERVE_BPS)
-                        / count.load(Relaxed).max(1);
                     let rate = source.bitrate.load(Relaxed);
-                    let can_send =
-                        estimate == 0 || share >= rate.saturating_mul(9).div_ceil(8).max(160_000);
+                    let can_send = fits_downlink(
+                        estimate,
+                        rate,
+                        selected.borrow().iter().map(|s| s.bitrate.load(Relaxed)),
+                    );
                     if can_send && !allowed {
                         source.keyframe.store(true, Relaxed);
                     }
@@ -482,5 +499,19 @@ async fn forward(
             }
             Err(broadcast::error::RecvError::Closed) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_uses_spare_camera_capacity_only_when_both_fit() {
+        let rates = [10_000_000, 4_500_000];
+        assert!(fits_downlink(18_000_000, rates[0], rates.into_iter()));
+        assert!(!fits_downlink(16_500_000, rates[0], rates.into_iter()));
+        assert!(fits_downlink(12_000_000, rates[1], rates.into_iter()));
+        assert!(!fits_downlink(250_000, 0, [0].into_iter()));
     }
 }
