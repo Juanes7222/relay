@@ -156,6 +156,15 @@ message TextMessage {
   TextReply reply = 8;
   optional uint64 revision = 9;
   bool command_result = 10;
+  TextAttachment attachment = 11;
+}
+
+// The file bytes are transferred on the authenticated HTTP route.
+message TextAttachment {
+  string name = 1;
+  uint64 size = 2;
+  string sha256 = 3;
+  bool image = 4;
 }
 
 message TextReply {

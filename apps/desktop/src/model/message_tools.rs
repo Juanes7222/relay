@@ -152,6 +152,7 @@ impl App {
             excerpt: line.body.chars().take(160).collect(),
         };
         self.cancel_composer_action();
+        self.chat.files.draft = None;
         self.chat.tools.reply = Some(reply);
         iced::widget::operation::focus(iced::widget::Id::new("composer"))
     }
@@ -159,6 +160,7 @@ impl App {
     pub fn can_edit_text(&self, line: &Line) -> bool {
         self.online()
             && !line.command_result
+            && line.attachment.is_none()
             && line.author_id.parse::<Uuid>().ok()
                 == self.account.as_ref().map(|a| a.profile.user.id)
     }
@@ -181,6 +183,7 @@ impl App {
         };
         let (body, revision) = (line.body.clone(), line.revision);
         self.cancel_composer_action();
+        self.chat.files.draft = None;
         let draft = std::mem::replace(&mut self.chat.compose, body);
         self.chat.tools.editing = Some(Editing {
             id: Uuid::new_v4(),

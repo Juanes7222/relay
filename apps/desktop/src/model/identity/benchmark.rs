@@ -84,6 +84,7 @@ fn room(count: usize) -> App {
                     revision: 0,
                     reply: None,
                     command_result: false,
+                    attachment: None,
                 },
             );
         }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::files::Event as FileEvent;
 use crate::{cache::Line, model::ChatRow};
 use iced::widget::column;
 use iced::{border::Radius, color};
@@ -163,6 +164,54 @@ fn message_row<'a>(
         })
         .padding(iced::Padding::default().top(if grouped { 0. } else { 6. }))
         .into()
+}
+
+fn attachment_controls<'a>(
+    app: &App,
+    line: &'a Line,
+    file: &relay_protocol::v1::TextAttachment,
+) -> View<'a> {
+    let preview = app
+        .chat
+        .files
+        .preview
+        .as_ref()
+        .filter(|(sequence, _)| *sequence == line.sequence);
+    let enabled = app.online() && !app.chat.files.downloading;
+    let size = if file.size >= 1024 * 1024 {
+        format!("{:.1} MiB", file.size as f64 / (1024. * 1024.))
+    } else {
+        format!("{} KiB", file.size.div_ceil(1024))
+    };
+    let controls = row![
+        quiet(size).size(12),
+        file.image.then(|| primary(
+            if preview.is_some() {
+                "Hide preview"
+            } else {
+                "Preview"
+            },
+            enabled.then_some(Message::Files(FileEvent::Preview(line.sequence))),
+        )
+        .style(paint(Tone::Quiet))),
+        primary(
+            "Save file",
+            enabled.then_some(Message::Files(FileEvent::Save(line.sequence)))
+        )
+        .style(paint(Tone::Subtle)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    column![
+        preview.map(|(_, handle)| iced::widget::image(handle.clone())
+            .width(Fill)
+            .height(270)
+            .content_fit(iced::ContentFit::Contain)),
+        controls,
+    ]
+    .spacing(4)
+    .max_width(420)
+    .into()
 }
 
 pub(super) fn conversation(app: &App) -> View<'_> {
@@ -335,6 +384,18 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             "Copy message",
             move || Message::Copy(line.body.clone()),
         );
+        let entry: View<'_> = if let Some(file) = &line.attachment {
+            column![entry, attachment_controls(app, line, file)]
+                .align_x(if own {
+                    Alignment::End
+                } else {
+                    Alignment::Start
+                })
+                .spacing(4)
+                .into()
+        } else {
+            entry
+        };
         rows = rows.push(message_row(
             app,
             ChatRow::Posted(line.sequence),
@@ -526,14 +587,34 @@ pub(super) fn conversation(app: &App) -> View<'_> {
         content = content.push(column![]);
     }
     let online = app.online();
+    let direct = app.is_direct_chat();
     let editing = app.chat.tools.editing.as_ref();
-    let slash = editing.is_none()
+    let file = app.chat.files.draft.as_ref();
+    let slash = file.is_none()
+        && editing.is_none()
         && app.chat.tools.reply.is_none()
         && crate::model::slash::input(&app.chat.compose).is_some();
-    let ready = !app.chat.compose.trim().is_empty()
-        && editing.is_none_or(|edit| online && !edit.saving)
-        && (!slash || (online && !app.slash.invoking()));
-    let face: View<'_> = if let Some(edit) = editing {
+    let ready = if file.is_some() {
+        online && !app.chat.files.uploading
+    } else {
+        !app.chat.compose.trim().is_empty()
+            && editing.is_none_or(|edit| online && !edit.saving)
+            && (!slash || (online && !app.slash.invoking()))
+    };
+    let face: View<'_> = if file.is_some() {
+        container(
+            text(if app.chat.files.uploading {
+                "Uploading…"
+            } else {
+                "Send file"
+            })
+            .size(13)
+            .font(MEDIUM),
+        )
+        .padding([0, 12])
+        .center_y(42)
+        .into()
+    } else if let Some(edit) = editing {
         container(
             text(if edit.saving {
                 "Saving…"
@@ -561,7 +642,9 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             .padding(0)
             .style(send_button)
             .on_press_maybe(ready.then_some(Message::Send)),
-        text(if editing.is_some() {
+        text(if file.is_some() {
+            "Send selected file"
+        } else if editing.is_some() {
             "Save edit · Enter"
         } else if slash {
             "Run command · Enter"
@@ -576,8 +659,26 @@ pub(super) fn conversation(app: &App) -> View<'_> {
     .gap(8)
     .padding(8)
     .style(plate);
+    let placeholder = if direct {
+        format!("Message {}", channel.name)
+    } else {
+        format!("Message #{}", channel.name)
+    };
     let composer = row![
-        field(&format!("Message #{}", channel.name), &app.chat.compose)
+        tooltip(
+            button(icon(PLUS).size(18))
+                .padding(8)
+                .style(paint(Tone::Quiet))
+                .on_press_maybe(
+                    (online && editing.is_none() && !app.chat.files.uploading)
+                        .then_some(Message::Files(FileEvent::Pick))
+                ),
+            text("Attach image or file").size(13),
+            tooltip::Position::Top,
+        )
+        .padding(8)
+        .style(plate),
+        field(&placeholder, &app.chat.compose)
             .id("composer")
             .on_input(Message::Compose)
             .on_submit(Message::Send)
@@ -599,6 +700,7 @@ pub(super) fn conversation(app: &App) -> View<'_> {
                 }
             }),
         (editing.is_none()
+            && file.is_none()
             && app.chat.tools.reply.is_none()
             && app.chat.compose.is_empty()
             && online)
@@ -655,7 +757,9 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             .padding(10),
         );
     }
-    let composer_notice = if let Some(reply) = &app.chat.tools.reply {
+    let composer_notice = if let Some(file) = file {
+        Some(format!("Attachment · {}", file.name))
+    } else if let Some(reply) = &app.chat.tools.reply {
         Some(format!(
             "Replying to {} · {}",
             reply.author_username,
@@ -667,17 +771,21 @@ pub(super) fn conversation(app: &App) -> View<'_> {
     let composer_notice = composer_notice.map(|label| {
         row![
             clipped_name(&label, 13),
-            (editing.is_none_or(|edit| !edit.saving)).then(|| tool(
+            (editing.is_none_or(|edit| !edit.saving) && !app.chat.files.uploading).then(|| tool(
                 app,
                 X,
                 "Cancel",
-                Message::CancelComposerAction,
+                if file.is_some() {
+                    Message::Files(FileEvent::Cancel)
+                } else {
+                    Message::CancelComposerAction
+                },
                 Tone::Quiet
             )),
         ]
         .align_y(Alignment::Center)
     });
-    let suggestions = (editing.is_none() && app.chat.tools.reply.is_none())
+    let suggestions = (file.is_none() && editing.is_none() && app.chat.tools.reply.is_none())
         .then(|| super::slash::suggestions(app))
         .flatten();
     content = content
@@ -689,7 +797,7 @@ pub(super) fn conversation(app: &App) -> View<'_> {
         );
     // Keep the timeline and composer in the same tree slots when the drawer closes.
     let mut body = row![content].height(Fill);
-    if app.people_visible() || app.people_animating {
+    if !direct && (app.people_visible() || app.people_animating) {
         let panel = row![
             container(Space::new())
                 .width(1)

@@ -1,4 +1,4 @@
-use relay_protocol::v1::{TextMessage, TextReply};
+use relay_protocol::v1::{TextAttachment, TextMessage, TextReply};
 use serde_json::{Value, json};
 use sqlx::{FromRow, PgConnection, PgPool, Row};
 use uuid::Uuid;
@@ -25,6 +25,7 @@ pub(super) struct StoredText {
     reply_author: Option<String>,
     reply_excerpt: Option<String>,
     command_result: bool,
+    pub(super) attachment: Option<sqlx::types::Json<TextAttachment>>,
 }
 
 impl StoredText {
@@ -48,6 +49,7 @@ impl StoredText {
             reply,
             revision: (self.revision > 0).then_some(self.revision as u64),
             command_result: self.command_result,
+            attachment: self.attachment.map(|value| Box::new(value.0)),
         }
     }
 }
@@ -109,7 +111,7 @@ macro_rules! message_columns {
         "t.id, t.sequence, t.author_id, u.username AS author_username, t.body,
          floor(extract(epoch FROM t.created_at) * 1000)::bigint AS created_at_ms,
          t.revision, t.reply_to, t.reply_author, t.reply_excerpt,
-         t.slash_invocation IS NOT NULL AS command_result"
+         t.slash_invocation IS NOT NULL AS command_result, t.attachment"
     };
 }
 pub(super) use message_columns;
@@ -186,6 +188,7 @@ pub(super) async fn append(
                 reply_author: row.try_get("reply_author")?,
                 reply_excerpt: row.try_get("reply_excerpt")?,
                 command_result: false,
+                attachment: None,
             }),
         };
         receipts.push(message);
@@ -265,7 +268,7 @@ pub(super) async fn create_slash(
          ON CONFLICT (author_id, client_message_id) DO NOTHING
          RETURNING id, sequence, author_id, (SELECT username FROM relay.users WHERE id = $2) AS author_username,
                    body, floor(extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms,
-                   revision, reply_to, reply_author, reply_excerpt, true AS command_result",
+                   revision, reply_to, reply_author, reply_excerpt, true AS command_result, attachment",
     ).bind(channel).bind(actor.user_id).bind(key).bind(&body).bind(&invocation)
         .fetch_optional(&mut *tx).await?;
     if let Some(message) = inserted {

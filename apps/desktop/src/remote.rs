@@ -30,7 +30,16 @@ pub async fn text_activity(
 }
 
 pub async fn catalog(api: Control, token: String) -> Result<Catalog, Error> {
-    let communities: Vec<Community> = api.pages("communities", &token).await?;
+    let direct = async {
+        match api.pages("direct-threads", &token).await {
+            Err(Error::Rejected { status: 404, .. }) => Ok(Vec::new()),
+            other => other,
+        }
+    };
+    let (communities, direct_threads): (
+        Vec<Community>,
+        Vec<relay_protocol::control::DirectThread>,
+    ) = tokio::try_join!(api.pages("communities", &token), direct)?;
     let community_ids: Vec<_> = communities.iter().map(|community| community.id).collect();
     let channels = stream::iter(community_ids)
         .map(|id| {
@@ -46,10 +55,15 @@ pub async fn catalog(api: Control, token: String) -> Result<Catalog, Error> {
         .buffer_unordered(4)
         .try_collect()
         .await?;
-    Ok(Catalog {
+    let mut catalog = Catalog {
         communities,
         channels,
-    })
+        direct_threads: Vec::new(),
+    };
+    for thread in direct_threads {
+        catalog.insert_direct_thread(thread);
+    }
+    Ok(catalog)
 }
 
 #[derive(Clone)]

@@ -255,35 +255,124 @@ impl Control {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let mut response = request.send().await.map_err(|_| Error::Network)?;
-        let status = response.status();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
-            if bytes.len() + chunk.len() > limit {
-                return Err(Error::Response);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if !status.is_success() {
-            let code = serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_owned))
-                .filter(|code| {
-                    code.len() < 64
-                        && code
-                            .bytes()
-                            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-                })
-                .unwrap_or_default();
-            return Err(Error::Rejected {
-                status: status.as_u16(),
-                code,
-            });
-        }
+        let bytes = read_response(request, limit).await?;
         serde_json::from_slice(if bytes.is_empty() { b"null" } else { &bytes })
             .map_err(|_| Error::Response)
     }
 
+    pub async fn upload_chat_file(
+        &self,
+        token: &str,
+        channel: Uuid,
+        key: Uuid,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<relay_protocol::v1::TextMessage, Error> {
+        use relay_protocol::control::{
+            CHAT_ATTACHMENT_DIGEST, MAX_CHAT_ATTACHMENT_BYTES, chat_attachment_digest,
+        };
+        if !(1..=MAX_CHAT_ATTACHMENT_BYTES).contains(&bytes.len()) {
+            return Err(Error::Rejected {
+                status: 413,
+                code: "invalid_file_size".into(),
+            });
+        }
+        let (bytes, digest) = tokio::task::spawn_blocking(move || {
+            let digest = chat_attachment_digest(&bytes);
+            (bytes, digest)
+        })
+        .await
+        .map_err(|_| Error::Response)?;
+        let mut endpoint = self
+            .base
+            .join(&format!("/api/v1/text/{channel}/files"))
+            .map_err(|_| Error::Origin)?;
+        endpoint
+            .query_pairs_mut()
+            .append_pair("name", name)
+            .append_pair("key", &key.to_string());
+        let request = self
+            .http
+            .post(endpoint)
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(120))
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header(CHAT_ATTACHMENT_DIGEST, digest)
+            .body(bytes);
+        let reply = read_response(request, MAX_RESPONSE).await?;
+        serde_json::from_slice(&reply).map_err(|_| Error::Response)
+    }
+
+    pub async fn download_chat_file(
+        &self,
+        token: &str,
+        channel: Uuid,
+        sequence: u64,
+        attachment: &relay_protocol::v1::TextAttachment,
+    ) -> Result<Vec<u8>, Error> {
+        use relay_protocol::control::{MAX_CHAT_ATTACHMENT_BYTES, chat_attachment_digest};
+        let size = usize::try_from(attachment.size).map_err(|_| Error::Response)?;
+        if !(1..=MAX_CHAT_ATTACHMENT_BYTES).contains(&size) {
+            return Err(Error::Response);
+        }
+        let endpoint = self
+            .base
+            .join(&format!("/api/v1/text/{channel}/files/{sequence}"))
+            .map_err(|_| Error::Origin)?;
+        let request = self
+            .http
+            .get(endpoint)
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(120));
+        let bytes = read_response(request, size).await?;
+        let expected = attachment.sha256.clone();
+        tokio::task::spawn_blocking(move || {
+            if bytes.len() == size && chat_attachment_digest(&bytes) == expected {
+                Ok(bytes)
+            } else {
+                Err(Error::Response)
+            }
+        })
+        .await
+        .map_err(|_| Error::Response)?
+    }
+}
+
+async fn read_response(request: reqwest::RequestBuilder, limit: usize) -> Result<Vec<u8>, Error> {
+    let mut response = request.send().await.map_err(|_| Error::Network)?;
+    let status = response.status();
+    let limit = if status.is_success() {
+        limit
+    } else {
+        MAX_RESPONSE
+    };
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
+        if bytes.len() + chunk.len() > limit {
+            return Err(Error::Response);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if !status.is_success() {
+        let code = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_owned))
+            .filter(|code| {
+                code.len() < 64
+                    && code
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            })
+            .unwrap_or_default();
+        return Err(Error::Rejected {
+            status: status.as_u16(),
+            code,
+        });
+    }
+    Ok(bytes)
+}
+
+impl Control {
     pub async fn find_user(&self, token: &str, username: &str) -> Result<Option<User>, Error> {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("q", username)

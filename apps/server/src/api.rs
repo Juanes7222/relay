@@ -32,6 +32,7 @@ pub(crate) struct App {
     pub(crate) open_federated_registration: bool,
     pub(crate) discovery_attempts: Arc<RateLimit>,
     requests: Arc<Semaphore>,
+    pub(crate) transfers: Arc<Semaphore>,
 }
 
 impl App {
@@ -48,6 +49,7 @@ impl App {
             discovery_attempts: Arc::default(),
             passwords: Arc::new(PasswordWork::new().await?),
             requests: Arc::new(Semaphore::new(64)),
+            transfers: Arc::new(Semaphore::new(4)),
         })
     }
 }
@@ -64,6 +66,7 @@ pub(crate) fn public(app: App) -> Router {
                 .merge(crate::slash::routes())
                 .merge(crate::voice::routes())
                 .merge(crate::direct_call::routes())
+                .merge(crate::direct_threads::routes())
                 .merge(crate::realtime::routes()),
         )
         .fallback(|| async { ApiError::NotFound })
@@ -91,7 +94,13 @@ pub(crate) async fn observe_and_limit(
     let start = Instant::now();
     let mut response = match app.requests.try_acquire() {
         Ok(_permit) => {
-            match tokio::time::timeout(std::time::Duration::from_secs(10), next.run(request)).await
+            let seconds = if route.as_deref() == Some("/api/v1/text/{channel}/files") {
+                120
+            } else {
+                10
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(seconds), next.run(request))
+                .await
             {
                 Ok(response) => response,
                 Err(_) => ApiError::Busy.into_response(),

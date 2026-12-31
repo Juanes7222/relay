@@ -164,7 +164,8 @@ fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
         }
         MenuTarget::Channel(id) => {
             let channel = account.catalog.channel(id)?;
-            if app.community != Some(channel.community_id) {
+            let direct = account.catalog.is_direct(id);
+            if !direct && app.community != Some(channel.community_id) {
                 return None;
             }
             if channel.kind == Kind::Text {
@@ -207,7 +208,7 @@ fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
                 "Copy channel name",
                 Message::Copy(channel.name.clone()),
             ));
-            if app.community_role().is_some_and(|r| r >= Role::Admin) {
+            if !direct && app.community_role().is_some_and(|r| r >= Role::Admin) {
                 items.push(item(PENCIL, "Edit channel", Message::EditChannel(id)));
             }
         }

@@ -11,6 +11,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[derive(serde::Serialize, serde::Deserialize)]",
         )
         .field_attribute(".relay.v1.TextMessage.command_result", "#[serde(default)]")
+        .type_attribute(
+            ".relay.v1.TextAttachment",
+            "#[derive(serde::Serialize, serde::Deserialize)]",
+        )
+        .boxed(".relay.v1.TextMessage.attachment")
         .compile_protos(&["proto/relay/v1/envelope.proto"], &["proto"])?;
     Ok(())
 }

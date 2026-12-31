@@ -242,7 +242,13 @@ impl App {
                 let Some(channel) = channel else {
                     return Task::none();
                 };
-                if alert.mention {
+                if self
+                    .account
+                    .as_ref()
+                    .is_some_and(|account| account.catalog.is_direct(alert.channel))
+                {
+                    format!("New direct message from {}.", channel.name)
+                } else if alert.mention {
                     format!("You were mentioned in #{}.", channel.name)
                 } else {
                     format!("New messages in #{}.", channel.name)
@@ -374,6 +380,7 @@ mod tests {
                 revision: 0,
                 reply: None,
                 command_result: false,
+                attachment: None,
             },
         );
         app.activity.apply(row(room, 3, 2, 3));

@@ -617,6 +617,25 @@ fn navigation(app: &App) -> View<'_> {
             ))
             .push(divider());
     }
+    if !account.catalog.direct_threads.is_empty() {
+        items = items.push(
+            container(quiet("Direct messages").font(BOLD).size(13))
+                .padding(iced::Padding::default().left(10.).top(15.).bottom(3.)),
+        );
+        for thread in &account.catalog.direct_threads {
+            let active = app.channel == Some(thread.id) && app.pane == Pane::Chat;
+            items = items.push(context::area(
+                nav_item(
+                    app,
+                    USER_ROUND,
+                    &thread.username,
+                    if active { Tone::Selected } else { Tone::Quiet },
+                    Message::Channel(thread.id),
+                ),
+                MenuTarget::Channel(thread.id),
+            ));
+        }
+    }
     let channels = app
         .community
         .and_then(|id| account.catalog.channels.get(&id));
@@ -969,7 +988,11 @@ fn activity_badge(count: u32, mention: bool) -> View<'static> {
 fn header(app: &App) -> View<'_> {
     let (glyph, title) = match app.pane {
         Pane::Chat => (
-            HASH,
+            if app.is_direct_chat() {
+                USER_ROUND
+            } else {
+                HASH
+            },
             app.current_channel()
                 .map_or("Conversations", |c| c.name.as_str()),
         ),
@@ -1051,7 +1074,7 @@ fn header(app: &App) -> View<'_> {
             bar = bar.push(tool(
                 app,
                 SEARCH,
-                "Find in loaded messages",
+                "Search channel history",
                 Message::ToggleSearch,
                 if app.search.is_some() {
                     Tone::Selected
@@ -1060,7 +1083,7 @@ fn header(app: &App) -> View<'_> {
                 },
             ));
         }
-        if !compact(app) {
+        if !compact(app) && !app.is_direct_chat() {
             bar = bar.push(tool(
                 app,
                 USERS,

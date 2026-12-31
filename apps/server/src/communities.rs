@@ -104,7 +104,7 @@ async fn list(
     let communities = sqlx::query_as(
         "SELECT c.id, c.name, m.role, c.is_public, c.description, c.picture_id, c.banner_id FROM relay.memberships m
          JOIN relay.communities c ON c.id = m.community_id
-         WHERE m.user_id = $1 AND ($2::uuid IS NULL OR c.id > $2) ORDER BY c.id LIMIT 51",
+         WHERE m.user_id = $1 AND NOT c.direct AND ($2::uuid IS NULL OR c.id > $2) ORDER BY c.id LIMIT 51",
     )
     .bind(actor.user_id)
     .bind(cursor.after())
@@ -152,7 +152,7 @@ async fn details(
 ) -> Result<Json<Community>> {
     let community = sqlx::query_as(
         "SELECT c.id, c.name, m.role, c.is_public, c.description, c.picture_id, c.banner_id FROM relay.communities c
-         JOIN relay.memberships m ON m.community_id = c.id WHERE c.id = $1 AND m.user_id = $2",
+         JOIN relay.memberships m ON m.community_id = c.id WHERE c.id = $1 AND m.user_id = $2 AND NOT c.direct",
     )
     .bind(community)
     .bind(actor.user_id)
@@ -201,7 +201,7 @@ pub(crate) async fn lock_role(
     sqlx::query(
         "SELECT c.id FROM relay.communities c
                  JOIN relay.memberships m ON m.community_id = c.id
-                 WHERE c.id = $1 AND m.user_id = $2 FOR NO KEY UPDATE OF c",
+                 WHERE c.id = $1 AND m.user_id = $2 AND NOT c.direct FOR NO KEY UPDATE OF c",
     )
     .bind(community)
     .bind(user)
@@ -220,6 +220,7 @@ pub(crate) async fn read_role(
 ) -> Result<Role> {
     sqlx::query_scalar(
         "SELECT m.role FROM relay.memberships m
+         JOIN relay.communities c ON c.id = m.community_id AND NOT c.direct
          JOIN relay.sessions s ON s.user_id = m.user_id
          WHERE m.community_id = $1 AND m.user_id = $2 AND s.id = $3
            AND s.expires_at > clock_timestamp() FOR SHARE OF m, s",

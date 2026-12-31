@@ -3,6 +3,32 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const MAX_CHAT_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CHAT_FILENAME_BYTES: usize = 180;
+pub const CHAT_ATTACHMENT_DIGEST: &str = "x-relay-content-sha256";
+
+pub fn chat_attachment_digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    const HEX: &[u8] = b"0123456789abcdef";
+    Sha256::digest(bytes)
+        .iter()
+        .flat_map(|&byte| {
+            [
+                char::from(HEX[usize::from(byte >> 4)]),
+                char::from(HEX[usize::from(byte & 15)]),
+            ]
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DirectThread {
+    pub id: Uuid,
+    pub community_id: Uuid,
+    pub peer_id: Uuid,
+    pub username: String,
+}
+
 pub const MAX_ACTIVITY_CHANNELS: usize = 64;
 pub const ACTIVITY_COUNT_LIMIT: u32 = 100;
 pub const MAX_TEXT_SEARCH_BYTES: usize = 256;

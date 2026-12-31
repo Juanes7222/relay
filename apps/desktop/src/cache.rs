@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use relay_client_sdk::control::{Channel, Community, Session, User};
-use relay_protocol::v1::{TextMessage, TextReply};
+use relay_protocol::{
+    control::DirectThread,
+    v1::{TextAttachment, TextMessage, TextReply},
+};
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
@@ -59,9 +62,41 @@ impl Profile {
 pub struct Catalog {
     pub communities: Vec<Community>,
     pub channels: HashMap<Uuid, Vec<Channel>>,
+    #[serde(default)]
+    pub direct_threads: Vec<DirectThread>,
 }
 
 impl Catalog {
+    pub fn insert_direct_thread(&mut self, thread: DirectThread) {
+        self.channels.insert(
+            thread.community_id,
+            vec![Channel {
+                id: thread.id,
+                community_id: thread.community_id,
+                name: thread.username.clone(),
+                kind: relay_client_sdk::control::Kind::Text,
+                minimum_role: relay_client_sdk::control::Role::Member,
+            }],
+        );
+        if let Some(previous) = self
+            .direct_threads
+            .iter_mut()
+            .find(|item| item.id == thread.id)
+        {
+            *previous = thread;
+        } else {
+            self.direct_threads.push(thread);
+            self.direct_threads
+                .sort_unstable_by(|left, right| left.username.cmp(&right.username));
+        }
+    }
+
+    pub fn is_direct(&self, channel: Uuid) -> bool {
+        self.direct_threads
+            .iter()
+            .any(|thread| thread.id == channel)
+    }
+
     pub fn channel(&self, id: Uuid) -> Option<&Channel> {
         self.channels
             .values()
@@ -84,6 +119,8 @@ pub struct Line {
     pub reply: Option<TextReply>,
     #[serde(default)]
     pub command_result: bool,
+    #[serde(default)]
+    pub attachment: Option<TextAttachment>,
 }
 
 impl From<TextMessage> for Line {
@@ -98,6 +135,7 @@ impl From<TextMessage> for Line {
             revision: value.revision.unwrap_or_default(),
             reply: value.reply,
             command_result: value.command_result,
+            attachment: value.attachment.map(|attachment| *attachment),
         }
     }
 }
@@ -203,6 +241,7 @@ impl SettingsStore {
             for channels in catalog.channels.values_mut() {
                 channels.retain(|item| item.id != channel);
             }
+            catalog.direct_threads.retain(|thread| thread.id != channel);
             sqlx::query("UPDATE channel_catalog SET data=? WHERE origin=? AND account=?")
                 .bind(serde_json::to_string(&catalog)?)
                 .bind(&scope.origin)
@@ -438,6 +477,28 @@ async fn clear_timeline(
 mod tests {
     use super::*;
 
+    #[test]
+    fn direct_threads_keep_one_hidden_channel_and_survive_cache_restore() {
+        let mut catalog = Catalog::default();
+        let id = Uuid::new_v4();
+        let peer_id = Uuid::new_v4();
+        let community_id = Uuid::new_v4();
+        for username in ["before", "after"] {
+            catalog.insert_direct_thread(DirectThread {
+                id,
+                community_id,
+                peer_id,
+                username: username.into(),
+            });
+        }
+        let restored: Catalog =
+            serde_json::from_str(&serde_json::to_string(&catalog).unwrap()).unwrap();
+        assert!(restored.communities.is_empty());
+        assert_eq!(restored.direct_threads.len(), 1);
+        assert_eq!(restored.channel(id).unwrap().name, "after");
+        assert!(restored.is_direct(id));
+    }
+
     fn scope() -> Scope {
         Scope {
             origin: "http://127.0.0.1:8080".into(),
@@ -456,6 +517,7 @@ mod tests {
             revision: 0,
             reply: None,
             command_result: false,
+            attachment: None,
         }
     }
 

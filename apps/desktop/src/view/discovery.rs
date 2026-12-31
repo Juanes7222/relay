@@ -53,6 +53,15 @@ pub(super) fn page(app: &App) -> View<'_> {
             "Request sent"
         };
         let mut line = row![column![text(&friend.username), quiet(status)].width(Fill)];
+        if friend.accepted {
+            line = line.push(
+                primary(
+                    "Message",
+                    ready.then_some(Message::Discovery(Event::OpenDirect(friend.id))),
+                )
+                .style(paint(Tone::Subtle)),
+            );
+        }
         if friend.incoming && !friend.accepted {
             line = line.push(primary(
                 "Accept",

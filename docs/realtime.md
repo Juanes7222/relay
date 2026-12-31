@@ -64,6 +64,14 @@ Replies and edited messages use additional fields on `TextMessage`. A reply hold
 
 Deploy the server migrations before shipping the new desktop. See the [decision record](adr/0018-text-message-history.md) for the synchronization design.
 
+## Direct threads and files
+
+An accepted friend can open a private thread with `POST /api/v1/direct-threads/{peer}`. Both accounts get the same channel. The paginated `GET /api/v1/direct-threads` lists open direct conversations for the caller. Existing text subscription, replay, search and read markers apply to these channels.
+
+To publish a file, send bytes to `POST /api/v1/text/{channel}/files?name=…&key=…` with `Content-Length` and the lowercase SHA-256 digest in `X-Relay-Content-Sha256`. Reuse the UUID key and the exact bytes and name after a lost acknowledgement. Fetch bytes through `GET /api/v1/text/{channel}/files/{sequence}` after authorizing the caller. The Protobuf message carries file metadata. The client checks the size and digest before preview or save.
+
+Upload limits are 16 MiB per file, 256 MiB and 1,000 files per account. The control service bounds concurrent transfers. Set reverse proxy request limits and timeouts to accommodate uploads on this route. See [the decision record](adr/0019-direct-chat-and-files.md).
+
 ## Verify
 
 Set the PostgreSQL environment for a disposable database and run:

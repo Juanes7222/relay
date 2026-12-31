@@ -155,7 +155,7 @@ async fn edit(
         channel_scope!("FOR SHARE OF c, m, s"),
         ") allowed
          JOIN relay.text_messages t ON t.channel_id = allowed.id
-         WHERE t.sequence = $5 AND t.author_id = $3 AND t.slash_invocation IS NULL
+         WHERE t.sequence = $5 AND t.author_id = $3 AND t.slash_invocation IS NULL AND t.attachment IS NULL
          FOR UPDATE OF t",
     ))
     .bind(channel)

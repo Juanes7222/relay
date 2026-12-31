@@ -1,4 +1,5 @@
 mod activity;
+mod attachments;
 mod batch;
 mod hub;
 mod messages;
@@ -44,6 +45,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/realtime", get(upgrade))
         .route("/text/activity", axum::routing::post(activity::sync))
         .merge(messages::routes())
+        .merge(attachments::routes())
 }
 
 async fn upgrade(State(app): State<App>, actor: Actor, ws: WebSocketUpgrade) -> Result<Response> {

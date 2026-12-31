@@ -26,6 +26,7 @@ use uuid::Uuid;
 pub(crate) mod activity;
 pub(crate) mod discovery;
 pub(crate) mod federation;
+pub(crate) mod files;
 pub(crate) mod identity;
 #[cfg(test)]
 mod login_tests;
@@ -93,6 +94,7 @@ pub enum Message {
         Result<relay_protocol::v1::TextMessage, Error>,
     ),
     CancelComposerAction,
+    Files(files::Event),
     JumpToText(u64),
     TextContextLoaded(
         u64,
@@ -363,6 +365,7 @@ pub enum ChatRow {
 #[derive(Default)]
 pub struct Chat {
     pub tools: message_tools::State,
+    pub files: files::State,
     pub lines: BTreeMap<u64, Line>,
     pub pending: Vec<Pending>,
     requests: HashMap<String, Uuid>,
@@ -749,6 +752,12 @@ impl App {
 
     pub fn current_channel(&self) -> Option<&Channel> {
         self.account.as_ref()?.catalog.channel(self.channel?)
+    }
+
+    pub fn is_direct_chat(&self) -> bool {
+        self.channel
+            .zip(self.account.as_ref())
+            .is_some_and(|(channel, account)| account.catalog.is_direct(channel))
     }
 
     pub fn participant_name(&self, id: &str) -> String {
@@ -1167,6 +1176,7 @@ impl App {
                 return self.finish_text_edit(channel, edit, result);
             }
             Message::CancelComposerAction => self.cancel_composer_action(),
+            Message::Files(event) => return self.file_event(event),
             Message::JumpToText(sequence) => return self.open_message_context(sequence),
             Message::TextContextLoaded(generation, request, sequence, result)
                 if generation == self.generation =>
@@ -2121,6 +2131,7 @@ impl App {
             };
         }
         self.cancel_composer_action();
+        self.chat.files.reset_channel();
         if let Some(previous) = self.channel
             && self.has_channel(previous)
             && !self.chat.compose.is_empty()
@@ -2179,6 +2190,9 @@ impl App {
         }
         if self.chat.tools.editing.is_some() {
             return self.save_text_edit();
+        }
+        if self.chat.files.draft.is_some() {
+            return self.upload_chat_file();
         }
         let Some((channel, store, account)) = self
             .channel
@@ -2444,6 +2458,10 @@ impl App {
                         for channels in account.catalog.channels.values_mut() {
                             channels.retain(|item| item.id != channel);
                         }
+                        account
+                            .catalog
+                            .direct_threads
+                            .retain(|thread| thread.id != channel);
                         self.activity.retain(|id| id != channel);
                     }
                     if self.channel == Some(channel) {
@@ -3203,6 +3221,7 @@ mod tests {
             setup: None,
         };
         let catalog = Catalog {
+            direct_threads: Vec::new(),
             communities: vec![Community {
                 id: community,
                 name: "Club".into(),
@@ -3503,6 +3522,7 @@ mod tests {
             revision: 0,
             reply: None,
             command_result: false,
+            attachment: None,
         };
         app.insert(line(1), false);
         app.insert_live(line(2), false);
@@ -3548,6 +3568,7 @@ mod tests {
                 revision: 0,
                 reply: None,
                 command_result: false,
+                attachment: None,
             },
             false,
         );

@@ -125,6 +125,258 @@ fn endpoint(address: SocketAddr) -> String {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn direct_threads_and_files_require_membership_and_preserve_delivery() {
+    use relay_client_sdk::control::Control;
+    use relay_protocol::control::{
+        CHAT_ATTACHMENT_DIGEST, DirectThread, MAX_CHAT_ATTACHMENT_BYTES,
+    };
+
+    let run = Run::new().await;
+    let fixture = &run.fixture;
+    let owner = fixture
+        .api("GET", "/me", Some(&run.owner), Value::Null, 200)
+        .await;
+    let owner_id = value(&owner, "id");
+    let to_reader = format!("/direct-threads/{}", run.reader_id);
+    let to_owner = format!("/direct-threads/{owner_id}");
+    fixture
+        .api("POST", &to_reader, Some(&run.owner), Value::Null, 404)
+        .await;
+    fixture
+        .api(
+            "POST",
+            &format!("/friends/{}", run.reader_id),
+            Some(&run.owner),
+            Value::Null,
+            204,
+        )
+        .await;
+    fixture
+        .api("POST", &to_reader, Some(&run.owner), Value::Null, 404)
+        .await;
+    fixture
+        .api(
+            "PUT",
+            &format!("/friends/{owner_id}"),
+            Some(&run.reader),
+            Value::Null,
+            204,
+        )
+        .await;
+    let (first, second) = tokio::join!(
+        fixture.api("POST", &to_reader, Some(&run.owner), Value::Null, 200),
+        fixture.api("POST", &to_owner, Some(&run.reader), Value::Null, 200),
+    );
+    let thread: DirectThread = serde_json::from_value(first).unwrap();
+    assert_eq!(second["id"], thread.id.to_string());
+    let catalog = fixture
+        .api("GET", "/direct-threads", Some(&run.owner), Value::Null, 200)
+        .await;
+    assert_eq!(catalog["items"].as_array().unwrap().len(), 1);
+    let catalog = fixture
+        .api("GET", "/communities", Some(&run.owner), Value::Null, 200)
+        .await;
+    assert_eq!(catalog["items"].as_array().unwrap().len(), 1);
+    fixture
+        .api(
+            "GET",
+            &format!("/communities/{}", thread.community_id),
+            Some(&run.owner),
+            Value::Null,
+            404,
+        )
+        .await;
+    let other_threads = fixture
+        .api(
+            "GET",
+            "/direct-threads",
+            Some(&run.member),
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(other_threads["items"], json!([]));
+
+    let url = endpoint(run.address);
+    let mut sender = Client::start(&url, &run.owner).unwrap();
+    let mut recipient = Client::start(&url, &run.reader).unwrap();
+    let mut other = Client::start(&url, &run.member).unwrap();
+    connected(&mut recipient, thread.id).await;
+    let denied = other.subscribe(thread.id, Some(0)).unwrap();
+    assert!(
+        matches!(response(&mut other, denied).await, Payload::RealtimeError(error) if error.code == "not_found")
+    );
+    let secret = sender
+        .create(thread.id, Uuid::new_v4(), "Private conversation".into())
+        .unwrap();
+    assert!(matches!(
+        response(&mut sender, secret).await,
+        Payload::TextAccepted(_)
+    ));
+    let delivered = until(&mut recipient, |event| {
+        matches!(event.payload, Some(Payload::TextCreated(_)))
+    })
+    .await;
+    assert!(
+        matches!(delivered.payload, Some(Payload::TextCreated(created))
+        if created.message.as_ref().is_some_and(|m| m.text == "Private conversation"))
+    );
+
+    let origin = format!("http://{}", run.address);
+    let control = Control::new(&origin).unwrap();
+    let png = sample_png();
+    let key = Uuid::new_v4();
+    let message = control
+        .upload_chat_file(&run.owner, thread.id, key, "diagram.png", png.clone())
+        .await
+        .unwrap();
+    assert_eq!(message.sequence, 2);
+    let attachment = message.attachment.as_deref().unwrap();
+    assert!(attachment.image);
+    assert_eq!(attachment.name, "diagram.png");
+    let retry = control
+        .upload_chat_file(&run.owner, thread.id, key, "diagram.png", png.clone())
+        .await
+        .unwrap();
+    assert_eq!(retry.id, message.id);
+    let changed = control
+        .upload_chat_file(
+            &run.owner,
+            thread.id,
+            key,
+            "diagram.png",
+            b"different".to_vec(),
+        )
+        .await;
+    assert!(matches!(
+        changed,
+        Err(relay_client_sdk::control::Error::Rejected { status: 409, .. })
+    ));
+    let delivered = until(&mut recipient, |event| {
+        matches!(&event.payload, Some(Payload::TextCreated(created))
+        if created.message.as_ref().is_some_and(|m| m.sequence == 2))
+    })
+    .await;
+    assert!(
+        matches!(delivered.payload, Some(Payload::TextCreated(created)) if created.message.as_ref() == Some(&message))
+    );
+    assert_eq!(
+        control
+            .download_chat_file(&run.reader, thread.id, 2, attachment)
+            .await
+            .unwrap(),
+        png
+    );
+    let mut corrupted_metadata = attachment.clone();
+    corrupted_metadata.sha256 = "f".repeat(64);
+    assert!(matches!(
+        control
+            .download_chat_file(&run.reader, thread.id, 2, &corrupted_metadata)
+            .await,
+        Err(relay_client_sdk::control::Error::Response)
+    ));
+    assert!(matches!(
+        control
+            .download_chat_file(&run.member, thread.id, 2, attachment)
+            .await,
+        Err(relay_client_sdk::control::Error::Rejected { status: 404, .. })
+    ));
+
+    let mut bad_url =
+        reqwest::Url::parse(&format!("{origin}/api/v1/text/{}/files", thread.id)).unwrap();
+    bad_url
+        .query_pairs_mut()
+        .append_pair("name", "bad.bin")
+        .append_pair("key", &Uuid::new_v4().to_string());
+    let invalid = reqwest::Client::new()
+        .post(bad_url)
+        .bearer_auth(&run.owner)
+        .header(CHAT_ATTACHMENT_DIGEST, "0".repeat(64))
+        .body(vec![3, 4, 5])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    let too_large = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/api/v1/text/{}/files?name=big.bin&key={}",
+            thread.id,
+            Uuid::new_v4()
+        ))
+        .header("authorization", format!("Bearer {}", run.owner))
+        .header(
+            "content-length",
+            (MAX_CHAT_ATTACHMENT_BYTES + 1).to_string(),
+        )
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let rejected = tower::ServiceExt::oneshot(fixture.public.clone(), too_large)
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 413);
+
+    let file = control
+        .upload_chat_file(
+            &run.owner,
+            run.room,
+            Uuid::new_v4(),
+            "notes.txt",
+            b"example file".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(!file.attachment.as_ref().unwrap().image);
+    assert_eq!(
+        control
+            .download_chat_file(
+                &run.member,
+                run.room,
+                1,
+                file.attachment.as_deref().unwrap()
+            )
+            .await
+            .unwrap(),
+        b"example file"
+    );
+    fixture
+        .api(
+            "DELETE",
+            &format!("/friends/{}", run.reader_id),
+            Some(&run.owner),
+            Value::Null,
+            204,
+        )
+        .await;
+    let denied = recipient.history(thread.id, None, 12).unwrap();
+    assert!(
+        matches!(response(&mut recipient, denied).await, Payload::RealtimeError(error) if error.code == "not_found")
+    );
+    assert!(matches!(
+        control
+            .download_chat_file(&run.reader, thread.id, 2, attachment)
+            .await,
+        Err(relay_client_sdk::control::Error::Rejected { status: 404, .. })
+    ));
+    let closed = fixture
+        .api(
+            "GET",
+            "/direct-threads",
+            Some(&run.reader),
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(closed["items"], json!([]));
+}
+
+fn sample_png() -> Vec<u8> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==").unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
 async fn replies_edits_and_search_preserve_identity_order_and_channel_access() {
     let run = Run::new().await;
     let fixture = &run.fixture;
