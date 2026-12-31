@@ -342,13 +342,13 @@ mod tests {
 
     #[test]
     fn matching_device_names_still_select_the_saved_endpoint() {
-        let devices =
-            ["wasapi:first", "wasapi:second"].map(|id| relay_media_server::devices::AudioDevice {
-                id: id.parse().unwrap(),
-                name: "USB headset".into(),
-                input: true,
-                output: false,
-            });
+        let host = cpal::ALL_HOSTS[0];
+        let devices = ["first", "second"].map(|id| relay_media_server::devices::AudioDevice {
+            id: cpal::DeviceId(host, id.into()),
+            name: "USB headset".into(),
+            input: true,
+            output: false,
+        });
         let value = device_label(&devices[1]);
         let (list, selected) = routes(&devices, true, &value);
         assert_eq!(selected.value, value);

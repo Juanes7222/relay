@@ -4277,6 +4277,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "cpal",
  "directories",
  "flate2",
  "futures-util",

@@ -24,7 +24,7 @@ See the [identity performance report](identity-performance.md) for the release b
 
 ## Configure the server origin
 
-Set the GitHub Actions environment variable `RELAY_DESKTOP_SERVER_URL` in `desktop-release` to include a default origin in the installer. Use a public HTTPS origin such as `https://relay.example.com`. The installer writes `relay-server-url.txt` beside the executable. Upgrades preserve a server address already set for that installation.
+Set the GitHub Actions environment variable `RELAY_DESKTOP_SERVER_URL` in `desktop-release` to publish an installer and standalone executable configured for the same server. Use a public HTTPS origin such as `https://relay.example.com`. The release workflow embeds the origin in the executable and includes it in `relay-server-url.txt` in the installer. Upgrades preserve the existing file. The embedded origin takes precedence at launch unless the process environment overrides it.
 
 Operators can provision a generic installer for a specific server from PowerShell.
 
