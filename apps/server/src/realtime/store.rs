@@ -1,4 +1,4 @@
-use relay_protocol::v1::TextMessage;
+use relay_protocol::v1::{TextMessage, TextReply};
 use serde_json::{Value, json};
 use sqlx::{FromRow, PgConnection, PgPool, Row};
 use uuid::Uuid;
@@ -20,10 +20,23 @@ pub(super) struct StoredText {
     author_username: String,
     body: String,
     created_at_ms: i64,
+    revision: i64,
+    reply_to: Option<i64>,
+    reply_author: Option<String>,
+    reply_excerpt: Option<String>,
+    command_result: bool,
 }
 
 impl StoredText {
     pub(super) fn wire(self, channel: Uuid) -> TextMessage {
+        let reply = self
+            .reply_to
+            .zip(self.reply_author.zip(self.reply_excerpt))
+            .map(|(sequence, (author_username, excerpt))| TextReply {
+                sequence: sequence as u64,
+                author_username,
+                excerpt,
+            });
         TextMessage {
             id: self.id.to_string(),
             channel_id: channel.to_string(),
@@ -32,6 +45,9 @@ impl StoredText {
             author_username: self.author_username,
             text: self.body,
             created_at_ms: self.created_at_ms,
+            reply,
+            revision: (self.revision > 0).then_some(self.revision as u64),
+            command_result: self.command_result,
         }
     }
 }
@@ -86,6 +102,17 @@ macro_rules! channel_scope {
         )
     };
 }
+pub(super) use channel_scope;
+
+macro_rules! message_columns {
+    () => {
+        "t.id, t.sequence, t.author_id, u.username AS author_username, t.body,
+         floor(extract(epoch FROM t.created_at) * 1000)::bigint AS created_at_ms,
+         t.revision, t.reply_to, t.reply_author, t.reply_excerpt,
+         t.slash_invocation IS NOT NULL AS command_result"
+    };
+}
+pub(super) use message_columns;
 
 pub(super) async fn head(pool: &PgPool, actor: &Actor, channel: Uuid) -> Result<i64> {
     sqlx::query_scalar(concat!(
@@ -101,25 +128,29 @@ pub(super) async fn head(pool: &PgPool, actor: &Actor, channel: Uuid) -> Result<
     .ok_or(ApiError::NotFound)
 }
 
+type TextReceipts = Vec<std::result::Result<StoredText, &'static str>>;
+
 pub(super) async fn append(
     pool: &PgPool,
     actor: &Actor,
     channel: Uuid,
     posts: &mut [super::batch::Post],
-) -> Result<(Vec<Option<StoredText>>, bool)> {
+) -> Result<(TextReceipts, bool)> {
     let (keys, bodies): (Vec<_>, Vec<_>) = posts
         .iter()
         .map(|post| (post.key, post.body.as_str()))
         .unzip();
+    let replies = posts.iter().map(|post| post.reply_to).collect::<Vec<_>>();
     // Drain the statement through commit before publishing any acknowledgements.
     let rows = sqlx::query(
-        "SELECT * FROM relay.append_text($1, $2, $3, $4, $5) WITH ORDINALITY ORDER BY ordinality",
+        "SELECT * FROM relay.append_text_replies($1, $2, $3, $4, $5, $6) WITH ORDINALITY ORDER BY ordinality",
     )
     .bind(channel)
     .bind(actor.session_id)
     .bind(actor.user_id)
     .bind(keys)
     .bind(bodies)
+    .bind(replies)
     .fetch_all(pool)
     .await?;
     if rows.is_empty() {
@@ -132,16 +163,29 @@ pub(super) async fn append(
     let mut inserted = false;
     let mut receipts = Vec::with_capacity(rows.len());
     for (row, post) in rows.into_iter().zip(posts) {
-        inserted |= row.try_get::<bool, _>("inserted")?;
-        let message = match row.try_get::<Option<Uuid>, _>("message_id")? {
-            None => None,
-            Some(id) => Some(StoredText {
-                id,
+        let new: bool = row.try_get("inserted")?;
+        inserted |= new;
+        let error: Option<String> = row.try_get("error_code")?;
+        let message = match error.as_deref() {
+            Some("invalid_reply") => Err("invalid_reply"),
+            Some("idempotency_conflict") => Err("idempotency_conflict"),
+            Some(_) => return Err(ApiError::Internal),
+            None => Ok(StoredText {
+                id: row.try_get("message_id")?,
                 sequence: row.try_get("message_sequence")?,
                 author_id: actor.user_id,
                 author_username: row.try_get("author_username")?,
-                body: std::mem::take(&mut post.body),
+                body: if new {
+                    std::mem::take(&mut post.body)
+                } else {
+                    row.try_get("body")?
+                },
                 created_at_ms: row.try_get("created_at_ms")?,
+                revision: row.try_get("revision")?,
+                reply_to: row.try_get("reply_to")?,
+                reply_author: row.try_get("reply_author")?,
+                reply_excerpt: row.try_get("reply_excerpt")?,
+                command_result: false,
             }),
         };
         receipts.push(message);
@@ -162,13 +206,18 @@ async fn receipt(
     channel: Uuid,
     key: Uuid,
 ) -> Result<Option<Receipt>> {
-    Ok(sqlx::query_as(
-        "SELECT t.id, t.sequence, t.author_id, u.username AS author_username, t.body, t.slash_invocation,
-                floor(extract(epoch FROM t.created_at) * 1000)::bigint AS created_at_ms
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        message_columns!(),
+        ", t.slash_invocation
          FROM relay.text_messages t JOIN relay.users u ON u.id = t.author_id
          WHERE t.author_id = $1 AND t.client_message_id = $2 AND t.channel_id = $3",
-    )
-    .bind(user).bind(key).bind(channel).fetch_optional(connection).await?)
+    ))
+    .bind(user)
+    .bind(key)
+    .bind(channel)
+    .fetch_optional(connection)
+    .await?)
 }
 
 pub(super) async fn create_slash(
@@ -215,7 +264,8 @@ pub(super) async fn create_slash(
          SELECT $1, coalesce(max(sequence), 0) + 1, $2, $3, $4, $5 FROM relay.text_messages WHERE channel_id = $1
          ON CONFLICT (author_id, client_message_id) DO NOTHING
          RETURNING id, sequence, author_id, (SELECT username FROM relay.users WHERE id = $2) AS author_username,
-                   body, floor(extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms",
+                   body, floor(extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms,
+                   revision, reply_to, reply_author, reply_excerpt, true AS command_result",
     ).bind(channel).bind(actor.user_id).bind(key).bind(&body).bind(&invocation)
         .fetch_optional(&mut *tx).await?;
     if let Some(message) = inserted {
@@ -247,8 +297,7 @@ macro_rules! read_page {
                 ) END AS online
              FROM (", channel_scope!("FOR SHARE OF c, m, s"), ") allowed
              LEFT JOIN LATERAL (
-                 SELECT t.id, t.sequence, t.author_id, u.username AS author_username, t.body,
-                        floor(extract(epoch FROM t.created_at) * 1000)::bigint AS created_at_ms
+                 SELECT ", message_columns!(), "
                  FROM relay.text_messages t JOIN relay.users u ON u.id = t.author_id
                  WHERE t.channel_id = allowed.id AND t.sequence ", $range, " $5
                  ORDER BY t.sequence ", $order, " LIMIT $6

@@ -23,7 +23,7 @@ pub enum Command {
 #[derive(Clone)]
 pub enum Event {
     Status(Status),
-    Protocol(Envelope),
+    Protocol(Box<Envelope>),
     Submitted { key: Uuid, request: Uuid },
     Deferred { key: Uuid },
     SlashSubmitted { key: Uuid, request: Option<Uuid> },
@@ -70,7 +70,7 @@ async fn run(
     loop {
         let action = tokio::select! {
             event = client.recv() => match event {
-                Some(event) => Some(Event::Protocol(event)),
+                Some(event) => Some(Event::Protocol(Box::new(event))),
                 None => break,
             },
             changed = status.changed() => {
@@ -88,7 +88,7 @@ async fn run(
                     client.history(channel, Some(before), 12).err().map(|_| Event::CommandFailed)
                 }
                 Some(Command::Send(message)) => {
-                    Some(match client.create(message.channel, message.key, message.body) {
+                    Some(match client.create_reply(message.channel, message.key, message.body, message.reply_to) {
                         Ok(request) => Event::Submitted { key: message.key, request },
                         Err(_) => Event::Deferred { key: message.key },
                     })

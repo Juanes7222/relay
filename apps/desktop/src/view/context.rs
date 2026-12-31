@@ -142,11 +142,15 @@ fn menu(app: &App, target: MenuTarget) -> Option<(View<'static>, f32)> {
     let mut extra = 0.;
     match target {
         MenuTarget::Message(seq) => {
-            let line = app.chat.lines.get(&seq)?;
+            let line = app.text_line(seq)?;
             let username = app
                 .member(&line.author_id)
                 .map_or(&line.author, |m| &m.username);
             items.push(item(COPY, "Copy message", Message::Copy(line.body.clone())));
+            items.push(item(AUDIO_LINES, "Reply", Message::ReplyTo(seq)));
+            if app.can_edit_text(line) {
+                items.push(item(PENCIL, "Edit message", Message::EditText(seq)));
+            }
             items.push(item(
                 USER_ROUND,
                 "Copy username",

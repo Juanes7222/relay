@@ -143,14 +143,32 @@ impl Client {
 
     /// Reuse the same key and text when retrying an operation from persistent client storage.
     pub fn create(&self, channel: Uuid, key: Uuid, text: String) -> Result<Uuid, SubmitError> {
+        self.create_reply(channel, key, text, None)
+    }
+
+    pub fn create_reply(
+        &self,
+        channel: Uuid,
+        key: Uuid,
+        text: String,
+        reply_to: Option<u64>,
+    ) -> Result<Uuid, SubmitError> {
         if text.len() > MAX_TEXT_BYTES {
             return Err(SubmitError::TextTooLarge);
         }
-        self.submit(Payload::CreateText(CreateText {
+        let message = CreateText {
             channel_id: channel.to_string(),
             client_message_id: key.to_string(),
             text,
-        }))
+        };
+        self.submit(if let Some(reply_to) = reply_to {
+            Payload::CreateTextReply(relay_protocol::v1::CreateTextReply {
+                message: Some(message),
+                reply_to,
+            })
+        } else {
+            Payload::CreateText(message)
+        })
     }
 
     /// Submit a slash command from the channel's catalog. Retry with the same key and argument.

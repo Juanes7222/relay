@@ -1,6 +1,7 @@
 mod activity;
 mod batch;
 mod hub;
+mod messages;
 mod store;
 
 pub(crate) use hub::Hub;
@@ -42,6 +43,7 @@ pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/realtime", get(upgrade))
         .route("/text/activity", axum::routing::post(activity::sync))
+        .merge(messages::routes())
 }
 
 async fn upgrade(State(app): State<App>, actor: Actor, ws: WebSocketUpgrade) -> Result<Response> {
@@ -182,7 +184,7 @@ async fn run(
                             send_error(socket, "", "invalid_envelope", true, None).await?;
                             break;
                         }
-                        let reply = if let Some(Payload::CreateText(input)) = request.payload {
+                        let reply = if let Some(input @ (Payload::CreateText(_) | Payload::CreateTextReply(_))) = request.payload {
                             match batch::Post::parse(request.message_id.clone(), input) {
                                 Ok(post) => {
                                     client.publish_batch(socket, post, &mut rate, &mut pending_frame).await?;

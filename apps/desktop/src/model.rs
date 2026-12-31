@@ -29,6 +29,7 @@ pub(crate) mod federation;
 pub(crate) mod identity;
 #[cfg(test)]
 mod login_tests;
+pub(crate) mod message_tools;
 pub(crate) mod player;
 #[cfg(test)]
 mod settings_tests;
@@ -81,6 +82,29 @@ pub enum Message {
     Find,
     Latest,
     Search(String),
+    SearchHistory(bool),
+    SearchResults(u64, u64, Result<relay_protocol::control::TextPage, Error>),
+    ReplyTo(u64),
+    EditText(u64),
+    FinishTextEdit(
+        u64,
+        Uuid,
+        Uuid,
+        Result<relay_protocol::v1::TextMessage, Error>,
+    ),
+    CancelComposerAction,
+    JumpToText(u64),
+    TextContextLoaded(
+        u64,
+        u64,
+        u64,
+        Result<relay_protocol::control::TextPage, Error>,
+    ),
+    TextRevisionsLoaded(
+        u64,
+        Uuid,
+        Result<Vec<relay_protocol::v1::TextMessage>, Error>,
+    ),
     Dismiss,
     Diagnostics,
     ConnectionDetails,
@@ -338,6 +362,7 @@ pub enum ChatRow {
 
 #[derive(Default)]
 pub struct Chat {
+    pub tools: message_tools::State,
     pub lines: BTreeMap<u64, Line>,
     pub pending: Vec<Pending>,
     requests: HashMap<String, Uuid>,
@@ -961,8 +986,8 @@ impl App {
                 return self.update(*action);
             }
             Message::FindAuthor(author) => {
-                self.search = Some(format!("from:{author}"));
-                return self.update(Message::Find);
+                self.set_text_query(format!("from:{author}"));
+                return self.search_history(false);
             }
             Message::Boot(result) => {
                 self.initializing = false;
@@ -1127,8 +1152,34 @@ impl App {
                 self.search.get_or_insert_with(String::new);
                 return iced::widget::operation::focus(iced::widget::Id::new("chat-search"));
             }
-            Message::Search(value) => self.search = Some(value),
+            Message::Search(value) => self.set_text_query(value),
+            Message::SearchHistory(more) => return self.search_history(more),
+            Message::SearchResults(generation, request, result)
+                if generation == self.generation =>
+            {
+                self.finish_search(request, result);
+            }
+            Message::ReplyTo(sequence) => return self.reply_to(sequence),
+            Message::EditText(sequence) => return self.start_text_edit(sequence),
+            Message::FinishTextEdit(generation, channel, edit, result)
+                if generation == self.generation =>
+            {
+                return self.finish_text_edit(channel, edit, result);
+            }
+            Message::CancelComposerAction => self.cancel_composer_action(),
+            Message::JumpToText(sequence) => return self.open_message_context(sequence),
+            Message::TextContextLoaded(generation, request, sequence, result)
+                if generation == self.generation =>
+            {
+                return self.finish_context(request, sequence, result);
+            }
+            Message::TextRevisionsLoaded(generation, channel, result)
+                if generation == self.generation =>
+            {
+                return self.finish_message_revisions(channel, result);
+            }
             Message::Latest => {
+                self.chat.tools.context = None;
                 self.chat.follows_live = true;
                 return scroll_bottom();
             }
@@ -1240,7 +1291,7 @@ impl App {
                 match result {
                     Ok(timeline) => {
                         for line in timeline.items {
-                            self.chat.lines.insert(line.sequence, line);
+                            self.insert(line, false);
                         }
                         self.chat_select(Some((channel, timeline.cursor)));
                     }
@@ -1273,6 +1324,15 @@ impl App {
                 self.slash_connection_ended();
             }
             Message::Compose(value) => {
+                if self
+                    .chat
+                    .tools
+                    .editing
+                    .as_ref()
+                    .is_some_and(|edit| edit.saving)
+                {
+                    return Task::none();
+                }
                 if value.len() <= MAX_TEXT_BYTES {
                     let entered_slash = slash::input(&self.chat.compose).is_none()
                         && slash::input(&value).is_some();
@@ -1297,7 +1357,7 @@ impl App {
                         }
                         self.chat.pending.push(pending);
                         self.flush_pending();
-                        if visible {
+                        if visible && self.chat.tools.context.is_none() {
                             self.chat.follows_live = true;
                             return scroll_bottom();
                         }
@@ -1305,6 +1365,15 @@ impl App {
                     Err(error) => {
                         if self.channel == Some(pending.channel) && self.chat.compose.is_empty() {
                             self.chat.compose = pending.body;
+                            if let Some(sequence) = pending.reply_to {
+                                self.chat.tools.reply = self.text_line(sequence).map(|line| {
+                                    relay_protocol::v1::TextReply {
+                                        sequence,
+                                        author_username: line.author.clone(),
+                                        excerpt: line.body.chars().take(160).collect(),
+                                    }
+                                });
+                            }
                             if self.chat.compose.starts_with('/') {
                                 self.chat.compose.insert(0, '/');
                             }
@@ -1333,7 +1402,11 @@ impl App {
                     self.chat_send(conversation::Command::Older(channel, before));
                 }
             }
-            Message::Scrolled(follows) if self.search.is_none() => self.chat.follows_live = follows,
+            Message::Scrolled(follows)
+                if self.search.is_none() && self.chat.tools.context.is_none() =>
+            {
+                self.chat.follows_live = follows
+            }
             Message::Join(channel) => return self.join(channel, call::Mode::Group),
             Message::JoinDirect(channel) => return self.join(channel, call::Mode::Direct),
             Message::Leave => self.end_call(),
@@ -1646,15 +1719,16 @@ impl App {
                     return Task::batch([federation, self.verify()]);
                 }
                 let activity = self.poll_text_activity();
+                let revisions = self.poll_message_revisions();
                 if self
                     .account
                     .as_ref()
                     .is_some_and(|account| account.verified)
                     && Instant::now() >= self.next_sync
                 {
-                    return Task::batch([federation, activity, self.refresh_catalog()]);
+                    return Task::batch([federation, activity, revisions, self.refresh_catalog()]);
                 }
-                return Task::batch([federation, activity]);
+                return Task::batch([federation, activity, revisions]);
             }
             _ => {}
         }
@@ -2023,7 +2097,8 @@ impl App {
 
     fn close_search(&mut self) -> Task<Message> {
         self.search = None;
-        self.chat.follows_live = true;
+        self.chat.tools.clear_search();
+        self.chat.follows_live = self.chat.tools.context.is_none();
         Task::batch([
             iced::widget::operation::focus(iced::widget::Id::new("composer")),
             scroll_bottom(),
@@ -2035,6 +2110,8 @@ impl App {
         self.show_communities = false;
         self.confirmation = None;
         self.search = None;
+        self.chat.tools.clear_search();
+        self.chat.follows_live |= self.chat.tools.context.take().is_some();
         self.pane = Pane::Chat;
         if self.channel == channel {
             return if self.chat.follows_live {
@@ -2043,6 +2120,7 @@ impl App {
                 Task::none()
             };
         }
+        self.cancel_composer_action();
         if let Some(previous) = self.channel
             && self.has_channel(previous)
             && !self.chat.compose.is_empty()
@@ -2099,6 +2177,9 @@ impl App {
         if self.chat.saving {
             return Task::none();
         }
+        if self.chat.tools.editing.is_some() {
+            return self.save_text_edit();
+        }
         let Some((channel, store, account)) = self
             .channel
             .zip(self.store.clone())
@@ -2110,7 +2191,7 @@ impl App {
         if account.catalog.channel(channel).is_none() || self.chat.compose.trim().is_empty() {
             return Task::none();
         }
-        if slash::input(&self.chat.compose).is_some() {
+        if self.chat.tools.reply.is_none() && slash::input(&self.chat.compose).is_some() {
             return self.invoke_slash(channel);
         }
         let mut body = std::mem::take(&mut self.chat.compose);
@@ -2121,6 +2202,7 @@ impl App {
             key: Uuid::new_v4(),
             channel,
             body,
+            reply_to: self.chat.tools.reply.take().map(|quote| quote.sequence),
             failed: false,
         };
         let scope = account.profile.scope();
@@ -2215,7 +2297,7 @@ impl App {
                     Task::none()
                 }
             }
-            conversation::Event::Protocol(event) => self.envelope(event),
+            conversation::Event::Protocol(event) => self.envelope(*event),
             conversation::Event::Submitted { key, request } => {
                 self.chat.requests.insert(request.to_string(), key);
                 Task::none()
@@ -2450,6 +2532,14 @@ impl App {
     }
 
     fn insert(&mut self, line: Line, older: bool) {
+        if self
+            .chat
+            .lines
+            .get(&line.sequence)
+            .is_some_and(|current| current.revision > line.revision)
+        {
+            return;
+        }
         self.chat.lines.insert(line.sequence, line);
         while self.chat.lines.len() > MAX_VISIBLE {
             if older {
@@ -3410,6 +3500,9 @@ mod tests {
             author: "Theo".into(),
             body: "Good evening".into(),
             unix_ms: 0,
+            revision: 0,
+            reply: None,
+            command_result: false,
         };
         app.insert(line(1), false);
         app.insert_live(line(2), false);
@@ -3436,6 +3529,7 @@ mod tests {
             channel,
             key,
             body: "Hello".into(),
+            reply_to: None,
             failed: false,
         };
         drop(app.update(Message::Queued(app.generation, pending, Ok(()))));
@@ -3451,6 +3545,9 @@ mod tests {
                 author_id: "1".into(),
                 author: "Mira".into(),
                 unix_ms: 0,
+                revision: 0,
+                reply: None,
+                command_result: false,
             },
             false,
         );
@@ -3487,6 +3584,7 @@ mod tests {
             channel: Uuid::new_v4(),
             key: Uuid::new_v4(),
             body: "Hello".into(),
+            reply_to: None,
             failed: false,
         };
         drop(app.update(Message::Queued(app.generation, pending, Ok(()))));

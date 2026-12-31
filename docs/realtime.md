@@ -21,6 +21,7 @@ Upgrade `GET /api/v1/realtime` using the same bearer session as the REST API. Th
 | `SubscribeText` | Returns `TextSubscription` with the starting cursor. Omit `after` to start live at the current head, use zero to replay from the beginning, or resume with the last applied sequence. |
 | `UnsubscribeText` | Returns an inactive `TextSubscription`. This ends both message and presence delivery for the channel. |
 | `CreateText` | Returns `TextAccepted` only after PostgreSQL commits. Send a UUID `client_message_id`, the channel ID, and up to 4,096 UTF-8 bytes of nonblank text. An identical retry returns the original message. A different body or channel with the same key returns `idempotency_conflict`. |
+| `CreateTextReply` | Uses the same acknowledgement and retry rules and adds the sequence of a message in the same channel. Reusing an identifier with a different reply target conflicts. |
 | `ReadTextHistory` | Returns `TextHistory` in newest-first order. The optional `before` cursor is exclusive. Pass `next_before` to fetch the next page. Pages cap at 12 messages. |
 
 `TextCreated` events arrive oldest first within each subscribed channel. The envelope ID is the stable message UUID and the envelope cursor is the decimal channel sequence. Live events and history contain the same message identifiers. Merge them by channel and sequence or by message ID. An acknowledgment confirms one send. Advance the live cursor only after applying an ordered event. `TextPresence` carries a full snapshot of unique user IDs with active, authorized subscriptions to that channel. A final disconnect removes the user's presence. Multiple sockets for a user count once.
@@ -52,6 +53,16 @@ The [desktop client](desktop.md) persists its own history, cursors and plain-tex
 The authenticated `POST /api/v1/text/activity` endpoint accepts up to 64 distinct text channel IDs in objects with `channel_id` and an optional `read_through` sequence. It returns channel heads, read positions, unread and mention counts, and the newest unread sequence of each type. The query filters channels by current membership and role. The server clamps proposed read positions to the current channel head and advances them monotonically per account. The counts exclude the reader's own messages and are capped at 100. The desktop displays that value as 99+.
 
 The desktop polls the activity endpoint in bounded batches while signed in. The active chat still receives messages over its existing WebSocket subscription. Mention targets resolve to eligible account IDs when a plain-text message commits. Exact usernames are case insensitive. Repeated occurrences count once per message. The initial migration indexes mentions in new messages and starts without existing read positions. Older messages can therefore appear as unread until opened or marked read. This endpoint uses JSON and leaves the existing Protobuf envelopes intact.
+
+## Replies, editing and search
+
+Replies and edited messages use additional fields on `TextMessage`. A reply holds the original sequence and a short excerpt from the time of sending. A new command carries the reply target so an older server rejects a reply explicitly. Channels, subscriptions and message sequences remain compatible with the earlier client.
+
+- `PUT /api/v1/text/{channel}/messages/{sequence}` saves a plain message from its original author given the current revision and replacement text. The server rejects stale changes with `text_edit_conflict`. Edit revisions do not advance the delivery cursor or trigger new unread counts and mention notifications.
+- `POST /api/v1/text/{channel}/revisions` accepts up to 160 sequence and revision pairs. It returns up to twelve newer versions of those messages. The desktop reconciles the displayed history periodically and preserves newer versions across delayed responses.
+- `POST /api/v1/text/{channel}/search` accepts a text query, optional exact author username and exclusive `before` sequence. PostgreSQL indexes words and matches quoted phrases. Responses contain up to twelve newest-first results and the next cursor. `GET /api/v1/text/{channel}/context/{sequence}` loads the original message and nearby preceding history.
+
+Deploy the server migrations before shipping the new desktop. See the [decision record](adr/0018-text-message-history.md) for the synchronization design.
 
 ## Verify
 

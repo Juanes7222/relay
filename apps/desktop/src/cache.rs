@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use relay_client_sdk::control::{Channel, Community, Session, User};
-use relay_protocol::v1::TextMessage;
+use relay_protocol::v1::{TextMessage, TextReply};
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
@@ -78,6 +78,12 @@ pub struct Line {
     pub author: String,
     pub body: String,
     pub unix_ms: i64,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub reply: Option<TextReply>,
+    #[serde(default)]
+    pub command_result: bool,
 }
 
 impl From<TextMessage> for Line {
@@ -89,6 +95,9 @@ impl From<TextMessage> for Line {
             author: value.author_username,
             body: value.text,
             unix_ms: value.created_at_ms,
+            revision: value.revision.unwrap_or_default(),
+            reply: value.reply,
+            command_result: value.command_result,
         }
     }
 }
@@ -98,6 +107,7 @@ pub struct Pending {
     pub key: Uuid,
     pub channel: Uuid,
     pub body: String,
+    pub reply_to: Option<u64>,
     pub failed: bool,
 }
 
@@ -290,7 +300,11 @@ impl SettingsStore {
                     .push_bind(data);
             });
             inserted |= query
-                .push(" ON CONFLICT DO NOTHING")
+                .push(
+                    " ON CONFLICT DO UPDATE SET data=excluded.data
+                      WHERE coalesce(json_extract(excluded.data, '$.revision'), 0)
+                          > coalesce(json_extract(cached_text.data, '$.revision'), 0)",
+                )
                 .build()
                 .execute(&mut *tx)
                 .await?
@@ -325,14 +339,16 @@ impl SettingsStore {
 
     pub async fn enqueue(&self, scope: &Scope, pending: &Pending) -> Result<()> {
         let result = sqlx::query(
-            "INSERT INTO outgoing_text SELECT ?1, ?2, ?3, ?4, ?5, 0 WHERE
-            (SELECT count(*) FROM outgoing_text WHERE origin=?1 AND account=?2) < ?6",
+            "INSERT INTO outgoing_text (origin, account, channel, key, body, reply_to)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE
+             (SELECT count(*) FROM outgoing_text WHERE origin=?1 AND account=?2) < ?7",
         )
         .bind(&scope.origin)
         .bind(scope.account.to_string())
         .bind(pending.channel.to_string())
         .bind(pending.key.to_string())
         .bind(&pending.body)
+        .bind(pending.reply_to.map(i64::try_from).transpose()?)
         .bind(OUTGOING_LIMIT)
         .execute(&self.0)
         .await?;
@@ -344,17 +360,18 @@ impl SettingsStore {
     }
 
     pub async fn pending(&self, scope: &Scope) -> Result<Vec<Pending>> {
-        let entries: Vec<(String, String, String, bool)> = sqlx::query_as(
-            "SELECT key,channel,body,failed FROM outgoing_text WHERE origin=? AND account=? ORDER BY rowid",
+        let entries: Vec<(String, String, String, bool, Option<i64>)> = sqlx::query_as(
+            "SELECT key,channel,body,failed,reply_to FROM outgoing_text WHERE origin=? AND account=? ORDER BY rowid",
         ).bind(&scope.origin).bind(scope.account.to_string()).fetch_all(&self.0).await?;
         entries
             .into_iter()
-            .map(|(key, channel, body, failed)| {
+            .map(|(key, channel, body, failed, reply_to)| {
                 Ok(Pending {
                     key: key.parse()?,
                     channel: channel.parse()?,
                     body,
                     failed,
+                    reply_to: reply_to.map(u64::try_from).transpose()?,
                 })
             })
             .collect()
@@ -436,6 +453,9 @@ mod tests {
             author: "sample".into(),
             body: "Local test message".into(),
             unix_ms: 0,
+            revision: 0,
+            reply: None,
+            command_result: false,
         }
     }
 
@@ -473,6 +493,7 @@ mod tests {
             key: Uuid::new_v4(),
             channel,
             body: "Queued while disconnected".into(),
+            reply_to: Some(1),
             failed: false,
         };
         let store = SettingsStore::open_in(dir.path()).await.unwrap();
@@ -481,6 +502,7 @@ mod tests {
         store.0.close().await;
         let store = SettingsStore::open_in(dir.path()).await.unwrap();
         assert_eq!(store.pending(&first).await.unwrap()[0].key, pending.key);
+        assert_eq!(store.pending(&first).await.unwrap()[0].reply_to, Some(1));
         assert!(
             store
                 .record(
@@ -522,6 +544,35 @@ mod tests {
         assert_eq!(store.pending(&second).await.unwrap()[0].key, pending.key);
         store.purge(&first).await.unwrap();
         assert_eq!(store.pending(&second).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_older_history_page_cannot_overwrite_an_edited_message_in_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope();
+        let channel = Uuid::new_v4();
+        let store = SettingsStore::open_in(dir.path()).await.unwrap();
+        let original = line(1);
+        let mut edited = original.clone();
+        edited.revision = 1;
+        edited.body = "Edited".into();
+        store
+            .record(&scope, channel, vec![original.clone()], Some(1), None)
+            .await
+            .unwrap();
+        store
+            .record(&scope, channel, vec![edited], None, None)
+            .await
+            .unwrap();
+        store
+            .record(&scope, channel, vec![original], Some(1), None)
+            .await
+            .unwrap();
+        let timeline = store.timeline(&scope, channel).await.unwrap();
+        assert_eq!(timeline.items.len(), 1);
+        assert_eq!(timeline.items[0].body, "Edited");
+        assert_eq!(timeline.items[0].revision, 1);
+        assert_eq!(timeline.cursor, Some(1));
     }
 
     #[tokio::test]
@@ -593,6 +644,7 @@ mod tests {
             key: Uuid::new_v4(),
             channel,
             body: "Pending message".into(),
+            reply_to: None,
             failed: false,
         };
         store.enqueue(&first, &pending).await.unwrap();

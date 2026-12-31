@@ -17,26 +17,40 @@ pub(super) struct Post {
     channel: Uuid,
     pub(super) key: Uuid,
     pub(super) body: String,
+    pub(super) reply_to: Option<i64>,
+}
+
+pub(super) fn validate_text(body: &str) -> Result<()> {
+    if body.len() > MAX_TEXT_BYTES
+        || body.trim().is_empty()
+        || body
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+    {
+        return Err(ApiError::Invalid("invalid_text"));
+    }
+    Ok(())
 }
 
 impl Post {
-    pub(super) fn parse(id: String, input: relay_protocol::v1::CreateText) -> Result<Self> {
+    pub(super) fn parse(id: String, payload: Payload) -> Result<Self> {
+        let (input, reply_to) = match payload {
+            Payload::CreateText(input) => (input, None),
+            Payload::CreateTextReply(reply) => (
+                reply.message.ok_or(ApiError::Invalid("invalid_reply"))?,
+                Some(super::cursor(reply.reply_to)?),
+            ),
+            _ => return Err(ApiError::Invalid("unsupported_command")),
+        };
         let channel = uuid(&input.channel_id)?;
         let key = uuid(&input.client_message_id)?;
-        if input.text.len() > MAX_TEXT_BYTES
-            || input.text.trim().is_empty()
-            || input
-                .text
-                .chars()
-                .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
-        {
-            return Err(ApiError::Invalid("invalid_text"));
-        }
+        validate_text(&input.text)?;
         Ok(Self {
             request: id,
             channel,
             key,
             body: input.text,
+            reply_to,
         })
     }
 
@@ -48,10 +62,7 @@ impl Post {
         if request.protocol_major != PROTOCOL_MAJOR || !valid_request_id(&request.message_id) {
             return None;
         }
-        let Payload::CreateText(input) = request.payload? else {
-            return None;
-        };
-        let post = Self::parse(request.message_id, input).ok()?;
+        let post = Self::parse(request.message_id, request.payload?).ok()?;
         (post.channel == channel).then_some(post)
     }
 }
@@ -109,14 +120,15 @@ impl Client {
             "realtime text committed"
         );
         for (post, receipt) in posts.into_iter().zip(receipts) {
-            if let Some(receipt) = receipt {
-                let payload = Payload::TextAccepted(TextAccepted {
-                    client_message_id: post.key.to_string(),
-                    message: Some(receipt.wire(channel)),
-                });
-                send(socket, &post.request, None, payload).await?;
-            } else {
-                send_error(socket, &post.request, "idempotency_conflict", false, None).await?;
+            match receipt {
+                Ok(receipt) => {
+                    let payload = Payload::TextAccepted(TextAccepted {
+                        client_message_id: post.key.to_string(),
+                        message: Some(receipt.wire(channel)),
+                    });
+                    send(socket, &post.request, None, payload).await?;
+                }
+                Err(code) => send_error(socket, &post.request, code, false, None).await?,
             }
         }
         Ok(())

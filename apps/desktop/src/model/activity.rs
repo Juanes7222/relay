@@ -142,6 +142,7 @@ impl App {
                 && !self.minimized
                 && self.pane == Pane::Chat
                 && self.search.is_none()
+                && self.chat.tools.context.is_none()
                 && self.chat.loaded_history
                 && self.chat.follows_live
         })
@@ -370,6 +371,9 @@ mod tests {
                 sequence: 3,
                 body: "new message".into(),
                 unix_ms: 0,
+                revision: 0,
+                reply: None,
+                command_result: false,
             },
         );
         app.activity.apply(row(room, 3, 2, 3));

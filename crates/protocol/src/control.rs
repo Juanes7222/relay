@@ -5,6 +5,29 @@ use uuid::Uuid;
 
 pub const MAX_ACTIVITY_CHANNELS: usize = 64;
 pub const ACTIVITY_COUNT_LIMIT: u32 = 100;
+pub const MAX_TEXT_SEARCH_BYTES: usize = 256;
+pub const MAX_TEXT_REVISIONS: usize = 160;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextSearch {
+    pub query: String,
+    pub author: Option<String>,
+    pub before: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextEdit {
+    pub text: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TextPage {
+    pub messages: Vec<crate::v1::TextMessage>,
+    pub next_before: Option<u64>,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

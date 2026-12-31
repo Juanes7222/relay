@@ -81,6 +81,9 @@ fn room(count: usize) -> App {
                     author: label,
                     body: "See you in the voice room.".into(),
                     unix_ms: 1_800_000_000_000,
+                    revision: 0,
+                    reply: None,
+                    command_result: false,
                 },
             );
         }

@@ -49,6 +49,7 @@ pub(super) fn preview(app: &App, id: &str, name: &str, face: View<'static>) -> V
         false,
         Some(byline.into()),
         false,
+        None,
     )
 }
 
@@ -59,6 +60,7 @@ fn message_group<'a>(
     own: bool,
     byline: Option<View<'a>>,
     failed: bool,
+    reply: Option<&relay_protocol::v1::TextReply>,
 ) -> View<'a> {
     let grouped = byline.is_none();
     let mentioned = !own
@@ -102,6 +104,24 @@ fn message_group<'a>(
     });
     if let Some(header) = byline {
         group = group.push(container(header).padding([0, 3]));
+    }
+    if let Some(reply) = reply {
+        group = group.push(
+            container(
+                command(
+                    format!(
+                        "{} · {}",
+                        reply.author_username,
+                        reply.excerpt.replace(['\n', '\t'], " ")
+                    ),
+                    Message::JumpToText(reply.sequence),
+                )
+                .width(Fill)
+                .clip(true)
+                .style(paint(Tone::Subtle)),
+            )
+            .max_width(540),
+        );
     }
     let group = group.push(feedback::highlight(
         bubble.into(),
@@ -201,7 +221,8 @@ pub(super) fn conversation(app: &App) -> View<'_> {
         .into();
     };
     let mut rows = column![].spacing(4).padding([12, 20]).width(Fill);
-    if app.chat.before.is_some() {
+    let remote_search = app.online() && app.search.as_ref().is_some_and(|q| !q.trim().is_empty());
+    if app.chat.before.is_some() && !remote_search && app.chat.tools.context.is_none() {
         rows = rows.push(
             container(
                 primary(
@@ -221,13 +242,13 @@ pub(super) fn conversation(app: &App) -> View<'_> {
     let mut last_date = None;
     let current = OffsetDateTime::now_utc().to_offset(app.offset);
     let today = current.date();
-    for line in app.chat.lines.values() {
+    for line in app.text_lines() {
         let member = app.member(&line.author_id);
         let username = member.map_or(&line.author, |m| &m.username);
         let label = member
             .and_then(|m| m.display_name.as_ref())
             .unwrap_or(username);
-        if !matches_query(&search, username, label, &line.body) {
+        if !remote_search && !matches_query(&search, username, label, &line.body) {
             continue;
         }
         matches += 1;
@@ -261,6 +282,9 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             last_date = Some(date);
         }
         let grouped = !new_day
+            && !remote_search
+            && line.revision == 0
+            && line.reply.is_none()
             && previous.is_some_and(|p| {
                 p.author_id == line.author_id
                     && (0..300_000).contains(&line.unix_ms.saturating_sub(p.unix_ms))
@@ -272,11 +296,21 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             });
             let name = heading(if own { "You" } else { label }, 14).font(BOLD);
             let clock = quiet(when).size(12);
-            let label = if own {
+            let mut label = if own {
                 row![clock, name.style(text::primary)]
             } else {
                 row![name.style(author_color(&line.author_id)), clock]
             };
+            if line.revision > 0 {
+                label = label.push(quiet("edited").size(11));
+            }
+            if remote_search {
+                label = label.push(
+                    command("Jump to message", Message::JumpToText(line.sequence))
+                        .padding([1, 4])
+                        .style(paint(Tone::Link)),
+                );
+            }
             label.spacing(8).align_y(Alignment::Center).into()
         });
         let entry = message_group(
@@ -286,6 +320,7 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             own,
             byline,
             false,
+            line.reply.as_ref(),
         );
         let entry = quick_action(
             app.motion_enabled(),
@@ -319,7 +354,9 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             && (0..300_000).contains(&now.saturating_sub(line.unix_ms))
     }) && last_date == Some(today);
     for pending in app.chat.pending.iter().filter(|p| {
-        p.channel == channel.id
+        !remote_search
+            && app.chat.tools.context.is_none()
+            && p.channel == channel.id
             && app.chat.shows_pending(p.key)
             && matches_query(&search, username, username, &p.body)
     }) {
@@ -356,6 +393,7 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             true,
             byline,
             pending.failed,
+            None,
         );
         let entry = if grouped {
             row![quiet(status).size(12), entry]
@@ -392,7 +430,13 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             );
         }
     }
-    if app.chat.loading {
+    if remote_search && let Some(error) = &app.chat.tools.error {
+        rows = rows.push(quiet(error).style(text::danger));
+    } else if remote_search && app.chat.tools.loading && matches == 0 {
+        rows = rows.push(quiet("Searching channel history…"));
+    } else if remote_search && !app.chat.tools.searched {
+        rows = rows.push(quiet("Press Enter to search this channel’s history."));
+    } else if app.chat.loading && !remote_search {
         rows = rows.push(quiet("Loading messages…"));
     } else if matches == 0 && !search.is_empty() {
         rows = rows.push(
@@ -400,7 +444,7 @@ pub(super) fn conversation(app: &App) -> View<'_> {
                 column![
                     icon(SEARCH).size(26),
                     heading("No matches", 19),
-                    quiet("Try another name or phrase, or load earlier messages."),
+                    quiet("Try another name or phrase."),
                     command("Clear search", Message::Search(String::new()))
                         .style(paint(Tone::Link))
                 ]
@@ -430,6 +474,18 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             .padding([26, 0]),
         );
     }
+    if remote_search && app.chat.tools.before.is_some() {
+        rows = rows.push(
+            container(
+                primary(
+                    "More results",
+                    (!app.chat.tools.loading).then_some(Message::SearchHistory(true)),
+                )
+                .style(paint(Tone::Subtle)),
+            )
+            .center_x(Fill),
+        );
+    }
     let mut content = column![].width(Fill).height(Fill);
     if let Some(value) = &app.search {
         let count = match matches {
@@ -439,10 +495,24 @@ pub(super) fn conversation(app: &App) -> View<'_> {
         content = content.push(
             container(
                 row![
-                    field("Search loaded messages or authors", value)
-                        .icon(field_icon(SEARCH))
-                        .id("chat-search")
-                        .on_input(Message::Search),
+                    field(
+                        if app.online() {
+                            "Search channel history or from:username"
+                        } else {
+                            "Search cached messages"
+                        },
+                        value
+                    )
+                    .icon(field_icon(SEARCH))
+                    .id("chat-search")
+                    .on_input(Message::Search)
+                    .on_submit(Message::SearchHistory(false)),
+                    app.online().then(|| primary(
+                        "Search",
+                        (!value.trim().is_empty() && !app.chat.tools.loading)
+                            .then_some(Message::SearchHistory(false))
+                    )
+                    .style(paint(Tone::Subtle))),
                     quiet(count),
                     tool(app, X, "Close search", Message::ToggleSearch, Tone::Quiet)
                 ]
@@ -456,10 +526,27 @@ pub(super) fn conversation(app: &App) -> View<'_> {
         content = content.push(column![]);
     }
     let online = app.online();
-    let slash = crate::model::slash::input(&app.chat.compose).is_some();
-    let ready =
-        !app.chat.compose.trim().is_empty() && (!slash || (online && !app.slash.invoking()));
-    let face = if online {
+    let editing = app.chat.tools.editing.as_ref();
+    let slash = editing.is_none()
+        && app.chat.tools.reply.is_none()
+        && crate::model::slash::input(&app.chat.compose).is_some();
+    let ready = !app.chat.compose.trim().is_empty()
+        && editing.is_none_or(|edit| online && !edit.saving)
+        && (!slash || (online && !app.slash.invoking()));
+    let face: View<'_> = if let Some(edit) = editing {
+        container(
+            text(if edit.saving {
+                "Saving…"
+            } else {
+                "Save edit"
+            })
+            .size(13)
+            .font(MEDIUM),
+        )
+        .padding([0, 12])
+        .center_y(42)
+        .into()
+    } else if online {
         art::plane(ready, app.motion_enabled())
     } else if !slash {
         container(text("Queue").size(13).font(MEDIUM))
@@ -474,7 +561,9 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             .padding(0)
             .style(send_button)
             .on_press_maybe(ready.then_some(Message::Send)),
-        text(if slash {
+        text(if editing.is_some() {
+            "Save edit · Enter"
+        } else if slash {
             "Run command · Enter"
         } else if online {
             "Send message · Enter"
@@ -509,18 +598,22 @@ pub(super) fn conversation(app: &App) -> View<'_> {
                     ..iced::widget::text_input::default(theme, status)
                 }
             }),
-        (app.chat.compose.is_empty() && online).then(|| {
-            tooltip(
-                button(text("/").font(MEDIUM).size(18))
-                    .padding([6, 10])
-                    .style(paint(Tone::Quiet))
-                    .on_press(Message::Slash(crate::model::slash::Event::Open)),
-                text("Browse commands").size(13),
-                tooltip::Position::Top,
-            )
-            .style(plate)
-            .padding(8)
-        }),
+        (editing.is_none()
+            && app.chat.tools.reply.is_none()
+            && app.chat.compose.is_empty()
+            && online)
+            .then(|| {
+                tooltip(
+                    button(text("/").font(MEDIUM).size(18))
+                        .padding([6, 10])
+                        .style(paint(Tone::Quiet))
+                        .on_press(Message::Slash(crate::model::slash::Event::Open)),
+                    text("Browse commands").size(13),
+                    tooltip::Position::Top,
+                )
+                .style(plate)
+                .padding(8)
+            }),
         send,
     ]
     .align_y(Alignment::Center)
@@ -562,11 +655,35 @@ pub(super) fn conversation(app: &App) -> View<'_> {
             .padding(10),
         );
     }
-    let suggestions = super::slash::suggestions(app).unwrap_or_else(|| Space::new().into());
+    let composer_notice = if let Some(reply) = &app.chat.tools.reply {
+        Some(format!(
+            "Replying to {} · {}",
+            reply.author_username,
+            reply.excerpt.replace(['\n', '\t'], " ")
+        ))
+    } else {
+        editing.map(|_| "Editing message".to_owned())
+    };
+    let composer_notice = composer_notice.map(|label| {
+        row![
+            clipped_name(&label, 13),
+            (editing.is_none_or(|edit| !edit.saving)).then(|| tool(
+                app,
+                X,
+                "Cancel",
+                Message::CancelComposerAction,
+                Tone::Quiet
+            )),
+        ]
+        .align_y(Alignment::Center)
+    });
+    let suggestions = (editing.is_none() && app.chat.tools.reply.is_none())
+        .then(|| super::slash::suggestions(app))
+        .flatten();
     content = content
         .push(transition::history(app, channel.id, timeline.into()))
         .push(
-            container(column![suggestions, composer].spacing(if slash { 6 } else { 0 }))
+            container(column![composer_notice, suggestions, composer].spacing(6))
                 .padding(iced::Padding::new(20.).top(10.))
                 .width(Fill),
         );

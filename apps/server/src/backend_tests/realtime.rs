@@ -125,6 +125,218 @@ fn endpoint(address: SocketAddr) -> String {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn replies_edits_and_search_preserve_identity_order_and_channel_access() {
+    let run = Run::new().await;
+    let fixture = &run.fixture;
+    let mut author = Client::start(&endpoint(run.address), &run.owner).unwrap();
+    let mut reader = Client::start(&endpoint(run.address), &run.reader).unwrap();
+    connected(&mut reader, run.room).await;
+    let original_key = Uuid::new_v4();
+    let send = author
+        .create(run.room, original_key, "Original launch notes".into())
+        .unwrap();
+    let Payload::TextAccepted(receipt) = response(&mut author, send).await else {
+        panic!("missing receipt")
+    };
+    let original = receipt.message.unwrap();
+    let reply_key = Uuid::new_v4();
+    for _ in 0..2 {
+        let send = reader
+            .create_reply(run.room, reply_key, "Following up".into(), Some(1))
+            .unwrap();
+        let Payload::TextAccepted(receipt) = response(&mut reader, send).await else {
+            panic!("missing reply receipt")
+        };
+        let reply = receipt.message.unwrap();
+        assert_eq!(reply.sequence, 2);
+        let anchor = reply.reply.unwrap();
+        assert_eq!(anchor.sequence, 1);
+        assert_eq!(anchor.excerpt, original.text);
+    }
+    let mismatch = reader
+        .create(run.room, reply_key, "Following up".into())
+        .unwrap();
+    assert!(
+        matches!(response(&mut reader, mismatch).await, Payload::RealtimeError(e) if e.code == "idempotency_conflict")
+    );
+    let missing = reader
+        .create_reply(run.room, Uuid::new_v4(), "Invalid target".into(), Some(999))
+        .unwrap();
+    assert!(
+        matches!(response(&mut reader, missing).await, Payload::RealtimeError(e) if e.code == "invalid_reply")
+    );
+    let other = fixture
+        .api(
+            "POST",
+            &format!("{}/channels", run.community),
+            Some(&run.owner),
+            json!({"name":"Other history", "kind":"text", "minimum_role":"member"}),
+            201,
+        )
+        .await;
+    let other: Uuid = value(&other, "id").parse().unwrap();
+    let wrong_channel = author
+        .create_reply(other, Uuid::new_v4(), "Cross channel".into(), Some(1))
+        .unwrap();
+    assert!(
+        matches!(response(&mut author, wrong_channel).await, Payload::RealtimeError(e) if e.code == "invalid_reply")
+    );
+
+    // The result must be outside the first live history page.
+    for i in 0..13 {
+        let send = author
+            .create(
+                run.room,
+                Uuid::new_v4(),
+                format!("Release checklist item {i}"),
+            )
+            .unwrap();
+        assert!(matches!(
+            response(&mut author, send).await,
+            Payload::TextAccepted(_)
+        ));
+    }
+    let channel = format!("/text/{}", run.room);
+    let search = format!("{channel}/search");
+    let found = fixture
+        .api(
+            "POST",
+            &search,
+            Some(&run.reader),
+            json!({"query":"launch notes"}),
+            200,
+        )
+        .await;
+    assert_eq!(found["messages"][0]["id"], original.id);
+    let page = fixture
+        .api(
+            "POST",
+            &search,
+            Some(&run.reader),
+            json!({"query":"release checklist"}),
+            200,
+        )
+        .await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 12);
+    let tail = fixture
+        .api(
+            "POST",
+            &search,
+            Some(&run.reader),
+            json!({"query":"release checklist", "before":page["next_before"]}),
+            200,
+        )
+        .await;
+    assert_eq!(tail["messages"][0]["sequence"], 3);
+    assert_eq!(tail["next_before"], Value::Null);
+    let filtered = fixture
+        .api(
+            "POST",
+            &search,
+            Some(&run.reader),
+            json!({"query":"launch", "author":original.author_username}),
+            200,
+        )
+        .await;
+    assert_eq!(filtered["messages"].as_array().unwrap().len(), 1);
+    fixture
+        .api(
+            "POST",
+            &search,
+            Some(&run.outsider),
+            json!({"query":"launch"}),
+            404,
+        )
+        .await;
+
+    let edit = format!("{channel}/messages/1");
+    let change = json!({"text":"Revised deployment notes", "revision":0});
+    fixture
+        .api("PUT", &edit, Some(&run.reader), change.clone(), 404)
+        .await;
+    for _ in 0..2 {
+        let updated = fixture
+            .api("PUT", &edit, Some(&run.owner), change.clone(), 200)
+            .await;
+        assert_eq!(updated["id"], original.id);
+        assert_eq!(updated["sequence"], 1);
+        assert_eq!(updated["revision"], 1);
+    }
+    fixture
+        .api(
+            "PUT",
+            &edit,
+            Some(&run.owner),
+            json!({"text":"Stale overwrite","revision":0}),
+            409,
+        )
+        .await;
+    let retry = author
+        .create(run.room, original_key, original.text)
+        .unwrap();
+    assert!(
+        matches!(response(&mut author, retry).await, Payload::TextAccepted(a)
+        if a.message.as_ref().is_some_and(|m| m.sequence == 1 && m.text == "Revised deployment notes"))
+    );
+    let edits = format!("{channel}/revisions");
+    let changed = fixture
+        .api(
+            "POST",
+            &edits,
+            Some(&run.reader),
+            json!([[1, 0], [2, 0]]),
+            200,
+        )
+        .await;
+    assert_eq!(changed.as_array().unwrap().len(), 1);
+    assert_eq!(changed[0]["text"], "Revised deployment notes");
+    assert_eq!(
+        fixture
+            .api("POST", &edits, Some(&run.reader), json!([[1, 1]]), 200)
+            .await,
+        json!([])
+    );
+    assert_eq!(
+        fixture
+            .api("POST", &edits, Some(&run.outsider), json!([[1, 0]]), 200)
+            .await,
+        json!([])
+    );
+    let context = fixture
+        .api(
+            "GET",
+            &format!("{channel}/context/2"),
+            Some(&run.reader),
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(context["messages"][0]["reply"]["sequence"], 1);
+    assert_eq!(context["messages"][1]["text"], "Revised deployment notes");
+    let found = fixture
+        .api(
+            "POST",
+            &search,
+            Some(&run.reader),
+            json!({"query":"deployment"}),
+            200,
+        )
+        .await;
+    assert_eq!(found["messages"][0]["sequence"], 1);
+    let old = fixture
+        .api(
+            "POST",
+            &search,
+            Some(&run.reader),
+            json!({"query":"launch"}),
+            200,
+        )
+        .await;
+    assert_eq!(old["messages"], json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
 async fn text_activity_counts_background_channels_and_keeps_read_marks_monotonic() {
     let run = Run::new().await;
     let fixture = &run.fixture;

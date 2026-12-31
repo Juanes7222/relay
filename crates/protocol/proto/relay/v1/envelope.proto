@@ -30,6 +30,7 @@ message Envelope {
     VideoCatalog video_catalog = 31;
     InvokeSlashCommand invoke_slash_command = 32;
     DirectCallPeer direct_call_peer = 33;
+    CreateTextReply create_text_reply = 34;
   }
 }
 
@@ -131,6 +132,11 @@ message CreateText {
   string text = 3;
 }
 
+message CreateTextReply {
+  CreateText message = 1;
+  uint64 reply_to = 2;
+}
+
 // Publishes one command result. A successful reply is TextAccepted.
 message InvokeSlashCommand {
   string channel_id = 1;
@@ -147,6 +153,15 @@ message TextMessage {
   string author_username = 5;
   string text = 6;
   int64 created_at_ms = 7;
+  TextReply reply = 8;
+  optional uint64 revision = 9;
+  bool command_result = 10;
+}
+
+message TextReply {
+  uint64 sequence = 1;
+  string author_username = 2;
+  string excerpt = 3;
 }
 
 message TextAccepted {
