@@ -47,6 +47,12 @@ The server reads a page and checks the reader's current permissions in one Postg
 
 The [desktop client](desktop.md) persists its own history, cursors and plain-text outbox. See the [performance measurements](runtime-performance.md) for the local cache and delivery tests.
 
+## Unread activity
+
+The authenticated `POST /api/v1/text/activity` endpoint accepts up to 64 distinct text channel IDs in objects with `channel_id` and an optional `read_through` sequence. It returns channel heads, read positions, unread and mention counts, and the newest unread sequence of each type. The query filters channels by current membership and role. The server clamps proposed read positions to the current channel head and advances them monotonically per account. The counts exclude the reader's own messages and are capped at 100. The desktop displays that value as 99+.
+
+The desktop polls the activity endpoint in bounded batches while signed in. The active chat still receives messages over its existing WebSocket subscription. Mention targets resolve to eligible account IDs when a plain-text message commits. Exact usernames are case insensitive. Repeated occurrences count once per message. The initial migration indexes mentions in new messages and starts without existing read positions. Older messages can therefore appear as unread until opened or marked read. This endpoint uses JSON and leaves the existing Protobuf envelopes intact.
+
 ## Verify
 
 Set the PostgreSQL environment for a disposable database and run:
@@ -56,6 +62,8 @@ cargo test --locked -p relay-server realtime -- --ignored --nocapture
 ```
 
 These tests run clients over real sockets against PostgreSQL. They exercise concurrent writes, paging, repeated requests, loss of the TCP connection, automatic replay, presence, permission changes, malformed and oversized frames, connection limits, and recovery after a non-reading client hits its write deadline. See the [text stream ADR](adr/0004-realtime-text-streams.md) for the persistence and delivery decisions.
+
+The `text_activity_counts_background_channels_and_keeps_read_marks_monotonic` integration test covers mentions and read positions across channels, including idempotent sends and restricted channel access.
 
 To include a 30-second TCP cut and print loopback delivery and catch-up timings from an optimized build:
 

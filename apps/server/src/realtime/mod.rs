@@ -1,3 +1,4 @@
+mod activity;
 mod batch;
 mod hub;
 mod store;
@@ -38,7 +39,9 @@ const ACCESS_CHECK: Duration = Duration::from_secs(2);
 const REPLAY_CHECK: Duration = Duration::from_secs(10);
 
 pub(crate) fn routes() -> Router<App> {
-    Router::new().route("/realtime", get(upgrade))
+    Router::new()
+        .route("/realtime", get(upgrade))
+        .route("/text/activity", axum::routing::post(activity::sync))
 }
 
 async fn upgrade(State(app): State<App>, actor: Actor, ws: WebSocketUpgrade) -> Result<Response> {

@@ -1,4 +1,4 @@
-use std::{env, path::Path};
+use std::{collections::HashMap, env, path::Path};
 
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
@@ -11,6 +11,25 @@ use sqlx::{
 use crate::overlay::OverlayPreferences;
 use crate::voice_shortcuts::Bindings;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelAlerts {
+    #[default]
+    All,
+    MentionsOnly,
+    Muted,
+}
+
+impl ChannelAlerts {
+    pub fn allows(self, mention: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::MentionsOnly => mention,
+            Self::Muted => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SettingsStore(pub(crate) SqlitePool);
 
@@ -22,6 +41,7 @@ pub struct Preferences {
     pub scale: u16,
     pub close_to_tray: bool,
     pub notifications: bool,
+    pub channel_alerts: HashMap<String, ChannelAlerts>,
     pub push_to_talk: bool,
     pub shortcut: String,
     pub input: String,
@@ -40,6 +60,7 @@ impl Default for Preferences {
             scale: 100,
             close_to_tray: false,
             notifications: false,
+            channel_alerts: HashMap::new(),
             push_to_talk: false,
             shortcut: "F8".into(),
             input: "System microphone".into(),

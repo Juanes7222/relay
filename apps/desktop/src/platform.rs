@@ -281,10 +281,10 @@ mod native {
             .build()?)
     }
 
-    pub fn notify() {
+    pub fn notify(body: &str) {
         let _ = notify_rust::Notification::new()
             .summary("Relay")
-            .body("New message in your open Relay channel.")
+            .body(body)
             .show();
     }
 }
@@ -325,7 +325,7 @@ mod native {
             }
         }
     }
-    pub fn notify() {}
+    pub fn notify(_: &str) {}
 }
 
 pub use native::{Platform, notify};

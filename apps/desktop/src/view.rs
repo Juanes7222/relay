@@ -553,11 +553,28 @@ fn navigation(app: &App) -> View<'_> {
             .width(Fill),
         );
     }
+    let (unread_elsewhere, mentions_elsewhere) = account
+        .catalog
+        .communities
+        .iter()
+        .filter(|community| Some(community.id) != app.community)
+        .map(|community| app.community_activity(community.id))
+        .fold((0u32, 0u32), |(total, mentions), (u, m)| {
+            (total.saturating_add(u), mentions.saturating_add(m))
+        });
+    let other_activity = if mentions_elsewhere > 0 {
+        activity_badge(mentions_elsewhere, true)
+    } else if unread_elsewhere > 0 {
+        activity_badge(unread_elsewhere, false)
+    } else {
+        Space::new().into()
+    };
     let selector = selector.push(
         container(
             row![
                 identity::community_icon(app, selected.and_then(|c| c.picture_id), 26.),
                 clipped_name(name, 16),
+                other_activity,
                 art::disclosure(app.show_communities, app.motion_enabled())
             ]
             .align_y(Alignment::Center)
@@ -871,26 +888,82 @@ fn nav_item(app: &App, glyph: char, label: &str, tone: Tone, action: Message) ->
     } else {
         icon(glyph).size(18).width(20).into()
     };
+    let (unread, mentions, muted) = if let Message::Channel(id) = &action {
+        let (unread, mentions) = app.activity.counts(*id);
+        (
+            unread,
+            mentions,
+            app.channel_alerts(*id) == crate::settings::ChannelAlerts::Muted,
+        )
+    } else if let Message::Community(id) = &action {
+        let (unread, mentions) = app.community_activity(*id);
+        (unread, mentions, false)
+    } else {
+        (0, 0, false)
+    };
+    let mut content = row![
+        leading,
+        text(label.to_owned())
+            .size(14)
+            .font(if unread > 0 { BOLD } else { MEDIUM })
+            .width(Fill)
+            .wrapping(text::Wrapping::WordOrGlyph)
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center);
+    if muted {
+        content = content.push(tooltip(
+            icon(VOLUME_X).size(14),
+            text("Channel notifications muted").size(12),
+            tooltip::Position::FollowCursor,
+        ));
+    }
+    if mentions > 0 {
+        content = content.push(activity_badge(mentions, true));
+    }
+    if unread > 0 {
+        content = content.push(activity_badge(unread, false));
+    }
     control(
         app,
-        button(
-            row![
-                leading,
-                text(label.to_owned())
-                    .size(14)
-                    .font(MEDIUM)
-                    .width(Fill)
-                    .wrapping(text::Wrapping::WordOrGlyph)
-            ]
-            .spacing(11)
-            .align_y(Alignment::Center),
-        )
-        .width(Fill)
-        .padding([7, 10])
-        .on_press(action),
+        button(content)
+            .width(Fill)
+            .padding([7, 10])
+            .on_press(action),
         tone,
         Effect::Navigation,
     )
+}
+
+fn activity_badge(count: u32, mention: bool) -> View<'static> {
+    let count = if count >= relay_protocol::control::ACTIVITY_COUNT_LIMIT {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    };
+    tooltip(
+        container(
+            text(if mention { format!("@{count}") } else { count })
+                .size(12)
+                .font(BOLD),
+        )
+        .padding([1, 5])
+        .style(move |theme| {
+            let c = colors(theme);
+            container::Style {
+                text_color: Some(if mention { c.accent } else { c.title }),
+                ..surface(if mention { c.selected } else { c.hover }, 6.)
+            }
+        }),
+        text(if mention {
+            "Unread mentions"
+        } else {
+            "Unread messages"
+        })
+        .size(12),
+        tooltip::Position::FollowCursor,
+    )
+    .into()
 }
 
 fn header(app: &App) -> View<'_> {

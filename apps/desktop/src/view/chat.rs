@@ -61,6 +61,10 @@ fn message_group<'a>(
     failed: bool,
 ) -> View<'a> {
     let grouped = byline.is_none();
+    let mentioned = !own
+        && app.account.as_ref().is_some_and(|a| {
+            crate::model::activity::mentions_username(body, &a.profile.user.username)
+        });
     let radius = if own {
         Radius::new(15).top_right(5)
     } else {
@@ -77,7 +81,7 @@ fn message_group<'a>(
         let c = colors(theme);
         let fill = if failed {
             c.danger.scale_alpha(0.09)
-        } else if own {
+        } else if own || mentioned {
             c.selected
         } else if c.base == DAY.base {
             color!(0xf3f2f6)

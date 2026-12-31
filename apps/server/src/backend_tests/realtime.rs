@@ -125,6 +125,138 @@ fn endpoint(address: SocketAddr) -> String {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
+async fn text_activity_counts_background_channels_and_keeps_read_marks_monotonic() {
+    let run = Run::new().await;
+    let fixture = &run.fixture;
+    let reader = fixture
+        .api("GET", "/me", Some(&run.reader), Value::Null, 200)
+        .await;
+    let name = value(&reader, "username");
+    let channel_path = format!("{}/channels", run.community);
+    let extra = fixture
+        .api(
+            "POST",
+            &channel_path,
+            Some(&run.owner),
+            json!({"name":"Background", "kind":"text", "minimum_role":"member"}),
+            201,
+        )
+        .await;
+    let extra_id: Uuid = value(&extra, "id").parse().unwrap();
+    let restricted = fixture
+        .api(
+            "POST",
+            &channel_path,
+            Some(&run.owner),
+            json!({"name":"Restricted", "kind":"text", "minimum_role":"admin"}),
+            201,
+        )
+        .await;
+    let restricted_id: Uuid = value(&restricted, "id").parse().unwrap();
+    let mut owner = Client::start(&endpoint(run.address), &run.owner).unwrap();
+    let mut author = Client::start(&endpoint(run.address), &run.reader).unwrap();
+    for (own, channel, body, sequence) in [
+        (false, run.room, "ordinary".to_owned(), 1),
+        (
+            false,
+            extra_id,
+            format!("Hey (@{}), @{}", name.to_uppercase(), name),
+            1,
+        ),
+        (
+            false,
+            extra_id,
+            format!("email@{name}.com @@{name} @{name}_suffix"),
+            2,
+        ),
+        (true, extra_id, format!("My own message @{name}"), 3),
+        (false, restricted_id, format!("@{name}"), 1),
+    ] {
+        let client = if own { &mut author } else { &mut owner };
+        let key = Uuid::new_v4();
+        for _ in 0..2 {
+            let request = client.create(channel, key, body.clone()).unwrap();
+            assert!(
+                matches!(response(client, request).await, Payload::TextAccepted(ack)
+                if ack.message.as_ref().is_some_and(|message| message.sequence == sequence))
+            );
+        }
+    }
+    let path = "/text/activity";
+    let request = json!([
+        {"channel_id":extra_id},
+        {"channel_id":run.room},
+        {"channel_id":restricted_id, "read_through":1},
+    ]);
+    let result = fixture
+        .api("POST", path, Some(&run.reader), request.clone(), 200)
+        .await;
+    let rows: Vec<relay_protocol::control::TextActivity> = serde_json::from_value(result).unwrap();
+    assert_eq!(rows.len(), 2);
+    let extra = rows.iter().find(|row| row.channel_id == extra_id).unwrap();
+    assert_eq!(
+        (
+            extra.head,
+            extra.unread,
+            extra.mentions,
+            extra.latest_unread,
+            extra.latest_mention
+        ),
+        (3, 2, 1, 2, 1)
+    );
+    let active = rows.iter().find(|row| row.channel_id == run.room).unwrap();
+    assert_eq!((active.unread, active.mentions), (1, 0));
+    assert_eq!(
+        fixture
+            .api("POST", path, Some(&run.outsider), request, 200)
+            .await,
+        json!([])
+    );
+    fixture
+        .api("POST", path, None, json!([{"channel_id":extra_id}]), 401)
+        .await;
+    fixture
+        .api(
+            "POST",
+            path,
+            Some(&run.reader),
+            json!([{"channel_id":extra_id}, {"channel_id":extra_id}]),
+            400,
+        )
+        .await;
+
+    for (request, expected_read, expected_unread) in
+        [(1u64, 1, 1), (0, 1, 1), (1000, 3, 0), (1, 3, 0)]
+    {
+        let result = fixture
+            .api(
+                "POST",
+                path,
+                Some(&run.reader),
+                json!([{"channel_id":extra_id,"read_through":request}]),
+                200,
+            )
+            .await;
+        assert_eq!(result[0]["read_through"], expected_read);
+        assert_eq!(result[0]["unread"], expected_unread);
+        assert_eq!(result[0]["mentions"], 0);
+    }
+    assert_eq!(
+        fixture
+            .api(
+                "POST",
+                path,
+                Some(&run.member),
+                json!([{"channel_id":extra_id}]),
+                200
+            )
+            .await[0]["read_through"],
+        0
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database via RELAY_DATABASE_URL"]
 async fn slash_commands_enforce_scope_and_deliver_one_durable_result() {
     let run = Run::new().await;
     let fixture = &run.fixture;

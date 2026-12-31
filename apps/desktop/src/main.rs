@@ -88,7 +88,9 @@ fn run(#[cfg(windows)] updates: Option<updates::Session>) -> iced::Result {
                         iced::Event::Window(window::Event::Unfocused) => {
                             Some(Message::CheckMinimized(id))
                         }
-                        iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused),
+                        iced::Event::Window(window::Event::Focused) => {
+                            Some(Message::WindowFocused(id))
+                        }
                         iced::Event::Keyboard(keyboard::Event::KeyPressed {
                             key: keyboard::Key::Character(key),
                             modifiers,

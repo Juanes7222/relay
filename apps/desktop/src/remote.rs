@@ -3,10 +3,31 @@ use relay_client_sdk::control::Method;
 use relay_client_sdk::control::{
     Channel, Community, Control, Error, Invitation, Kind, Member, Role, Sessions,
 };
+use relay_protocol::control::{MAX_ACTIVITY_CHANNELS, TextActivity, TextActivityRequest};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::cache::Catalog;
+
+pub async fn text_activity(
+    api: Control,
+    token: String,
+    channels: Vec<TextActivityRequest>,
+) -> Result<Vec<TextActivity>, Error> {
+    let mut activity = Vec::with_capacity(channels.len());
+    for batch in channels.chunks(MAX_ACTIVITY_CHANNELS) {
+        let mut rows = api
+            .send(
+                Method::POST,
+                "text/activity",
+                Some(&token),
+                Some(json!(batch)),
+            )
+            .await?;
+        activity.append(&mut rows);
+    }
+    Ok(activity)
+}
 
 pub async fn catalog(api: Control, token: String) -> Result<Catalog, Error> {
     let communities: Vec<Community> = api.pages("communities", &token).await?;

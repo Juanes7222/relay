@@ -23,6 +23,7 @@ use relay_protocol::v1::{MAX_TEXT_BYTES, VoiceAudioState, envelope::Payload};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
+pub(crate) mod activity;
 pub(crate) mod discovery;
 pub(crate) mod federation;
 pub(crate) mod identity;
@@ -85,7 +86,7 @@ pub enum Message {
     ConnectionDetails,
     Confirm,
     CheckMinimized(window::Id),
-    WindowFocused,
+    WindowFocused(window::Id),
     Minimized(bool),
     Channel(Uuid),
     Pane(Pane),
@@ -147,6 +148,13 @@ pub enum Message {
     Logout,
     LoggedOut(Result<(), String>),
     Tick,
+    TextActivity(
+        u64,
+        Result<Vec<relay_protocol::control::TextActivity>, Error>,
+    ),
+    MarkChannelRead(Uuid),
+    ChannelAlerts(Uuid, crate::settings::ChannelAlerts),
+    Mention(String),
     WindowClosed(window::Id),
     WindowResized(f32),
     FocusNext,
@@ -585,7 +593,8 @@ pub struct App {
     pub platform: Option<platform::Platform>,
     generation: u64,
     call_id: u64,
-    notified: Option<Instant>,
+    pub activity: activity::Activity,
+    chat_focused: bool,
     pub remote_busy: bool,
     catalog_revision: u64,
     prefs_dirty: bool,
@@ -668,7 +677,8 @@ impl App {
             platform,
             generation: 0,
             call_id: 0,
-            notified: None,
+            activity: activity::Activity::default(),
+            chat_focused: false,
             remote_busy: false,
             catalog_revision: 0,
             prefs_dirty: false,
@@ -744,6 +754,7 @@ impl App {
         }
         let was_recording = self.voice_shortcut_editor.recording;
         let task = self.update_inner(msg);
+        self.mark_visible_text_read();
         if !self.can_test_audio() {
             self.audio_test = None;
         }
@@ -1063,11 +1074,13 @@ impl App {
                 }
                 return self.update_catalog(result);
             }
-            Message::WindowFocused => {
+            Message::WindowFocused(id) if id == self.windows.main => {
+                self.chat_focused = true;
                 self.pictures.paused = false;
                 self.minimized = false;
             }
-            Message::CheckMinimized(id) => {
+            Message::CheckMinimized(id) if id == self.windows.main => {
+                self.chat_focused = false;
                 self.pictures.paused = true;
                 self.voice_shortcut_editor.recording = false;
                 self.voice_shortcut_editor.modifiers = iced::keyboard::Modifiers::empty();
@@ -1171,6 +1184,29 @@ impl App {
                 }
             }
             Message::Channel(id) => return self.open_channel(Some(id)),
+            Message::TextActivity(generation, result) if generation == self.generation => {
+                return self.apply_text_activity(result);
+            }
+            Message::MarkChannelRead(id) if self.has_channel(id) => {
+                return self.mark_channel_read(id);
+            }
+            Message::ChannelAlerts(id, mode) => return self.set_channel_alerts(id, mode),
+            Message::Mention(username) if self.pane == Pane::Chat && self.channel.is_some() => {
+                if self.chat.compose.len() + username.len() + 3 > MAX_TEXT_BYTES {
+                    return Task::none();
+                }
+                if !self.chat.compose.is_empty()
+                    && !self.chat.compose.ends_with(char::is_whitespace)
+                {
+                    self.chat.compose.push(' ');
+                }
+                self.chat.compose.push('@');
+                self.chat.compose.push_str(&username);
+                self.chat.compose.push(' ');
+                let composer = iced::widget::Id::new("composer");
+                return iced::widget::operation::focus(composer.clone())
+                    .chain(iced::widget::operation::move_cursor_to_end(composer));
+            }
             Message::Pane(pane) => {
                 self.confirmation = None;
                 self.show_communities = false;
@@ -1609,15 +1645,16 @@ impl App {
                 if self.account.as_ref().is_some_and(|a| !a.verified) {
                     return Task::batch([federation, self.verify()]);
                 }
+                let activity = self.poll_text_activity();
                 if self
                     .account
                     .as_ref()
                     .is_some_and(|account| account.verified)
                     && Instant::now() >= self.next_sync
                 {
-                    return Task::batch([federation, self.refresh_catalog()]);
+                    return Task::batch([federation, activity, self.refresh_catalog()]);
                 }
-                return federation;
+                return Task::batch([federation, activity]);
             }
             _ => {}
         }
@@ -1820,6 +1857,11 @@ impl App {
         };
         account.catalog = catalog.clone();
         account.catalog_ready = true;
+        self.activity.retain(|id| {
+            catalog
+                .channel(id)
+                .is_some_and(|channel| channel.kind == Kind::Text)
+        });
         self.chat
             .drafts
             .retain(|id, _| catalog.channel(*id).is_some());
@@ -2210,26 +2252,6 @@ impl App {
                 }
                 let line = Line::from(message);
                 let cursor = line.sequence;
-                let notify = self.hidden
-                    && self.prefs.notifications
-                    && self
-                        .account
-                        .as_ref()
-                        .is_some_and(|a| line.author_id != a.profile.user.id.to_string())
-                    && self
-                        .notified
-                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(10));
-                let notification = if notify {
-                    self.notified = Some(Instant::now());
-                    Task::perform(
-                        async {
-                            let _ = tokio::task::spawn_blocking(platform::notify).await;
-                        },
-                        |_| Message::Tick,
-                    )
-                } else {
-                    Task::none()
-                };
                 let follow = self.channel == Some(channel)
                     && self.chat.loaded_history
                     && self.search.is_none()
@@ -2239,7 +2261,6 @@ impl App {
                 }
                 Task::batch([
                     self.record(channel, vec![line], Some(cursor), None),
-                    notification,
                     if follow {
                         scroll_bottom()
                     } else {
@@ -2341,6 +2362,7 @@ impl App {
                         for channels in account.catalog.channels.values_mut() {
                             channels.retain(|item| item.id != channel);
                         }
+                        self.activity.retain(|id| id != channel);
                     }
                     if self.channel == Some(channel) {
                         let _ = self.open_channel(None);
@@ -2863,6 +2885,7 @@ impl App {
         self.community = None;
         self.pictures = Default::default();
         self.chat = Chat::default();
+        self.activity = activity::Activity::default();
         self.slash = slash::State::default();
         self.discovery = discovery::Discovery::default();
         self.confirmation = None;
